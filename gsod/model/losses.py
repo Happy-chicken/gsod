@@ -1,8 +1,8 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of the renders before the last refine
-          round (the sketch and each earlier round), averaged
+        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of the renders before the split
+          (the sketch and each refine round's parents), averaged
         + box * mean object box half size + opacity * mean binary entropy of the objects' rendered
           alpha per pixel, both from late_start of training on
 """
@@ -66,7 +66,7 @@ class GSODLoss(nn.Module):
         }
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
         if "rgb_pre" in outputs and cfg.refine_aux > 0:
-            earlier = [outputs["rgb_pre"]]  # the sketch, then each refine round before the last
+            earlier = [outputs["rgb_pre"]]  # the sketch, then each refine round (parents)
             if "rgb_mid" in outputs:
                 earlier += list(outputs["rgb_mid"].unbind(1))
             aux = []

@@ -301,6 +301,7 @@ def main() -> None:
         net.compile()
     model.lifter.encoder.forward = torch.compiler.disable(model.lifter.encoder.forward)  # its U-Net
     model.obj_decoder.decode = torch.compile(model.obj_decoder.decode)  # a method, not forward
+    model.obj_decoder.split = torch.compile(model.obj_decoder.split)
     train(model, cfg, resume=args.resume)
 
 

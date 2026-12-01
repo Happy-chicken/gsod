@@ -11,6 +11,11 @@
                 REFINE_ITERS refine rounds, each with its own decoder layers
                 and head (DETR3D / GaussianFormer style): a round moves the
                 Gaussians by a residual in the box's pre-tanh coordinates.
+4. Split      SplitHead: each of the G parents -> SPLIT children (a
+                feed-forward 3DGS split): child features = parent q + a
+                learned child embedding, a pixel read (the lifter), then an
+                MLP; children sit within the parent's ellipsoid, SPLIT_SHRINK
+                times smaller. G * SPLIT Gaussians per slot in the end.
                 Colour: view 0's pixel under each Gaussian shifted by a
                 learned residual.
 
@@ -22,6 +27,8 @@ shows, never 0.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -29,7 +36,7 @@ from torch import nn
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
 from gsod.model.lifter import pixel_colours
-from gsod.utils.geometry import SceneFrame, camera_directions
+from gsod.utils.geometry import SceneFrame, camera_directions, quat_mul, quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.004
@@ -37,6 +44,12 @@ AREA_FULL = 0.004
 PRESENCE_POWER = 0.5
 # Refine rounds after the sketch (lifter read + own decoder layers and head each).
 REFINE_ITERS = 2
+# Split: children per parent; child scale = parent scale / SPLIT_SHRINK (3DGS: 1.6); children start
+# CHILD_SPREAD parent sigmas out (fixed directions) and move at most SPLIT_RANGE sigmas from there.
+SPLIT = 4
+SPLIT_SHRINK = 1.6
+CHILD_SPREAD = 0.5
+SPLIT_RANGE = 2.0
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Initial Gaussian scale, as a fraction of the initial box (not the current one).
@@ -160,6 +173,54 @@ class ObjectHead(nn.Module):
         }, p
 
 
+def _sphere_directions(n: int) -> torch.Tensor:
+    """(n, 3) unit vectors spread over the sphere (Fibonacci)."""
+    i = torch.arange(n, dtype=torch.float32) + 0.5
+    z = 1.0 - 2.0 * i / n
+    r = (1.0 - z**2).sqrt()
+    angle = i * math.pi * (3.0 - math.sqrt(5.0))
+    return torch.stack([r * angle.cos(), r * angle.sin(), z], -1)
+
+
+class SplitHead(nn.Module):
+    """Child feature -> one child Gaussian, relative to its parent (scene frame)."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.mlp = mlp(d_model, d_model, 23)
+        with torch.no_grad():
+            out = self.mlp[-1]
+            out.weight[:3].zero_()  # children start at their fixed directions
+            out.weight[3:].mul_(0.1)
+            out.weight[14:].zero_()  # view-independent at first
+            out.bias.zero_()
+            out.bias[6] = 1.0  # the parent's orientation
+        self.register_buffer("dirs", _sphere_directions(SPLIT), persistent=False)
+
+    def place(self, parent: dict[str, torch.Tensor], local: torch.Tensor) -> torch.Tensor:
+        """Parent Gaussians (..., G, ...), child offsets in parent sigmas (..., G*SPLIT, 3) ->
+        child centres (..., G*SPLIT, 3): CHILD_SPREAD sigmas out along the fixed directions + local."""
+        p = {name: parent[name].repeat_interleave(SPLIT, -2) for name in ("mu", "scale", "quat")}
+        local = CHILD_SPREAD * self.dirs.repeat(parent["mu"].shape[-2], 1) + local
+        return p["mu"] + quat_rotate(p["quat"], p["scale"] * local)
+
+    def forward(self, feat: torch.Tensor, parent: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Child features (K, G*SPLIT, d), parent Gaussians (K, G, ...) -> children
+        (K, G*SPLIT, ...), "rgb_shift" instead of "rgb"; parent g's children are g*SPLIT ... ."""
+        raw = self.mlp(feat)
+        p = {name: parent[name].repeat_interleave(SPLIT, 1) for name in ("scale", "quat")}
+        mu = self.place(parent, SPLIT_RANGE * torch.tanh(raw[..., 0:3]))
+        mu = torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1)  # above the floor
+        return {
+            "mu": mu,
+            "scale": p["scale"] / SPLIT_SHRINK * torch.exp(raw[..., 3:6]),
+            "quat": F.normalize(quat_mul(p["quat"], F.normalize(raw[..., 6:10], dim=-1)), dim=-1),
+            "opacity": torch.sigmoid(raw[..., 10]),
+            "rgb_shift": raw[..., 11:14],
+            "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
+        }
+
+
 class DecoderLayer(nn.Module):
     """Self-attention among the Gaussians, cross-attention to the slot tokens,
     FFN; pre-norm."""
@@ -207,6 +268,9 @@ class ObjectDecoder(nn.Module):
             nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS)) for _ in range(REFINE_ITERS)
         )
         self.refine_heads = nn.ModuleList(ObjectHead(d, residual=True) for _ in range(REFINE_ITERS))
+        # Split: a child embedding per child (small: children differ by where they start), its head.
+        self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
+        self.split_head = SplitHead(d)
 
     def forward(
         self,
@@ -257,11 +321,28 @@ class ObjectDecoder(nn.Module):
         for layer in layers:
             q = layer(q, state["k"], state["v"])
         gaussians, p = head(q, state["anchor"], state["extent"], prev)
-        # Colour: view 0's pixel under each Gaussian + a residual.
-        mu = gaussians["mu"].unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*G, 3)
+        return self._finish(gaussians, state), q, p
+
+    def children(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Parents' q (B*K, G, d) and Gaussians (B, K, G, ...) -> the children's features
+        (B*K, G*SPLIT, d) and their starting centres, where they read view 0 (B, K, G*SPLIT, 3)."""
+        feat = (q[:, :, None] + self.child_embed).flatten(1, 2)
+        return feat, self.split_head.place(parents, torch.zeros_like(parents["mu"]).repeat_interleave(SPLIT, 2))
+
+    def split(
+        self, feat: torch.Tensor, parents: dict[str, torch.Tensor], state: dict
+    ) -> dict[str, torch.Tensor]:
+        """Children's features after their pixel read (B*K, G*SPLIT, d), parent Gaussians
+        (B, K, G, ...) -> the children (B, K, G*SPLIT, ...), scene frame."""
+        children = self.split_head(feat, {name: value.flatten(0, 1) for name, value in parents.items()})
+        return self._finish(children, state)
+
+    def _finish(self, gaussians: dict[str, torch.Tensor], state: dict) -> dict[str, torch.Tensor]:
+        """Gaussians (B*K, N, ...) with "rgb_shift" -> (B, K, N, ...): colour = view 0's pixel under
+        each Gaussian + the residual; opacity = share of the slot's brightest x presence."""
+        mu = gaussians["mu"].unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*N, 3)
         base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
         gaussians["rgb"] = shift_colour(base, gaussians.pop("rgb_shift"))
-        # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]
         gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * state["presence"][:, None]
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, q, p
+        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}

@@ -108,6 +108,13 @@ def quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     )
 
 
+def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Vectors v (..., 3) rotated by unit wxyz quaternions q (..., 4)."""
+    w, u = q[..., :1], q[..., 1:]
+    t = 2.0 * torch.cross(u, v, dim=-1)
+    return v + w * t + torch.cross(u, t, dim=-1)
+
+
 def rotate_sh1(sh1: torch.Tensor, rot: torch.Tensor) -> torch.Tensor:
     """Degree-1 SH (..., M, 3, 3) rotated by rot (..., 3, 3) (coefficients as
     w = (-c3, -c1, c2))."""
