@@ -1,8 +1,8 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of the renders before the split
-          (the sketch and each refine round's parents), averaged
+        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of each render before the split
+          (the sketch and each refine round's parents), summed: each as strongly supervised
         + box * mean object box half size + opacity * mean binary entropy of the objects' rendered
           alpha per pixel, both from late_start of training on
 """
@@ -75,7 +75,7 @@ class GSODLoss(nn.Module):
                 aux.append(
                     cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * images - 1.0) + cfg.ssim * (1.0 - ssim(pre, images))
                 )
-            terms["refine_aux"] = sum(aux) / len(aux)
+            terms["refine_aux"] = sum(aux)
             weights["refine_aux"] = cfg.refine_aux
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units

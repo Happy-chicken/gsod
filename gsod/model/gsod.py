@@ -176,7 +176,8 @@ class GSODModel(nn.Module):
             if i > 0:  # the previous round's render: auxiliary loss
                 mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])
             q = self.lifter(i, q, state["mu"], images[:, 0], enc, attn[:, 1:], frame)
-            refined, q, state["p"] = self.obj_decoder.decode(q, state, i)
+            refined, q, carry = self.obj_decoder.decode(q, state, i)
+            state.update(carry)
             state["mu"] = refined["mu"]
 
         # Split: each parent -> SPLIT children, which read view 0 around their parent's pixel first.

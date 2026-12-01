@@ -19,7 +19,9 @@
                 Colour: view 0's pixel under each Gaussian shifted by a
                 learned residual.
 
-Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
+Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussian scale = one view-0
+pixel at its depth + a free part (unbounded above): nothing shrinks below a pixel. A refine round
+scales the previous round's free part; a child, its parent's.
 Opacity = per-slot share of its brightest Gaussian x presence: a smoothstep of the
 slot's attention area from AREA_EMPTY (0: the slot draws nothing) to AREA_FULL (1),
 no gradient (a gate, not a push on the attention): the attention decides whether a slot shows.
@@ -35,7 +37,7 @@ from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
-from gsod.model.lifter import pixel_colours
+from gsod.model.lifter import pixel_colours, pixel_size
 from gsod.utils.geometry import SceneFrame, camera_directions, quat_mul, quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -161,10 +163,12 @@ class ObjectHead(nn.Module):
         anchor: torch.Tensor,
         extent: torch.Tensor,
         prev: torch.Tensor | None = None,
+        prev_scale: torch.Tensor | None = None,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """feat (K, G, d), box anchor (K, 2), half sizes (K, 3), the previous round's box
-        coordinates before tanh (K, G, 3; None: absolute) -> Gaussians (K, G, ...) with
-        "rgb_shift" (logit residual on the base colour) instead of "rgb", these coordinates."""
+        coordinates before tanh and free scale (K, G, 3; None: absolute) -> Gaussians (K, G, ...)
+        with "rgb_shift" (logit residual on the base colour) instead of "rgb" and "scale_free"
+        (above a pixel) instead of "scale", these coordinates."""
         raw = self.mlp(feat)
         p = raw[..., 0:3] if prev is None else prev + raw[..., 0:3]
         t = torch.tanh(p)  # position in the box, [-1, 1]^3
@@ -176,7 +180,7 @@ class ObjectHead(nn.Module):
 
         return {
             "mu": mu,
-            "scale": SCALE_FRACTION * BOX_INIT * torch.exp(raw[..., 3:6]),
+            "scale_free": (SCALE_FRACTION * BOX_INIT if prev_scale is None else prev_scale) * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(raw[..., 6:10], dim=-1),
             "opacity": torch.sigmoid(raw[..., 10]),
             "rgb_shift": raw[..., 11:14],
@@ -220,12 +224,12 @@ class SplitHead(nn.Module):
         before presence) -> children (K, G*SPLIT, ...), "rgb_shift" instead of "rgb"; parent g's
         children are g*SPLIT ... . A child's opacity starts at its parent's share."""
         raw = self.mlp(feat)
-        p = {name: parent[name].repeat_interleave(SPLIT, 1) for name in ("scale", "quat", "share")}
+        p = {name: parent[name].repeat_interleave(SPLIT, 1) for name in ("scale_free", "quat", "share")}
         mu = self.place(parent, SPLIT_RANGE * torch.tanh(raw[..., 0:3]))
         mu = torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1)  # above the floor
         return {
             "mu": mu,
-            "scale": p["scale"] / SPLIT_SHRINK * torch.exp(raw[..., 3:6]),
+            "scale_free": p["scale_free"] / SPLIT_SHRINK * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(quat_mul(p["quat"], F.normalize(raw[..., 6:10], dim=-1)), dim=-1),
             "opacity": torch.sigmoid(torch.logit(p["share"].clamp(1e-4, 1 - 1e-4)) + raw[..., 10]),
             "rgb_shift": raw[..., 11:14],
@@ -315,25 +319,29 @@ class ObjectDecoder(nn.Module):
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
-        gaussians, state["q"], state["p"] = self.decode(self.queries.expand(K, -1, -1), state)
+        gaussians, state["q"], carry = self.decode(self.queries.expand(K, -1, -1), state)
+        state.update(carry)
         state["mu"] = gaussians["mu"]  # where the lifter samples
         return gaussians, box, state
 
     def decode(
         self, q: torch.Tensor, state: dict, round_: int | None = None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
         """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens) ->
-        Gaussians (B, K, G, ...) in the box, q after the layers, their box coordinates before
-        tanh (B*K, G, 3). round_: None for the sketch (Gaussians placed anew); refine round
-        round_ uses its own layers and head and moves the Gaussians from state["p"]."""
+        Gaussians (B, K, G, ...) in the box, q after the layers, what the next round starts from
+        {"p": box coordinates before tanh, "s": free scale} (B*K, G, 3). round_: None for the
+        sketch (Gaussians placed anew); refine round round_ uses its own layers and head and moves
+        and rescales the Gaussians from state["p"], state["s"]."""
         if round_ is None:
-            layers, head, prev = self.layers, self.head, None
+            layers, head, prev, prev_scale = self.layers, self.head, None, None
         else:
-            layers, head, prev = self.refine_layers[round_], self.refine_heads[round_], state["p"]
+            layers, head = self.refine_layers[round_], self.refine_heads[round_]
+            prev, prev_scale = state["p"], state["s"]
         for layer in layers:
             q = layer(q, state["k"], state["v"])
-        gaussians, p = head(q, state["anchor"], state["extent"], prev)
-        return self._finish(gaussians, state), q, p
+        gaussians, p = head(q, state["anchor"], state["extent"], prev, prev_scale)
+        gaussians, free = self._finish(gaussians, state)
+        return gaussians, q, {"p": p, "s": free}
 
     def spawn(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Parents' q (B*K, G, d) and Gaussians (B, K, G, ...) -> the children's features
@@ -349,15 +357,21 @@ class ObjectDecoder(nn.Module):
         parents = {name: value.flatten(0, 1) for name, value in parents.items()}
         # The parents' opacity before presence (_finish applies presence once, to the children).
         parents["share"] = parents["opacity"] / state["presence"][:, None].clamp_min(1e-6)
+        parents["scale_free"] = state["s"]
         children = self.split_head(feat, parents)
-        return self._finish(children, state)
+        return self._finish(children, state)[0]
 
-    def _finish(self, gaussians: dict[str, torch.Tensor], state: dict) -> dict[str, torch.Tensor]:
-        """Gaussians (B*K, N, ...) with "rgb_shift" -> (B, K, N, ...): colour = view 0's pixel under
-        each Gaussian + the residual; opacity = share of the slot's brightest x presence."""
+    def _finish(
+        self, gaussians: dict[str, torch.Tensor], state: dict
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Gaussians (B*K, N, ...) with "rgb_shift", "scale_free" -> (B, K, N, ...) and the free
+        scale (B*K, N, 3): colour = view 0's pixel under each Gaussian + the residual; scale = one
+        view-0 pixel at its depth + the free part; opacity = share of the slot's brightest x presence."""
         mu = gaussians["mu"].unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*N, 3)
         base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
         gaussians["rgb"] = shift_colour(base, gaussians.pop("rgb_shift"))
+        free = gaussians.pop("scale_free")
+        gaussians["scale"] = pixel_size(mu, state["frame"]).reshape(free.shape[:-1])[..., None] + free
         opacity = gaussians["opacity"]
         gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * state["presence"][:, None]
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}
+        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, free

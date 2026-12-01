@@ -23,6 +23,14 @@ def view0_pixels(mu: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
     return project(cam, frame.intrinsics)
 
 
+def pixel_size(mu: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
+    """Scene-frame points (B, N, 3) -> the size of one view-0 pixel at their depth (B, N), scene
+    units (depth / focal length); no gradient."""
+    depth = ((mu.detach() - frame.origin[:, None]) @ frame.rot)[..., 2].clamp_min(1e-4)
+    k = frame.intrinsics
+    return depth / (k[:, 0, 0] * k[:, 1, 1]).sqrt()[:, None]
+
+
 def to_grid(uv: torch.Tensor, image_size: tuple[int, int]) -> torch.Tensor:
     """Pixels (..., 2) -> grid_sample coordinates in [-1, 1] (align_corners=False)."""
     h, w = image_size
