@@ -15,9 +15,11 @@
                 feed-forward 3DGS split): child features = parent q + a
                 learned child embedding, a pixel read (the lifter), then an
                 MLP; children sit within the parent's ellipsoid, SPLIT_SHRINK
-                times smaller. G * SPLIT Gaussians per slot in the end.
-                Colour: view 0's pixel under each Gaussian shifted by a
-                learned residual.
+                times smaller. G * SPLIT Gaussians per slot in the end. Colour: view
+                0's pixel under each child + a residual (sharp detail).
+                Colour: the slot's colour (attention-weighted mean of view 0,
+                so the render's colour error reaches the attention: the
+                grouping signal) shifted by a learned residual.
 
 Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussian scale = one view-0
 pixel at its depth + a free part (unbounded above): nothing shrinks below a pixel. A refine round
@@ -301,10 +303,10 @@ class ObjectDecoder(nn.Module):
         {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)} and the
         state for decode(); scene frame."""
         b, n_slots = slots.shape[:2]
-        anchor_init, _ = init_attention_anchor(attn, colours, frame, self.image_size)
+        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
-        slots, anchor_init, ray = (x.flatten(0, 1) for x in (slots, anchor_init, ray))
+        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
         K = slots.shape[0]
         anchor, extent = self.region(slots, anchor_init, ray)
         state = {
@@ -312,6 +314,7 @@ class ObjectDecoder(nn.Module):
             "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
+            "colour": colour,  # (B*K, 3) the slot's, from its attention (gradient to it)
             "presence": presence(attn),
             "shape": (b, n_slots),
             "image": image,
@@ -359,16 +362,20 @@ class ObjectDecoder(nn.Module):
         parents["share"] = parents["opacity"] / state["presence"][:, None].clamp_min(1e-6)
         parents["scale_free"] = state["s"]
         children = self.split_head(feat, parents)
-        return self._finish(children, state)[0]
+        return self._finish(children, state, pixel_colour=True)[0]
 
     def _finish(
-        self, gaussians: dict[str, torch.Tensor], state: dict
+        self, gaussians: dict[str, torch.Tensor], state: dict, pixel_colour: bool = False
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """Gaussians (B*K, N, ...) with "rgb_shift", "scale_free" -> (B, K, N, ...) and the free
-        scale (B*K, N, 3): colour = view 0's pixel under each Gaussian + the residual; scale = one
-        view-0 pixel at its depth + the free part; opacity = share of the slot's brightest x presence."""
+        scale (B*K, N, 3): colour = the slot's colour (parents) or view 0's pixel under each Gaussian
+        (pixel_colour: children) + the residual; scale = one view-0 pixel at its depth + the free
+        part; opacity = share of the slot's brightest x presence."""
         mu = gaussians["mu"].unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*N, 3)
-        base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
+        if pixel_colour:
+            base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
+        else:
+            base = state["colour"][:, None]
         gaussians["rgb"] = shift_colour(base, gaussians.pop("rgb_shift"))
         free = gaussians.pop("scale_free")
         gaussians["scale"] = pixel_size(mu, state["frame"]).reshape(free.shape[:-1])[..., None] + free
