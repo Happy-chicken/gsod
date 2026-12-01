@@ -335,7 +335,7 @@ class ObjectDecoder(nn.Module):
         gaussians, p = head(q, state["anchor"], state["extent"], prev)
         return self._finish(gaussians, state), q, p
 
-    def children(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    def spawn(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Parents' q (B*K, G, d) and Gaussians (B, K, G, ...) -> the children's features
         (B*K, G*SPLIT, d) and their starting centres, where they read view 0 (B, K, G*SPLIT, 3)."""
         feat = (q[:, :, None] + self.child_embed).flatten(1, 2)

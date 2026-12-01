@@ -181,7 +181,7 @@ class GSODModel(nn.Module):
 
         # Split: each parent -> SPLIT children, which read view 0 around their parent's pixel first.
         mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])  # the parents
-        feat, at = self.obj_decoder.children(q, refined)
+        feat, at = self.obj_decoder.spawn(q, refined)
         feat = self.lifter(REFINE_ITERS, feat, at, images[:, 0], enc, attn[:, 1:], frame)
         refined = self.obj_decoder.split(feat, refined, state)
 
