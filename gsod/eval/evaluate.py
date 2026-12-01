@@ -40,6 +40,7 @@ SLOT_COLUMNS = (
     "gt_object",
     "iou",
     "occupancy",
+    "area",
     "extent_x",
     "extent_y",
     "extent_z",
@@ -123,6 +124,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
+        "area": attn[1:].mean(-1),  # (K-1,) attention area: mean over tokens (presence thresholds)
         "extent": np_(result["extent"]),  # (K-1, 3)
         "box": np_(result["box"]),  # (K-1, 8, 3) world
         "anchor_init": np_(result["anchor_init"]),  # (K-1, 3) world
@@ -178,6 +180,7 @@ def slot_table(rec: dict) -> list[dict]:
             "gt_object": -1,
             "iou": NAN,
             "occupancy": float(rec["occupancy"][k - 1]),
+            "area": float(rec["area"][k - 1]),
             "extent_x": float(rec["extent"][k - 1, 0]),
             "extent_y": float(rec["extent"][k - 1, 1]),
             "extent_z": float(rec["extent"][k - 1, 2]),

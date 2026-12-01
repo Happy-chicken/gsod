@@ -20,9 +20,9 @@
                 learned residual.
 
 Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
-Opacity = per-slot share of its brightest Gaussian x presence ((attention area /
-AREA_FULL, at most 1) ** PRESENCE_POWER): the attention decides whether a slot
-shows, never 0.
+Opacity = per-slot share of its brightest Gaussian x presence: a smoothstep of the
+slot's attention area from AREA_EMPTY (0: the slot draws nothing) to AREA_FULL (1),
+no gradient (a gate, not a push on the attention): the attention decides whether a slot shows.
 """
 
 from __future__ import annotations
@@ -39,9 +39,9 @@ from gsod.model.lifter import pixel_colours
 from gsod.utils.geometry import SceneFrame, camera_directions, quat_mul, quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
-AREA_FULL = 0.004
-# presence = (area / AREA_FULL, at most 1) ** this: < 1 lifts small slots toward opaque.
-PRESENCE_POWER = 0.5
+AREA_FULL = 0.006
+# At or below this area a slot is absent (presence 0); smoothstep in between.
+AREA_EMPTY = 0.002
 # Refine rounds after the sketch (lifter read + own decoder layers and head each).
 REFINE_ITERS = 2
 # Split: children per parent; child scale = parent scale / SPLIT_SHRINK (3DGS: 1.6); children start
@@ -92,6 +92,14 @@ def init_attention_anchor(
     # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
     p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
     return p @ points, p @ colours
+
+
+def presence(attn: torch.Tensor) -> torch.Tensor:
+    """Object slots' attention (B, K, N) -> presence (B*K,): smoothstep of the attention area (mean
+    over tokens) from AREA_EMPTY to AREA_FULL; detached."""
+    area = attn.detach().mean(-1).flatten()
+    x = ((area - AREA_EMPTY) / (AREA_FULL - AREA_EMPTY)).clamp(0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
 
 
 def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
@@ -300,7 +308,7 @@ class ObjectDecoder(nn.Module):
             "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
-            "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0) ** PRESENCE_POWER,
+            "presence": presence(attn),
             "shape": (b, n_slots),
             "image": image,
             "frame": frame,
