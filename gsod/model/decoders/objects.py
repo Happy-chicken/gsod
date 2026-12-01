@@ -208,17 +208,18 @@ class SplitHead(nn.Module):
         return p["mu"] + quat_rotate(p["quat"], p["scale"] * local)
 
     def forward(self, feat: torch.Tensor, parent: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Child features (K, G*SPLIT, d), parent Gaussians (K, G, ...) -> children
-        (K, G*SPLIT, ...), "rgb_shift" instead of "rgb"; parent g's children are g*SPLIT ... ."""
+        """Child features (K, G*SPLIT, d), parent Gaussians (K, G, ...) with "share" (their opacity
+        before presence) -> children (K, G*SPLIT, ...), "rgb_shift" instead of "rgb"; parent g's
+        children are g*SPLIT ... . A child's opacity starts at its parent's share."""
         raw = self.mlp(feat)
-        p = {name: parent[name].repeat_interleave(SPLIT, 1) for name in ("scale", "quat")}
+        p = {name: parent[name].repeat_interleave(SPLIT, 1) for name in ("scale", "quat", "share")}
         mu = self.place(parent, SPLIT_RANGE * torch.tanh(raw[..., 0:3]))
         mu = torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1)  # above the floor
         return {
             "mu": mu,
             "scale": p["scale"] / SPLIT_SHRINK * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(quat_mul(p["quat"], F.normalize(raw[..., 6:10], dim=-1)), dim=-1),
-            "opacity": torch.sigmoid(raw[..., 10]),
+            "opacity": torch.sigmoid(torch.logit(p["share"].clamp(1e-4, 1 - 1e-4)) + raw[..., 10]),
             "rgb_shift": raw[..., 11:14],
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
         }
@@ -337,7 +338,10 @@ class ObjectDecoder(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Children's features after their pixel read (B*K, G*SPLIT, d), parent Gaussians
         (B, K, G, ...) -> the children (B, K, G*SPLIT, ...), scene frame."""
-        children = self.split_head(feat, {name: value.flatten(0, 1) for name, value in parents.items()})
+        parents = {name: value.flatten(0, 1) for name, value in parents.items()}
+        # The parents' opacity before presence (_finish applies presence once, to the children).
+        parents["share"] = parents["opacity"] / state["presence"][:, None].clamp_min(1e-6)
+        children = self.split_head(feat, parents)
         return self._finish(children, state)
 
     def _finish(self, gaussians: dict[str, torch.Tensor], state: dict) -> dict[str, torch.Tensor]:
