@@ -9,13 +9,12 @@
                 centre is at height ez.
 3. Gaussians  ObjectHead: G Gaussians inside the box; a refine round moves
                 them by a residual in the box's pre-tanh coordinates.
-                Colour: a base colour shifted by a learned residual; the base
-                is the slot's colour, or (colour_from_pixels) view 0's pixel
-                under each Gaussian.
+                Colour: view 0's pixel under each Gaussian shifted by a
+                learned residual.
 
 Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
 Opacity = per-slot share of its brightest Gaussian x presence ((attention area /
-AREA_FULL, at most 1) ** presence_power): the attention decides whether a slot
+AREA_FULL, at most 1) ** PRESENCE_POWER): the attention decides whether a slot
 shows, never 0.
 """
 
@@ -32,6 +31,8 @@ from gsod.utils.geometry import SceneFrame, camera_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.004
+# presence = (area / AREA_FULL, at most 1) ** this: < 1 lifts small slots toward opaque.
+PRESENCE_POWER = 0.5
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Initial Gaussian scale, as a fraction of the initial box (not the current one).
@@ -182,16 +183,9 @@ class ObjectDecoder(nn.Module):
         gaussians_per_slot: int,
         hidden_dim: int,
         image_size: tuple[int, int],
-        *,
-        colour_from_pixels: bool = False,
-        presence_power: float = 1.0,
     ):
-        """colour_from_pixels: base colour = view 0's pixel under each Gaussian (else the slot's
-        colour); presence_power: presence = (attention area / AREA_FULL, at most 1) ** this."""
         super().__init__()
         self.image_size = tuple(image_size)
-        self.colour_from_pixels = colour_from_pixels
-        self.presence_power = presence_power
         d = int(hidden_dim)
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
@@ -215,10 +209,10 @@ class ObjectDecoder(nn.Module):
         {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)} and the
         state for decode(); scene frame."""
         b, n_slots = slots.shape[:2]
-        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
+        anchor_init, _ = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
-        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
+        slots, anchor_init, ray = (x.flatten(0, 1) for x in (slots, anchor_init, ray))
         K = slots.shape[0]
         anchor, extent = self.region(slots, anchor_init, ray)
         state = {
@@ -226,8 +220,7 @@ class ObjectDecoder(nn.Module):
             "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
-            "colour": colour,
-            "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0) ** self.presence_power,
+            "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0) ** PRESENCE_POWER,
             "shape": (b, n_slots),
             "image": image,
             "frame": frame,
@@ -247,12 +240,9 @@ class ObjectDecoder(nn.Module):
         for layer in self.layers:
             q = layer(q, state["k"], state["v"])
         gaussians, p = self.head(q, state["anchor"], state["extent"], state["p"] if residual else None)
-        if self.colour_from_pixels:  # view 0's pixel under each Gaussian
-            b = state["shape"][0]
-            mu = gaussians["mu"].unflatten(0, (b, -1)).flatten(1, 2)  # (B, K*G, 3)
-            base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
-        else:  # the slot's colour
-            base = state["colour"][:, None]
+        # Colour: view 0's pixel under each Gaussian + a residual.
+        mu = gaussians["mu"].unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*G, 3)
+        base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
         gaussians["rgb"] = shift_colour(base, gaussians.pop("rgb_shift"))
         # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]

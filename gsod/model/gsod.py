@@ -5,7 +5,7 @@ batch of scenes at once.
     decode_objects            object slot -> box on the floor at its anchor ->
                               Gaussians in it, fainter as its attention shrinks
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    refine_iters rounds: each object Gaussian reads points around its
+    refine                    REFINE_ITERS rounds: each object Gaussian reads points around its
                               view-0 pixel, decoding continues from its q; the first round places
                               the Gaussians anew, later ones move them by a residual
     render                    all Gaussians blended together; masks from the
@@ -29,6 +29,10 @@ from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
+# Refine rounds (lifter + object decoder) after the sketch; rounds after the first move the
+# Gaussians by a residual.
+REFINE_ITERS = 2
+
 
 class GSODModel(nn.Module):
     def __init__(
@@ -43,15 +47,9 @@ class GSODModel(nn.Module):
         decoder_hidden_dim: int,
         focal_ratio: tuple[float, float],
         near: float,
-        colour_from_pixels: bool = False,
-        refine_iters: int = 1,
-        presence_power: float = 1.0,
     ):
-        """num_slots: K, the background slot included. colour_from_pixels, presence_power: see
-        ObjectDecoder; refine_iters: lifter + decoder rounds after the sketch (>= 1)."""
+        """num_slots: K, the background slot included."""
         super().__init__()
-        assert refine_iters >= 1, "refine_iters must be >= 1"
-        self.refine_iters = refine_iters
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
         self.input_size = input_size
@@ -60,14 +58,7 @@ class GSODModel(nn.Module):
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
-        self.obj_decoder = ObjectDecoder(
-            z_dim,
-            gaussians_per_slot,
-            decoder_hidden_dim,
-            image_size,
-            colour_from_pixels=colour_from_pixels,
-            presence_power=presence_power,
-        )
+        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
         self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size)
 
@@ -182,7 +173,7 @@ class GSODModel(nn.Module):
         # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q.
         # Round 1 places the Gaussians anew; later rounds move them from where they are.
         q, mid = state["q"], []
-        for i in range(self.refine_iters):
+        for i in range(REFINE_ITERS):
             if i > 0:  # the previous round's render: auxiliary loss
                 mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])
             q = self.lifter(q, state["mu"], images[:, 0], attn[:, 1:], frame)
