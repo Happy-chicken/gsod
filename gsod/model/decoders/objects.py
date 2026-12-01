@@ -58,6 +58,9 @@ SCALE_FRACTION = 0.1
 QUERY_STD = 2.0
 # Transformer: heads, slot tokens, layers; RegionHead MLP width.
 N_HEADS, N_TOKENS, N_LAYERS = 4, 8, 2
+# Decoder layers per refine round (the sketch has N_LAYERS: its first self-attention sees only
+# the shared queries; a refine round's q already knows its slot and pixels).
+REFINE_LAYERS = 1
 REGION_HIDDEN = 64
 
 
@@ -265,7 +268,7 @@ class ObjectDecoder(nn.Module):
         self.head = ObjectHead(d)
         # Each refine round: its own layers and head.
         self.refine_layers = nn.ModuleList(
-            nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS)) for _ in range(REFINE_ITERS)
+            nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(REFINE_LAYERS)) for _ in range(REFINE_ITERS)
         )
         self.refine_heads = nn.ModuleList(ObjectHead(d, residual=True) for _ in range(REFINE_ITERS))
         # Split: a child embedding per child (small: children differ by where they start), its head.
