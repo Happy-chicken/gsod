@@ -1,9 +1,10 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) before refinement
-        + box * mean object box half size + opacity * binary entropy of the object opacities,
-          both from late_start of training on
+        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of the renders before the last refine
+          round (the sketch and each earlier round), averaged
+        + box * mean object box half size + opacity * mean binary entropy of the objects' rendered
+          alpha per pixel, both from late_start of training on
 """
 
 from __future__ import annotations
@@ -40,13 +41,11 @@ def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -
     return (num / den).mean()
 
 
-def opacity_entropy(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
-    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean binary entropy of the
-    opacities before presence, slots weighted by presence: low when every Gaussian is opaque or
-    gone, high for a haze of half-transparent ones."""
-    o = (opacity / presence[..., None].clamp_min(1e-6)).clamp(1e-6, 1 - 1e-6)
-    entropy = -(o * o.log() + (1 - o) * (1 - o).log()).mean(-1)  # (B, K-1)
-    return (presence * entropy).sum() / presence.sum().clamp_min(1e-6)
+def alpha_entropy(alpha: torch.Tensor) -> torch.Tensor:
+    """The objects' rendered alpha (..., H, W) -> its mean binary entropy over pixels: low when
+    every pixel is fully covered by an object or not at all, high for haze and holes."""
+    a = alpha.clamp(1e-6, 1 - 1e-6)
+    return -(a * a.log() + (1 - a) * (1 - a).log()).mean()
 
 
 class GSODLoss(nn.Module):
@@ -67,17 +66,23 @@ class GSODLoss(nn.Module):
         }
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
         if "rgb_pre" in outputs and cfg.refine_aux > 0:
-            pre = outputs["rgb_pre"].flatten(0, -4)
-            terms["refine_aux"] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * images - 1.0) + cfg.ssim * (
-                1.0 - ssim(pre, images)
-            )
+            earlier = [outputs["rgb_pre"]]  # the sketch, then each refine round before the last
+            if "rgb_mid" in outputs:
+                earlier += list(outputs["rgb_mid"].unbind(1))
+            aux = []
+            for render in earlier:
+                pre = render.flatten(0, -4)
+                aux.append(
+                    cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * images - 1.0) + cfg.ssim * (1.0 - ssim(pre, images))
+                )
+            terms["refine_aux"] = sum(aux) / len(aux)
             weights["refine_aux"] = cfg.refine_aux
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
-            if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
-                terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
+            if cfg.opacity > 0 and "obj_alpha" in outputs:  # solid objects: no half-transparent haze
+                terms["opacity"] = alpha_entropy(outputs["obj_alpha"])
                 weights["opacity"] = cfg.opacity
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}

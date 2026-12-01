@@ -1,5 +1,6 @@
-"""PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features, rgb, its slot's
-ownership; deformable sampling) -> a refined q, decoded on by the object decoder."""
+"""PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features at full
+resolution, rgb, its slot's ownership; deformable sampling) -> a refined q, decoded on by the
+object decoder."""
 
 from __future__ import annotations
 
@@ -15,6 +16,28 @@ from gsod.utils.geometry import SceneFrame, project
 N_POINTS = 4  # points each Gaussian samples around its view-0 pixel
 
 
+def view0_pixels(mu: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
+    """Scene-frame points (B, N, 3) -> their view-0 pixels (B, N, 2), pixel centres at integers;
+    no gradient to the points (where a Gaussian reads is not trained through the image)."""
+    cam = (mu.detach() - frame.origin[:, None]) @ frame.rot
+    return project(cam, frame.intrinsics)
+
+
+def to_grid(uv: torch.Tensor, image_size: tuple[int, int]) -> torch.Tensor:
+    """Pixels (..., 2) -> grid_sample coordinates in [-1, 1] (align_corners=False)."""
+    h, w = image_size
+    return (uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1
+
+
+def pixel_colours(
+    mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame, image_size: tuple[int, int]
+) -> torch.Tensor:
+    """Scene-frame points (B, N, 3), view-0 image (B, 3, H, W) -> the image's colour at each
+    point's view-0 pixel (B, N, 3), bilinear; the nearest border colour outside the image."""
+    grid = to_grid(view0_pixels(mu, frame), image_size)[:, :, None]  # (B, N, 1, 2)
+    return F.grid_sample(image, grid, align_corners=False, padding_mode="border")[..., 0].transpose(1, 2)
+
+
 def sample_own_pixels(
     mu: torch.Tensor,
     offsets: torch.Tensor,
@@ -25,16 +48,11 @@ def sample_own_pixels(
     image_size: tuple[int, int],
 ) -> torch.Tensor:
     """Gaussian centres mu (B, K, G, 3), offsets (B, K, G, M, 2) in pixels, slot attention maps
-    (B, K, s, s), encoder map (B, C, s, s), view-0 image (B, 3, H, W) -> at each centre's view-0
+    (B, K, s, s), encoder map (B, C, H, W), view-0 image (B, 3, H, W) -> at each centre's view-0
     pixel + offsets: [features, rgb, its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
     b, k, g, m = offsets.shape[:4]
-    h, w = image_size
-    size = mu.new_tensor([w, h])
-    # Project the centres into view 0 (pixel centres at integers).
-    cam = (mu.flatten(1, 2).detach() - frame.origin[:, None]) @ frame.rot  # (B, N, 3)
-    uv = project(cam, frame.intrinsics)
-    points = uv[:, :, None] + offsets.flatten(1, 2)  # (B, N, M, 2)
-    grid = (points + 0.5) / size * 2 - 1
+    uv = view0_pixels(mu.flatten(1, 2), frame)  # (B, N, 2)
+    grid = to_grid(uv[:, :, None] + offsets.flatten(1, 2), image_size)  # (B, N, M, 2)
 
     def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
         return F.grid_sample(x, grid, align_corners=False).permute(0, 2, 3, 1)
@@ -57,7 +75,7 @@ class PixelLifter(nn.Module):
         super().__init__()
         self.input_size = input_size
         self.image_size = tuple(image_size)
-        self.encoder = UNetEncoder(z_dim)  # pixel features, s x s
+        self.encoder = UNetEncoder(z_dim)  # pixel features, full resolution
         # Sampled [features, rgb, ownership] -> q (zero at first).
         self.pixel_to_q = nn.Linear(z_dim + 4, d)
         nn.init.zeros_(self.pixel_to_q.weight)
@@ -83,7 +101,7 @@ class PixelLifter(nn.Module):
         """q (B*K, G, d), Gaussian centres mu (B, K, G, 3), view-0 image (B, 3, H, W), the object
         slots' attention (B, K, s*s) -> q + what each Gaussian sees (B*K, G, d)."""
         side = (self.input_size, self.input_size)
-        enc = self.encoder(F.interpolate(image, size=side, mode="bilinear", align_corners=False))  # (B, C, s, s)
+        enc = self.encoder(image)  # (B, C, H, W)
         attn = attn.unflatten(2, side)  # (B, K, s, s)
         shape = mu.shape[:2]
         offsets = self.to_offsets(q).unflatten(-1, (N_POINTS, 2)).unflatten(0, shape)  # (B, K, G, M, 2)

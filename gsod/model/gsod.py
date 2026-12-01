@@ -5,7 +5,9 @@ batch of scenes at once.
     decode_objects            object slot -> box on the floor at its anchor ->
                               Gaussians in it, fainter as its attention shrinks
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    objects decoded on once from points around each Gaussian's view-0 pixel
+    refine                    refine_iters rounds: each object Gaussian reads points around its
+                              view-0 pixel, decoding continues from its q; the first round places
+                              the Gaussians anew, later ones move them by a residual
     render                    all Gaussians blended together; masks from the
                               same blending
 
@@ -41,9 +43,15 @@ class GSODModel(nn.Module):
         decoder_hidden_dim: int,
         focal_ratio: tuple[float, float],
         near: float,
+        colour_from_pixels: bool = False,
+        refine_iters: int = 1,
+        presence_power: float = 1.0,
     ):
-        """num_slots: K, the background slot included."""
+        """num_slots: K, the background slot included. colour_from_pixels, presence_power: see
+        ObjectDecoder; refine_iters: lifter + decoder rounds after the sketch (>= 1)."""
         super().__init__()
+        assert refine_iters >= 1, "refine_iters must be >= 1"
+        self.refine_iters = refine_iters
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
         self.input_size = input_size
@@ -52,7 +60,14 @@ class GSODModel(nn.Module):
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
-        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
+        self.obj_decoder = ObjectDecoder(
+            z_dim,
+            gaussians_per_slot,
+            decoder_hidden_dim,
+            image_size,
+            colour_from_pixels=colour_from_pixels,
+            presence_power=presence_power,
+        )
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
         self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size)
 
@@ -71,13 +86,18 @@ class GSODModel(nn.Module):
         return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
 
     def decode_objects(
-        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
+        self,
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        colours: torch.Tensor,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
-        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3)
-        -> world Gaussians (B, K-1, G, ...), the box {"extent" (B, K-1, 3, scene
+        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
+        (B, 3, H, W) -> world Gaussians (B, K-1, G, ...), the box {"extent" (B, K-1, 3, scene
         frame), "box" (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3) world},
         the decoder state for the refine."""
-        local, box, state = self.obj_decoder(slots, attn, colours, frame)
+        local, box, state = self.obj_decoder(slots, attn, colours, frame, image)
         box = {
             "extent": box["extent"],
             "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),
@@ -146,7 +166,8 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
+        the images (None: the default camera) -> render outputs (B, ...), attention and boxes;
+        in training also "obj_alpha" (B, V, 1, H, W), the object Gaussians' alpha alone."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -155,16 +176,25 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        objects, box, state = self.decode_objects(slots, attn[:, 1:], colours, frame)  # the sketch
+        objects, box, state = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])  # the sketch
+        cams = (cam2world, self.image_size, intrinsics, self.near)
 
         # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q.
-        q = self.lifter(state["q"], state["mu"], images[:, 0], attn[:, 1:], frame)
-        refined, _ = self.obj_decoder.decode(q, state)
+        # Round 1 places the Gaussians anew; later rounds move them from where they are.
+        q, mid = state["q"], []
+        for i in range(self.refine_iters):
+            if i > 0:  # the previous round's render: auxiliary loss
+                mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])
+            q = self.lifter(q, state["mu"], images[:, 0], attn[:, 1:], frame)
+            refined, q, state["p"] = self.obj_decoder.decode(q, state, i > 0)
+            state["mu"] = refined["mu"]
 
-        out = self.render(to_world(refined, frame), floor, cam2world, intrinsics)
+        world = to_world(refined, frame)
+        out = self.render(world, floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
-        out["opacity"] = refined["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
-        out["presence"] = state["presence"].view(*refined["opacity"].shape[:2])  # (B, K-1)
-        cams = (cam2world, self.image_size, intrinsics, self.near)
         out["rgb_pre"] = splat(self.merge(objects, floor), *cams)["rgb"]  # the sketch: auxiliary loss, panels
+        if mid:
+            out["rgb_mid"] = torch.stack(mid, 1)  # (B, R-1, V, 3, H, W): rounds before the last
+        if self.training:  # the objects alone, for the opacity loss
+            out["obj_alpha"] = splat({name: value.flatten(1, 2) for name, value in world.items()}, *cams)["alpha"]
         return out

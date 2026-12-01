@@ -16,7 +16,7 @@ class LossConfig:
     late_start: float = 0.3  # box and opacity from this fraction of training on
     refine_aux: float = 0.5  # MSE + SSIM terms on the render before refinement
     box: float = 0.005  # mean box half size (keeps boxes tight)
-    opacity: float = 0.01  # binary entropy of the object opacities (opaque or gone, no haze)
+    opacity: float = 0.01  # binary entropy of the objects' rendered alpha per pixel (solid, no haze)
 
 
 @dataclass
@@ -29,6 +29,9 @@ class BaseConfig:
     gaussians_per_slot: int = 512
     decoder_hidden_dim: int = 128
     near: float = 0.1
+    colour_from_pixels: bool = False  # object Gaussians' base colour: view 0's pixel under each (else the slot's)
+    refine_iters: int = 1  # lifter + decoder rounds; rounds after the first move the Gaussians by a residual
+    presence_power: float = 1.0  # slot presence = (attention area / AREA_FULL, at most 1) ** this
 
     # --- optimisation (ramps as fractions of training)
     epochs: int = 100

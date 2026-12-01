@@ -258,8 +258,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--attn-iter", type=int, default=None)
     parser.add_argument("--gaussians-per-slot", type=int, default=None)
     parser.add_argument("--decoder-hidden-dim", type=int, default=None)
+    parser.add_argument(
+        "--colour-from-pixels",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="object Gaussians' base colour from view 0's pixel under each",
+    )
+    parser.add_argument("--refine-iters", type=int, default=None, help="lifter + decoder refine rounds")
+    parser.add_argument("--presence-power", type=float, default=None, help="slot presence exponent")
     parser.add_argument("--box", type=float, default=None, help="box size penalty weight; 0 = off")
-    parser.add_argument("--opacity", type=float, default=None, help="opacity entropy weight; 0 = off")
+    parser.add_argument("--opacity", type=float, default=None, help="object alpha entropy weight; 0 = off")
     parser.add_argument("--late-start", type=float, default=None, help="box and opacity from this fraction on")
     parser.add_argument("--train-scenes", type=int, default=None, help="first N training scenes")
     parser.add_argument("--val-scenes", type=int, default=None, help="first N val scenes")

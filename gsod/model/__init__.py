@@ -22,6 +22,9 @@ def build_model(cfg: BaseConfig) -> GSODModel:
         decoder_hidden_dim=cfg.decoder_hidden_dim,
         focal_ratio=tuple(cfg.dataset_focal_ratio),
         near=cfg.near,
+        colour_from_pixels=cfg.colour_from_pixels,
+        refine_iters=cfg.refine_iters,
+        presence_power=cfg.presence_power,
     )
 
 

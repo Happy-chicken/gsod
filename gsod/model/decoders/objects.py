@@ -7,11 +7,16 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Gaussians  ObjectHead: G Gaussians inside the box.
+3. Gaussians  ObjectHead: G Gaussians inside the box; a refine round moves
+                them by a residual in the box's pre-tanh coordinates.
+                Colour: a base colour shifted by a learned residual; the base
+                is the slot's colour, or (colour_from_pixels) view 0's pixel
+                under each Gaussian.
 
 Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
-Opacity = per-slot share of its brightest Gaussian x presence (attention area /
-AREA_FULL, at most 1): the attention decides whether a slot shows, never 0.
+Opacity = per-slot share of its brightest Gaussian x presence ((attention area /
+AREA_FULL, at most 1) ** presence_power): the attention decides whether a slot
+shows, never 0.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
+from gsod.model.lifter import pixel_colours
 from gsod.utils.geometry import SceneFrame, camera_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -105,7 +111,7 @@ class RegionHead(nn.Module):
 
 
 class ObjectHead(nn.Module):
-    """Gaussian feature -> one Gaussian."""
+    """Gaussian feature -> one Gaussian (its colour as a residual on a base colour)."""
 
     def __init__(self, d_model: int):
         super().__init__()
@@ -122,11 +128,14 @@ class ObjectHead(nn.Module):
         feat: torch.Tensor,
         anchor: torch.Tensor,
         extent: torch.Tensor,
-        colour: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """feat (K, G, d), box anchor (K, 2), half sizes / slot colour (K, 3) -> Gaussians (K, G, ...)."""
+        prev: torch.Tensor | None = None,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """feat (K, G, d), box anchor (K, 2), half sizes (K, 3), the previous round's box
+        coordinates before tanh (K, G, 3; None: absolute) -> Gaussians (K, G, ...) with
+        "rgb_shift" (logit residual on the base colour) instead of "rgb", these coordinates."""
         raw = self.mlp(feat)
-        t = torch.tanh(raw[..., 0:3])  # position in the box, [-1, 1]^3
+        p = raw[..., 0:3] if prev is None else prev + raw[..., 0:3]
+        t = torch.tanh(p)  # position in the box, [-1, 1]^3
         xy = anchor[:, None] + extent[:, None, :2] * t[..., :2]
         # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
         lo = BACKGROUND_THICKNESS
@@ -138,9 +147,9 @@ class ObjectHead(nn.Module):
             "scale": SCALE_FRACTION * BOX_INIT * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(raw[..., 6:10], dim=-1),
             "opacity": torch.sigmoid(raw[..., 10]),
-            "rgb": shift_colour(colour[:, None], raw[..., 11:14]),  # slot colour + a residual
+            "rgb_shift": raw[..., 11:14],
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
-        }
+        }, p
 
 
 class DecoderLayer(nn.Module):
@@ -173,9 +182,16 @@ class ObjectDecoder(nn.Module):
         gaussians_per_slot: int,
         hidden_dim: int,
         image_size: tuple[int, int],
+        *,
+        colour_from_pixels: bool = False,
+        presence_power: float = 1.0,
     ):
+        """colour_from_pixels: base colour = view 0's pixel under each Gaussian (else the slot's
+        colour); presence_power: presence = (attention area / AREA_FULL, at most 1) ** this."""
         super().__init__()
         self.image_size = tuple(image_size)
+        self.colour_from_pixels = colour_from_pixels
+        self.presence_power = presence_power
         d = int(hidden_dim)
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
@@ -187,10 +203,15 @@ class ObjectDecoder(nn.Module):
         self.head = ObjectHead(d)
 
     def forward(
-        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
+        self,
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        colours: torch.Tensor,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
         """Object slots (B, K, C), their attention (B, K, N), token colours
-        (B, N, 3), view 0's SceneFrames -> Gaussians (B, K, G, ...), the box
+        (B, N, 3), view 0's SceneFrames and image (B, 3, H, W) -> Gaussians (B, K, G, ...), the box
         {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)} and the
         state for decode(); scene frame."""
         b, n_slots = slots.shape[:2]
@@ -206,22 +227,34 @@ class ObjectDecoder(nn.Module):
             "anchor": anchor,
             "extent": extent,
             "colour": colour,
-            "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
+            "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0) ** self.presence_power,
             "shape": (b, n_slots),
+            "image": image,
+            "frame": frame,
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
-        gaussians, state["q"] = self.decode(self.queries.expand(K, -1, -1), state)
+        gaussians, state["q"], state["p"] = self.decode(self.queries.expand(K, -1, -1), state)
         state["mu"] = gaussians["mu"]  # where the lifter samples
         return gaussians, box, state
 
-    def decode(self, q: torch.Tensor, state: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    def decode(
+        self, q: torch.Tensor, state: dict, residual: bool = False
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens) ->
-        Gaussians (B, K, G, ...) in the box, and q after the layers."""
+        Gaussians (B, K, G, ...) in the box, q after the layers, their box coordinates before
+        tanh (B*K, G, 3). residual: move the Gaussians from state["p"] instead of placing them anew."""
         for layer in self.layers:
             q = layer(q, state["k"], state["v"])
-        gaussians = self.head(q, state["anchor"], state["extent"], state["colour"])
+        gaussians, p = self.head(q, state["anchor"], state["extent"], state["p"] if residual else None)
+        if self.colour_from_pixels:  # view 0's pixel under each Gaussian
+            b = state["shape"][0]
+            mu = gaussians["mu"].unflatten(0, (b, -1)).flatten(1, 2)  # (B, K*G, 3)
+            base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
+        else:  # the slot's colour
+            base = state["colour"][:, None]
+        gaussians["rgb"] = shift_colour(base, gaussians.pop("rgb_shift"))
         # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]
         gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * state["presence"][:, None]
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, q
+        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, q, p

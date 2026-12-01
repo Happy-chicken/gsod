@@ -99,6 +99,9 @@ MODEL_FIELDS = (
     "gaussians_per_slot",
     "decoder_hidden_dim",
     "near",
+    "colour_from_pixels",
+    "refine_iters",
+    "presence_power",
 )
 
 
