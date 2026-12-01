@@ -1,6 +1,6 @@
 """PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features at full
 resolution, rgb, its slot's ownership; deformable sampling) -> a refined q, decoded on by the
-object decoder."""
+object decoder. Each refine round reads with its own sampler (offsets, weights, projection)."""
 
 from __future__ import annotations
 
@@ -62,20 +62,12 @@ def sample_own_pixels(
     return torch.cat([sample(enc), sample(image), ownership], -1).unflatten(1, (k, g))
 
 
-class PixelLifter(nn.Module):
-    """q (B*K, G, d) + what each Gaussian sees in view 0 -> refined q (B*K, G, d)."""
+class PixelSampler(nn.Module):
+    """One refine round's reading: q -> deformable points around each Gaussian's view-0 pixel ->
+    q + what it sees (zero at first)."""
 
-    def __init__(
-        self,
-        z_dim: int,
-        d: int,
-        input_size: int,
-        image_size: tuple[int, int],
-    ):
+    def __init__(self, z_dim: int, d: int):
         super().__init__()
-        self.input_size = input_size
-        self.image_size = tuple(image_size)
-        self.encoder = UNetEncoder(z_dim)  # pixel features, full resolution
         # Sampled [features, rgb, ownership] -> q (zero at first).
         self.pixel_to_q = nn.Linear(z_dim + 4, d)
         nn.init.zeros_(self.pixel_to_q.weight)
@@ -90,22 +82,47 @@ class PixelLifter(nn.Module):
             self.to_weights.weight.zero_()
             self.to_weights.bias.zero_()
 
+
+class PixelLifter(nn.Module):
+    """q (B*K, G, d) + what each Gaussian sees in view 0 -> refined q (B*K, G, d). One U-Net
+    for every round; each round its own sampler."""
+
+    def __init__(
+        self,
+        z_dim: int,
+        d: int,
+        input_size: int,
+        image_size: tuple[int, int],
+        rounds: int,
+    ):
+        super().__init__()
+        self.input_size = input_size
+        self.image_size = tuple(image_size)
+        self.encoder = UNetEncoder(z_dim)  # pixel features, full resolution
+        self.samplers = nn.ModuleList(PixelSampler(z_dim, d) for _ in range(rounds))
+
+    def encode(self, image: torch.Tensor) -> torch.Tensor:
+        """View-0 image (B, 3, H, W) -> U-Net features (B, C, H, W), once for every round."""
+        return self.encoder(image)
+
     def forward(
         self,
+        round_: int,
         q: torch.Tensor,
         mu: torch.Tensor,
         image: torch.Tensor,
+        enc: torch.Tensor,
         attn: torch.Tensor,
         frame: SceneFrame,
     ) -> torch.Tensor:
-        """q (B*K, G, d), Gaussian centres mu (B, K, G, 3), view-0 image (B, 3, H, W), the object
-        slots' attention (B, K, s*s) -> q + what each Gaussian sees (B*K, G, d)."""
-        side = (self.input_size, self.input_size)
-        enc = self.encoder(image)  # (B, C, H, W)
-        attn = attn.unflatten(2, side)  # (B, K, s, s)
+        """Refine round round_, q (B*K, G, d), Gaussian centres mu (B, K, G, 3), view-0 image
+        (B, 3, H, W) and its features encode(image), the object slots' attention (B, K, s*s)
+        -> q + what each Gaussian sees (B*K, G, d)."""
+        sampler = self.samplers[round_]
+        attn = attn.unflatten(2, (self.input_size, self.input_size))  # (B, K, s, s)
         shape = mu.shape[:2]
-        offsets = self.to_offsets(q).unflatten(-1, (N_POINTS, 2)).unflatten(0, shape)  # (B, K, G, M, 2)
-        weights = self.to_weights(q).softmax(-1).unflatten(0, shape)  # (B, K, G, M)
+        offsets = sampler.to_offsets(q).unflatten(-1, (N_POINTS, 2)).unflatten(0, shape)  # (B, K, G, M, 2)
+        weights = sampler.to_weights(q).softmax(-1).unflatten(0, shape)  # (B, K, G, M)
         samples = sample_own_pixels(mu, offsets, attn, enc, image, frame, self.image_size)
         pixel_info = (weights[..., None] * samples).sum(-2).flatten(0, 1)  # (B*K, G, C + 4)
-        return q + self.pixel_to_q(pixel_info)
+        return q + sampler.pixel_to_q(pixel_info)

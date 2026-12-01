@@ -5,9 +5,9 @@ batch of scenes at once.
     decode_objects            object slot -> box on the floor at its anchor ->
                               Gaussians in it, fainter as its attention shrinks
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    REFINE_ITERS rounds: each object Gaussian reads points around its
-                              view-0 pixel, decoding continues from its q; the first round places
-                              the Gaussians anew, later ones move them by a residual
+    refine                    REFINE_ITERS rounds, each with its own sampler, decoder layers and
+                              head: each object Gaussian reads points around its view-0 pixel,
+                              decoding continues from its q and moves it by a residual
     render                    all Gaussians blended together; masks from the
                               same blending
 
@@ -22,16 +22,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import box_corners
+from gsod.model.decoders.objects import REFINE_ITERS, box_corners
 from gsod.model.encoders import DinoEncoder
 from gsod.model.lifter import PixelLifter
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
-
-# Refine rounds (lifter + object decoder) after the sketch; rounds after the first move the
-# Gaussians by a residual.
-REFINE_ITERS = 2
 
 
 class GSODModel(nn.Module):
@@ -60,7 +56,7 @@ class GSODModel(nn.Module):
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
-        self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size)
+        self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size, REFINE_ITERS)
 
     def networks(self) -> dict[str, nn.Module]:
         """Named networks (checkpoint files)."""
@@ -170,14 +166,14 @@ class GSODModel(nn.Module):
         objects, box, state = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])  # the sketch
         cams = (cam2world, self.image_size, intrinsics, self.near)
 
-        # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q.
-        # Round 1 places the Gaussians anew; later rounds move them from where they are.
-        q, mid = state["q"], []
+        # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q
+        # and moves it from where it is. Each round its own sampler, layers and head.
+        q, mid, enc = state["q"], [], self.lifter.encode(images[:, 0])
         for i in range(REFINE_ITERS):
             if i > 0:  # the previous round's render: auxiliary loss
                 mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])
-            q = self.lifter(q, state["mu"], images[:, 0], attn[:, 1:], frame)
-            refined, q, state["p"] = self.obj_decoder.decode(q, state, i > 0)
+            q = self.lifter(i, q, state["mu"], images[:, 0], enc, attn[:, 1:], frame)
+            refined, q, state["p"] = self.obj_decoder.decode(q, state, i)
             state["mu"] = refined["mu"]
 
         world = to_world(refined, frame)

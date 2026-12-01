@@ -7,8 +7,10 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Gaussians  ObjectHead: G Gaussians inside the box; a refine round moves
-                them by a residual in the box's pre-tanh coordinates.
+3. Gaussians  ObjectHead: G Gaussians inside the box (the sketch). Then
+                REFINE_ITERS refine rounds, each with its own decoder layers
+                and head (DETR3D / GaussianFormer style): a round moves the
+                Gaussians by a residual in the box's pre-tanh coordinates.
                 Colour: view 0's pixel under each Gaussian shifted by a
                 learned residual.
 
@@ -33,6 +35,8 @@ from gsod.utils.geometry import SceneFrame, camera_directions
 AREA_FULL = 0.004
 # presence = (area / AREA_FULL, at most 1) ** this: < 1 lifts small slots toward opaque.
 PRESENCE_POWER = 0.5
+# Refine rounds after the sketch (lifter read + own decoder layers and head each).
+REFINE_ITERS = 2
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Initial Gaussian scale, as a fraction of the initial box (not the current one).
@@ -114,11 +118,14 @@ class RegionHead(nn.Module):
 class ObjectHead(nn.Module):
     """Gaussian feature -> one Gaussian (its colour as a residual on a base colour)."""
 
-    def __init__(self, d_model: int):
+    def __init__(self, d_model: int, residual: bool = False):
+        """residual: a refine round's head; its position residual starts at zero."""
         super().__init__()
         self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
             out = self.mlp[-1]
+            if residual:
+                out.weight[:3].zero_()  # Gaussians start where the previous round left them
             out.weight[3:].mul_(0.1)
             out.weight[14:].zero_()  # view-independent at first
             out.bias.zero_()
@@ -192,9 +199,14 @@ class ObjectDecoder(nn.Module):
         self.to_k = nn.Linear(z_dim, N_TOKENS * d)
         self.to_v = nn.Linear(z_dim, N_TOKENS * d)
         self.norm_kv = nn.LayerNorm(d)
-        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))
+        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))  # the sketch
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
+        # Each refine round: its own layers and head.
+        self.refine_layers = nn.ModuleList(
+            nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS)) for _ in range(REFINE_ITERS)
+        )
+        self.refine_heads = nn.ModuleList(ObjectHead(d, residual=True) for _ in range(REFINE_ITERS))
 
     def forward(
         self,
@@ -232,14 +244,19 @@ class ObjectDecoder(nn.Module):
         return gaussians, box, state
 
     def decode(
-        self, q: torch.Tensor, state: dict, residual: bool = False
+        self, q: torch.Tensor, state: dict, round_: int | None = None
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens) ->
         Gaussians (B, K, G, ...) in the box, q after the layers, their box coordinates before
-        tanh (B*K, G, 3). residual: move the Gaussians from state["p"] instead of placing them anew."""
-        for layer in self.layers:
+        tanh (B*K, G, 3). round_: None for the sketch (Gaussians placed anew); refine round
+        round_ uses its own layers and head and moves the Gaussians from state["p"]."""
+        if round_ is None:
+            layers, head, prev = self.layers, self.head, None
+        else:
+            layers, head, prev = self.refine_layers[round_], self.refine_heads[round_], state["p"]
+        for layer in layers:
             q = layer(q, state["k"], state["v"])
-        gaussians, p = self.head(q, state["anchor"], state["extent"], state["p"] if residual else None)
+        gaussians, p = head(q, state["anchor"], state["extent"], prev)
         # Colour: view 0's pixel under each Gaussian + a residual.
         mu = gaussians["mu"].unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*G, 3)
         base = pixel_colours(mu, state["image"], state["frame"], self.image_size).reshape(gaussians["mu"].shape)
