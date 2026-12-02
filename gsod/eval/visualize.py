@@ -90,7 +90,7 @@ def draw_boxes(
 
 def _slot_caption(row: dict) -> str:
     target = f" #{row['gt_object']}" if row["gt_object"] >= 0 else ""
-    return f"s{row['slot']} {row['role']}{target} occ{row['occupancy']:.2f} area{row['area']:.4f}"
+    return f"s{row['slot']} {row['role']}{target} occ{row['occupancy']:.2f}"
 
 
 def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
