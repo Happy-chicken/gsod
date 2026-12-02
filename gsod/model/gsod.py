@@ -1,19 +1,8 @@
-"""Slot model: view 0 -> slots -> Gaussians -> splatted into every view; a
-batch of scenes at once.
+"""Slot model: view 0 -> slots -> Gaussians -> splatted into every view (a batch of scenes).
 
-    encode / slot attention   view 0 -> background slot + K-1 object slots
-    decode_objects            object slot -> box on the floor at its anchor ->
-                              Gaussians in it, fainter as its attention shrinks
-    decode_background         background slot -> flat Gaussians on the floor
-    refine                    REFINE_ITERS rounds, each with its own sampler, decoder layers and
-                              head: each object Gaussian reads points around its view-0 pixel,
-                              decoding continues from its q and moves it by a residual
-    split                     each parent -> SPLIT children (own pixel read, then a head)
-    render                    all Gaussians blended together; masks from the
-                              same blending
-
-Decoders work in view 0's scene frame (utils/geometry.py). Slot 0 is the
-background.
+slot attention -> background slot + K-1 object slots; background -> flat floor Gaussians; objects ->
+sketch, REFINE_ITERS refine rounds (each after a pixel read), split; all rendered together, masks from
+the same blending. Decoders work in view 0's scene frame (utils/geometry.py).
 """
 
 from __future__ import annotations
