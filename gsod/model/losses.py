@@ -3,8 +3,9 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of each render before the split
           (the sketch and each refine round's parents), summed: each as strongly supervised
-        + box * mean object box half size + opacity * mean binary entropy of the objects' rendered
-          alpha per pixel, both from late_start of training on
+        + box * mean object box half size + compact * the final object Gaussians' mean
+          log(scale / pixel) - log opacity (small and opaque; empty slots left out), both from
+          late_start of training on
 """
 
 from __future__ import annotations
@@ -41,13 +42,6 @@ def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -
     return (num / den).mean()
 
 
-def alpha_entropy(alpha: torch.Tensor) -> torch.Tensor:
-    """The objects' rendered alpha (..., H, W) -> its mean binary entropy over pixels: low when
-    every pixel is fully covered by an object or not at all, high for haze and holes."""
-    a = alpha.clamp(1e-6, 1 - 1e-6)
-    return -(a * a.log() + (1 - a) * (1 - a).log()).mean()
-
-
 class GSODLoss(nn.Module):
     def __init__(self, cfg: LossConfig):
         super().__init__()
@@ -81,9 +75,9 @@ class GSODLoss(nn.Module):
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
-            if cfg.opacity > 0 and "obj_alpha" in outputs:  # solid objects: no half-transparent haze
-                terms["opacity"] = alpha_entropy(outputs["obj_alpha"])
-                weights["opacity"] = cfg.opacity
+            if cfg.compact > 0 and "compact" in outputs:  # small, opaque Gaussians: no haze
+                terms["compact"] = outputs["compact"]
+                weights["compact"] = cfg.compact
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()

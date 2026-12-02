@@ -156,8 +156,8 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and boxes;
-        in training also "obj_alpha" (B, V, 1, H, W), the object Gaussians' alpha alone."""
+        the images (None: the default camera) -> render outputs (B, ...), attention, boxes and
+        "compact" (scalar: how far the final object Gaussians are from small and opaque)."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -184,14 +184,12 @@ class GSODModel(nn.Module):
         mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])  # the parents
         feat, at = self.obj_decoder.spawn(q, refined)
         feat = self.lifter(REFINE_ITERS, feat, at, images[:, 0], enc, attn[:, 1:], frame)
-        refined = self.obj_decoder.split(feat, refined, state)
+        refined, compact = self.obj_decoder.split(feat, refined, state)
 
         world = to_world(refined, frame)
         out = self.render(world, floor, cam2world, intrinsics)
-        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
+        out.update(attn=attn, compact=compact, **box)  # attn (B, K, s*s); extent, box, anchor_init
         out["rgb_pre"] = splat(self.merge(objects, floor), *cams)["rgb"]  # the sketch: auxiliary loss, panels
         if mid:
             out["rgb_mid"] = torch.stack(mid, 1)  # (B, R, V, 3, H, W): each refine round's (parents)
-        if self.training:  # the objects alone, for the opacity loss
-            out["obj_alpha"] = splat({name: value.flatten(1, 2) for name, value in world.items()}, *cams)["alpha"]
         return out

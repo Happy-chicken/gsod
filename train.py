@@ -259,8 +259,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gaussians-per-slot", type=int, default=None)
     parser.add_argument("--decoder-hidden-dim", type=int, default=None)
     parser.add_argument("--box", type=float, default=None, help="box size penalty weight; 0 = off")
-    parser.add_argument("--opacity", type=float, default=None, help="object alpha entropy weight; 0 = off")
-    parser.add_argument("--late-start", type=float, default=None, help="box and opacity from this fraction on")
+    parser.add_argument("--compact", type=float, default=None, help="small-and-opaque Gaussian weight; 0 = off")
+    parser.add_argument("--late-start", type=float, default=None, help="box and compact from this fraction on")
     parser.add_argument("--train-scenes", type=int, default=None, help="first N training scenes")
     parser.add_argument("--val-scenes", type=int, default=None, help="first N val scenes")
     parser.add_argument("--monitor-scenes", type=int, default=None, help="first N test scenes")
@@ -283,7 +283,7 @@ def main() -> None:
         values["data_root"] = args.data
     if args.out is not None:
         values["out_dir"] = args.out
-    loss = {k: getattr(args, k) for k in ("box", "opacity", "late_start") if getattr(args, k) is not None}
+    loss = {k: getattr(args, k) for k in ("box", "compact", "late_start") if getattr(args, k) is not None}
     values["loss"] = replace(cfg.loss, **loss)
     cfg = replace(cfg, **values)
 
