@@ -1,6 +1,6 @@
-"""PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features at full
-resolution, rgb, its slot's ownership; deformable sampling) -> a refined q, decoded on by the
-object decoder. Each refine round reads with its own sampler (offsets, weights, projection)."""
+"""PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features, rgb, its slot's
+ownership; deformable sampling) -> a refined q, decoded on by the object decoder. One U-Net (full
+resolution) for every round; each round its own sampler."""
 
 from __future__ import annotations
 
@@ -31,14 +31,17 @@ def sample_own_pixels(
     enc: torch.Tensor,
     image: torch.Tensor,
     frame: SceneFrame,
+    image_size: tuple[int, int],
 ) -> torch.Tensor:
     """Gaussian centres mu (B, K, G, 3), offsets (B, K, G, M, 2) in pixels, slot attention maps
     (B, K, s, s), encoder map (B, C, H, W), view-0 image (B, 3, H, W) -> at each centre's view-0
     pixel + offsets: [features, rgb, its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
     b, k, g, m = offsets.shape[:4]
-    uv = view0_pixels(mu.flatten(1, 2), frame)  # (B, N, 2)
-    h, w = image.shape[-2:]
-    grid = (uv[:, :, None] + offsets.flatten(1, 2) + 0.5) / image.new_tensor([w, h]) * 2 - 1  # (B, N, M, 2)
+    h, w = image_size
+    size = mu.new_tensor([w, h])
+    uv = view0_pixels(mu.flatten(1, 2), frame)  # (B, N, 2), pixel centres at integers
+    points = uv[:, :, None] + offsets.flatten(1, 2)  # (B, N, M, 2)
+    grid = (points + 0.5) / size * 2 - 1
 
     def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
         return F.grid_sample(x, grid, align_corners=False).permute(0, 2, 3, 1)
@@ -49,8 +52,7 @@ def sample_own_pixels(
 
 
 class PixelSampler(nn.Module):
-    """One refine round's reading: q -> deformable points around each Gaussian's view-0 pixel ->
-    q + what it sees (zero at first)."""
+    """One round's reading: q -> points around each Gaussian's view-0 pixel -> what it sees."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
@@ -70,18 +72,19 @@ class PixelSampler(nn.Module):
 
 
 class PixelLifter(nn.Module):
-    """q (B*K, G, d) + what each Gaussian sees in view 0 -> refined q (B*K, G, d). One U-Net
-    for every round; each round its own sampler."""
+    """q (B*K, G, d) + what each Gaussian sees in view 0 -> refined q (B*K, G, d)."""
 
     def __init__(
         self,
         z_dim: int,
         d: int,
         input_size: int,
+        image_size: tuple[int, int],
         rounds: int,
     ):
         super().__init__()
         self.input_size = input_size
+        self.image_size = tuple(image_size)
         self.encoder = UNetEncoder(z_dim)  # pixel features, full resolution
         self.samplers = nn.ModuleList(PixelSampler(z_dim, d) for _ in range(rounds))
 
@@ -99,14 +102,14 @@ class PixelLifter(nn.Module):
         attn: torch.Tensor,
         frame: SceneFrame,
     ) -> torch.Tensor:
-        """Refine round round_, q (B*K, G, d), Gaussian centres mu (B, K, G, 3), view-0 image
-        (B, 3, H, W) and its features encode(image), the object slots' attention (B, K, s*s)
-        -> q + what each Gaussian sees (B*K, G, d)."""
+        """q (B*K, G, d), Gaussian centres mu (B, K, G, 3), view-0 image (B, 3, H, W) and its
+        encode(), the object slots' attention (B, K, s*s) -> q + what each Gaussian sees (B*K, G, d)."""
         sampler = self.samplers[round_]
-        attn = attn.unflatten(2, (self.input_size, self.input_size))  # (B, K, s, s)
+        side = (self.input_size, self.input_size)
+        attn = attn.unflatten(2, side)  # (B, K, s, s)
         shape = mu.shape[:2]
         offsets = sampler.to_offsets(q).unflatten(-1, (N_POINTS, 2)).unflatten(0, shape)  # (B, K, G, M, 2)
         weights = sampler.to_weights(q).softmax(-1).unflatten(0, shape)  # (B, K, G, M)
-        samples = sample_own_pixels(mu, offsets, attn, enc, image, frame)
+        samples = sample_own_pixels(mu, offsets, attn, enc, image, frame, self.image_size)
         pixel_info = (weights[..., None] * samples).sum(-2).flatten(0, 1)  # (B*K, G, C + 4)
         return q + sampler.pixel_to_q(pixel_info)

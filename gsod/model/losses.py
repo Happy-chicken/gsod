@@ -75,7 +75,7 @@ class GSODLoss(nn.Module):
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
-            if cfg.compact > 0 and "compact" in outputs:  # small, opaque Gaussians: no haze
+            if cfg.compact > 0:  # small, opaque Gaussians: no haze
                 terms["compact"] = outputs["compact"]
                 weights["compact"] = cfg.compact
         total = sum(weights[name] * value for name, value in terms.items())
