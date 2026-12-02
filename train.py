@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Train the GS slot model (Lightning, W&B). batch_scenes scenes per step.
 
-    python train.py --dataset clevr567
-    python train.py --dataset room_diverse --train-scenes 500 --val-scenes 50 \
-        --monitor-scenes 20 --epochs 20 --eval-every 2   # quick run
+    python train.py --dataset clevr567 [--data ROOT] [--out DIR] [--resume latest]
+
+Everything else (epochs, lr, model sizes, loss weights, scene subsets) is set in gsod/configs.
 
 val/psnr picks "best"; monitor (test scenes with GT) gives seg/*, diag/*.
 """
@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import lightning as L
@@ -245,25 +245,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset", choices=list(DATASETS), required=True)
     parser.add_argument("--data", default=None, help="dataset root")
     parser.add_argument("--out", default=None, help="checkpoint directory")
-    parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--lr", type=float, default=None)
-    parser.add_argument("--batch-scenes", type=int, default=None, help="scenes per step")
-    parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--num-workers", type=int, default=None)
-    parser.add_argument("--eval-every", type=int, default=None, help="epochs")
-    parser.add_argument("--save-every", type=int, default=None, help="epochs")
-    parser.add_argument("--input-size", type=int, default=None)
-    parser.add_argument("--z-dim", type=int, default=None)
-    parser.add_argument("--num-slots", type=int, default=None)
-    parser.add_argument("--attn-iter", type=int, default=None)
-    parser.add_argument("--gaussians-per-slot", type=int, default=None)
-    parser.add_argument("--decoder-hidden-dim", type=int, default=None)
-    parser.add_argument("--box", type=float, default=None, help="box size penalty weight; 0 = off")
-    parser.add_argument("--compact", type=float, default=None, help="small-and-opaque Gaussian weight; 0 = off")
-    parser.add_argument("--late-start", type=float, default=None, help="box and compact from this fraction on")
-    parser.add_argument("--train-scenes", type=int, default=None, help="first N training scenes")
-    parser.add_argument("--val-scenes", type=int, default=None, help="first N val scenes")
-    parser.add_argument("--monitor-scenes", type=int, default=None, help="first N test scenes")
     parser.add_argument("--resume", default=None, help="checkpoint suffix, e.g. latest")
     return parser.parse_args()
 
@@ -277,15 +258,10 @@ def main() -> None:
             raise FileNotFoundError("--resume needs --out or an existing timestamped run")
         cfg = replace(cfg, out_dir=latest)
 
-    known = {f.name for f in fields(cfg)}
-    values = {k: v for k, v in vars(args).items() if v is not None and k in known}
     if args.data is not None:
-        values["data_root"] = args.data
+        cfg = replace(cfg, data_root=args.data)
     if args.out is not None:
-        values["out_dir"] = args.out
-    loss = {k: getattr(args, k) for k in ("box", "compact", "late_start") if getattr(args, k) is not None}
-    values["loss"] = replace(cfg.loss, **loss)
-    cfg = replace(cfg, **values)
+        cfg = replace(cfg, out_dir=args.out)
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA training requested but torch.cuda.is_available() is False")
