@@ -8,8 +8,8 @@
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
 3. Gaussians  ObjectHead: G Gaussians inside the box (the sketch), then
-                REFINE_ITERS refine rounds, each its own ObjectHead after a lifter
-                read: the box coordinates before tanh move by a residual.
+                REFINE_ITERS refine rounds, each a lifter read, its own decoder layer and
+                ObjectHead: the box coordinates before tanh move by a residual.
 4. Split      SplitHead: each parent -> SPLIT children, one parent sigma out
                 along fixed directions + a residual; colour from view 0's pixels.
 
@@ -114,14 +114,13 @@ class RegionHead(nn.Module):
 
 
 class ObjectHead(nn.Module):
-    """Decoder layers, then Gaussian feature -> one Gaussian (one round: the sketch or a refine)."""
+    """Gaussian feature -> one Gaussian."""
 
     pixel_colour = False  # base colour: the slot's; SplitHead: view 0's pixel under each Gaussian
 
-    def __init__(self, d_model: int, n_layers: int = N_LAYERS, residual: bool = False):
+    def __init__(self, d_model: int, residual: bool = False):
         """residual: the position starts where the previous round (or the parent) left it."""
         super().__init__()
-        self.layers = nn.ModuleList(DecoderLayer(d_model, N_HEADS) for _ in range(n_layers))
         self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
             out = self.mlp[-1]
@@ -133,14 +132,12 @@ class ObjectHead(nn.Module):
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
     def forward(
-        self, q: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor, prev=None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        """q (B*K, G, d), view 0 (B, 3, H, W), prev (see position) -> Gaussians (B, K, G, ...), q
-        after the layers, p, compactness (presence-weighted mean of log(scale / pixel) - log
-        sigmoid(logit): 0 when pixel-sized and opaque)."""
-        for layer in self.layers:
-            q = layer(q, state["k"], state["v"])
-        raw = self.mlp(q)
+        self, feat: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor, prev=None
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None, torch.Tensor]:
+        """feat (B*K, G, d), view 0 (B, 3, H, W), prev (see position) -> Gaussians (B, K, G, ...), p,
+        compactness (presence-weighted mean of log(scale / pixel) - log sigmoid(logit): 0 when
+        pixel-sized and opaque)."""
+        raw = self.mlp(feat)
         mu, p = self.position(raw[..., 0:3], state, prev)
         flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*G, 3)
         base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else state["colour"][:, None]
@@ -158,7 +155,7 @@ class ObjectHead(nn.Module):
         }
         per_slot = ((gaussians["scale"] / pixel).log().mean(-1) - F.logsigmoid(logit)).mean(-1)
         compact = (state["presence"] * per_slot).sum() / state["presence"].sum().clamp_min(1e-6)
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, q, p, compact
+        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, p, compact
 
     def position(self, raw: torch.Tensor, state: dict, prev: torch.Tensor | None):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
@@ -208,7 +205,7 @@ class SplitHead(ObjectHead):
     pixel_colour = True
 
     def __init__(self, d_model: int):
-        super().__init__(d_model, 0, residual=True)
+        super().__init__(d_model, residual=True)
         self.register_buffer("dirs", _sphere_directions(SPLIT), persistent=False)
 
     def place(self, parent: dict[str, torch.Tensor], local: torch.Tensor) -> torch.Tensor:
@@ -242,10 +239,12 @@ class ObjectDecoder(nn.Module):
         self.to_k = nn.Linear(z_dim, N_TOKENS * d)
         self.to_v = nn.Linear(z_dim, N_TOKENS * d)
         self.norm_kv = nn.LayerNorm(d)
+        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
-        # Each refine round its own head (one layer: its q already knows its slot and pixels).
-        self.refine_heads = nn.ModuleList(ObjectHead(d, 1, residual=True) for _ in range(REFINE_ITERS))
+        # Each refine round its own decoder layer (one: its q already knows its slot and pixels) and head.
+        self.refine_layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(REFINE_ITERS))
+        self.refine_heads = nn.ModuleList(ObjectHead(d, residual=True) for _ in range(REFINE_ITERS))
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
         self.split_head = SplitHead(d)
 
@@ -274,14 +273,19 @@ class ObjectDecoder(nn.Module):
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
-        gaussians, q, p, _ = self.head(self.queries.expand(K, -1, -1), state, frame, image)
+        q = self.queries.expand(K, -1, -1)
+        for layer in self.layers:
+            q = layer(q, state["k"], state["v"])
+        gaussians, p, _ = self.head(q, state, frame, image)
         return gaussians, box, state, q, p
 
     def decode(
         self, round_: int, q: torch.Tensor, p: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
-        """Refine round round_: q (B*K, G, d), p (B*K, G, 3) -> Gaussians (B, K, G, ...), q, p."""
-        gaussians, q, p, _ = self.refine_heads[round_](q, state, frame, image, p)
+        """Refine round round_: q (B*K, G, d) through its decoder layer, p (B*K, G, 3) ->
+        Gaussians (B, K, G, ...), q, p."""
+        q = self.refine_layers[round_](q, state["k"], state["v"])
+        gaussians, p, _ = self.refine_heads[round_](q, state, frame, image, p)
         return gaussians, q, p
 
     def spawn(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -296,5 +300,5 @@ class ObjectDecoder(nn.Module):
         """Children's features after their read (B*K, G*SPLIT, d), parents (B, K, G, ...) ->
         children (B, K, G*SPLIT, ...), their compactness."""
         parents = {name: value.flatten(0, 1) for name, value in parents.items()}
-        children, _, _, compact = self.split_head(feat, state, frame, image, parents)
+        children, _, compact = self.split_head(feat, state, frame, image, parents)
         return children, compact
