@@ -11,6 +11,7 @@ Colour: parents the slot's (gradient to the attention), children view 0's pixel;
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -18,8 +19,8 @@ from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
-from gsod.model.lifter import pixel_colours, pixel_size
-from gsod.utils.geometry import SceneFrame, camera_directions, quat_rotate
+from gsod.model.lifter import pixel_colours
+from gsod.utils.geometry import SceneFrame, camera_directions, pixel_size, quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present (fainter below, linearly).
 AREA_FULL = 0.006
@@ -124,6 +125,17 @@ class DecoderLayer(nn.Module):
         return q + self.mlp(self.norm_mlp(q))
 
 
+class SlotContext(NamedTuple):
+    """What every head reads from the slots, fixed once computed; (B*K, ...)."""
+
+    k: torch.Tensor  # slot tokens (B*K, N_TOKENS, d)
+    v: torch.Tensor
+    anchor: torch.Tensor  # box anchor on the floor (B*K, 2)
+    extent: torch.Tensor  # box half sizes (B*K, 3)
+    colour: torch.Tensor  # the slot's colour (B*K, 3), from its attention (gradient to it)
+    presence: torch.Tensor  # (B*K,)
+
+
 class ObjectHead(nn.Module):
     """One round: decoder layers, then an MLP -> one Gaussian per feature, in the slot's box."""
 
@@ -144,49 +156,50 @@ class ObjectHead(nn.Module):
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
     def forward(
-        self, q: torch.Tensor, state: dict, prev=None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, q: torch.Tensor, ctx: SlotContext, frame: SceneFrame, image: torch.Tensor, prev=None
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """q (B*K, N, d), prev (see position) -> Gaussians (B, K, N, ...), q, p, compactness."""
         for layer in self.layers:
-            q = layer(q, state["k"], state["v"])
+            q = layer(q, ctx.k, ctx.v)
         raw = self.mlp(q)
-        mu, p = self.position(raw[..., 0:3], state, prev)
-        gaussians, compact = self.gaussians(raw, mu, state)
+        mu, p = self.position(raw[..., 0:3], ctx, prev)
+        gaussians, compact = self.gaussians(raw, mu, ctx, frame, image)
         return gaussians, q, p, compact
 
-    def position(self, raw: torch.Tensor, state: dict, prev: torch.Tensor | None):
+    def position(self, raw: torch.Tensor, ctx: SlotContext, prev: torch.Tensor | None):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, N, 3), them."""
         p = raw if prev is None else prev + raw
         t = torch.tanh(p)
-        xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
-        lo, hi = BACKGROUND_THICKNESS, (2.0 * state["extent"][:, 2])[:, None, None]  # above the floor
+        xy = ctx.anchor[:, None] + ctx.extent[:, None, :2] * t[..., :2]
+        lo, hi = BACKGROUND_THICKNESS, (2.0 * ctx.extent[:, 2])[:, None, None]  # above the floor
         return torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1), p
 
     def gaussians(
-        self, raw: torch.Tensor, mu: torch.Tensor, state: dict
+        self, raw: torch.Tensor, mu: torch.Tensor, ctx: SlotContext, frame: SceneFrame, image: torch.Tensor
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """-> Gaussians (B, K, N, ...) and compactness: presence-weighted mean over slots of
         log(scale / pixel) - log sigmoid(logit) (0: pixel-sized and opaque)."""
-        flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*N, 3)
+        b = image.shape[0]
+        flat = mu.unflatten(0, (b, -1)).flatten(1, 2)  # (B, K*N, 3)
         if self.pixel_colour:
-            base = pixel_colours(flat, state["image"], state["frame"], state["image_size"]).reshape(mu.shape)
+            base = pixel_colours(flat, image, frame).reshape(mu.shape)
         else:
-            base = state["colour"][:, None]
-        pixel = pixel_size(flat, state["frame"]).reshape(mu.shape[:-1])[..., None]
-        unit = state["extent"].mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # N Gaussians tile the box
+            base = ctx.colour[:, None]
+        pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]
+        unit = ctx.extent.mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # N Gaussians tile the box
         scale = pixel + unit * torch.exp(raw[..., 3:6])
-        logit, presence = raw[..., 10], state["presence"]
+        logit = raw[..., 10]
         gaussians = {
             "mu": mu,
             "scale": scale,
             "quat": F.normalize(raw[..., 6:10], dim=-1),
-            "opacity": torch.sigmoid(logit) * presence[:, None],
+            "opacity": torch.sigmoid(logit) * ctx.presence[:, None],
             "rgb": shift_colour(base, raw[..., 11:14]),
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
         }
         per_slot = ((scale / pixel).log().mean(-1) - F.logsigmoid(logit)).mean(-1)
-        compact = (presence * per_slot).sum() / presence.sum().clamp_min(1e-6)
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, compact
+        compact = (ctx.presence * per_slot).sum() / ctx.presence.sum().clamp_min(1e-6)
+        return {name: value.unflatten(0, (b, -1)) for name, value in gaussians.items()}, compact
 
 
 def _sphere_directions(n: int) -> torch.Tensor:
@@ -214,14 +227,15 @@ class SplitHead(ObjectHead):
         local = self.dirs.repeat(parent["mu"].shape[-2], 1) + local
         return p["mu"] + quat_rotate(p["quat"], p["scale"] * local)
 
-    def position(self, raw: torch.Tensor, state: dict, prev: dict[str, torch.Tensor]):
+    def position(self, raw: torch.Tensor, ctx: SlotContext, prev: dict[str, torch.Tensor]):
         """prev: the parents (B*K, G, ...) -> child centres (B*K, G*SPLIT, 3), above the floor; None."""
         mu = self.place(prev, raw)
         return torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1), None
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> Gaussians, scene frame."""
+    """Object slots -> Gaussians, scene frame. Called as forward (the sketch), decode (each refine
+    round), spawn + split; q and p are handed from one call to the next."""
 
     def __init__(self, z_dim: int, gaussians_per_slot: int, hidden_dim: int, image_size: tuple[int, int]):
         super().__init__()
@@ -240,45 +254,32 @@ class ObjectDecoder(nn.Module):
 
     def forward(
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], SlotContext, torch.Tensor, torch.Tensor]:
         """Object slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 (B, 3, H, W)
-        -> the sketch (B, K, G, ...), the box {anchor_init, anchor, extent}, the state for decode()."""
+        -> the sketch (B, K, G, ...), the box {anchor_init, anchor, extent}, the context, q, p."""
         b, n_slots = slots.shape[:2]
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        box = {"anchor_init": anchor_init}
-        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        K = slots.shape[0]
-        anchor, extent = self.region(slots, anchor_init, ray)
-        state = {
-            "k": self.norm_kv(self.to_k(slots).view(K, N_TOKENS, self.d)),  # slot tokens
-            "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
-            "anchor": anchor,
-            "extent": extent,
-            "colour": colour,
-            "presence": presence(attn),
-            "shape": (b, n_slots),
-            "image": image,
-            "image_size": self.image_size,
-            "frame": frame,
+        slots, flat_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
+        anchor, extent = self.region(slots, flat_init, ray)
+        k = self.norm_kv(self.to_k(slots).unflatten(-1, (N_TOKENS, self.d)))  # slot tokens
+        v = self.norm_kv(self.to_v(slots).unflatten(-1, (N_TOKENS, self.d)))
+        ctx = SlotContext(k, v, anchor, extent, colour, presence(attn))
+        box = {
+            "anchor_init": anchor_init,
+            "anchor": anchor.unflatten(0, (b, n_slots)),
+            "extent": extent.unflatten(0, (b, n_slots)),
         }
-        box["anchor"] = anchor.unflatten(0, (b, n_slots))
-        box["extent"] = extent.unflatten(0, (b, n_slots))
-        gaussians, state["q"], carry = self.decode(self.queries.expand(K, -1, -1), state)
-        state.update(carry)
-        state["mu"] = gaussians["mu"]  # where the lifter samples
-        return gaussians, box, state
+        gaussians, q, p, _ = self.head(self.queries.expand(slots.shape[0], -1, -1), ctx, frame, image)
+        return gaussians, box, ctx, q, p
 
     def decode(
-        self, q: torch.Tensor, state: dict, round_: int | None = None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
-        """q (B*K, G, d) -> Gaussians (B, K, G, ...), q, {"p"}; round_ None: the sketch, else that
-        refine round (moves the Gaussians from state["p"])."""
-        if round_ is None:
-            gaussians, q, p, _ = self.head(q, state)
-        else:
-            gaussians, q, p, _ = self.refine_heads[round_](q, state, state["p"])
-        return gaussians, q, {"p": p}
+        self, round_: int, q: torch.Tensor, p: torch.Tensor, ctx: SlotContext, frame: SceneFrame, image: torch.Tensor
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Refine round round_: q (B*K, G, d), box coordinates p (B*K, G, 3) -> Gaussians
+        (B, K, G, ...), q, p."""
+        gaussians, q, p, _ = self.refine_heads[round_](q, ctx, frame, image, p)
+        return gaussians, q, p
 
     def spawn(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Parents' q (B*K, G, d), Gaussians (B, K, G, ...) -> children's features (B*K, G*SPLIT, d)
@@ -287,10 +288,15 @@ class ObjectDecoder(nn.Module):
         return feat, self.split_head.place(parents, torch.zeros_like(parents["mu"]).repeat_interleave(SPLIT, 2))
 
     def split(
-        self, feat: torch.Tensor, parents: dict[str, torch.Tensor], state: dict
+        self,
+        feat: torch.Tensor,
+        parents: dict[str, torch.Tensor],
+        ctx: SlotContext,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """Children's features after their read (B*K, G*SPLIT, d), parents (B, K, G, ...) ->
         children (B, K, G*SPLIT, ...), their compactness."""
         parents = {name: value.flatten(0, 1) for name, value in parents.items()}
-        children, _, _, compact = self.split_head(feat, state, parents)
+        children, _, _, compact = self.split_head(feat, ctx, frame, image, parents)
         return children, compact

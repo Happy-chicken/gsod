@@ -11,38 +11,16 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.encoders import UNetEncoder
-from gsod.utils.geometry import SceneFrame, project
+from gsod.utils.geometry import SceneFrame, view0_pixels
 
 N_POINTS = 4  # points each Gaussian samples around its view-0 pixel
 
 
-def view0_pixels(mu: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
-    """Scene-frame points (B, N, 3) -> their view-0 pixels (B, N, 2), pixel centres at integers;
-    no gradient to the points (where a Gaussian reads is not trained through the image)."""
-    cam = (mu.detach() - frame.origin[:, None]) @ frame.rot
-    return project(cam, frame.intrinsics)
-
-
-def pixel_size(mu: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
-    """Scene-frame points (B, N, 3) -> the size of one view-0 pixel at their depth (B, N), scene
-    units (depth / focal length); no gradient."""
-    depth = ((mu.detach() - frame.origin[:, None]) @ frame.rot)[..., 2].clamp_min(1e-4)
-    k = frame.intrinsics
-    return depth / (k[:, 0, 0] * k[:, 1, 1]).sqrt()[:, None]
-
-
-def to_grid(uv: torch.Tensor, image_size: tuple[int, int]) -> torch.Tensor:
-    """Pixels (..., 2) -> grid_sample coordinates in [-1, 1] (align_corners=False)."""
-    h, w = image_size
-    return (uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1
-
-
-def pixel_colours(
-    mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame, image_size: tuple[int, int]
-) -> torch.Tensor:
-    """Scene-frame points (B, N, 3), view-0 image (B, 3, H, W) -> the image's colour at each
-    point's view-0 pixel (B, N, 3), bilinear; the nearest border colour outside the image."""
-    grid = to_grid(view0_pixels(mu, frame), image_size)[:, :, None]  # (B, N, 1, 2)
+def pixel_colours(mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
+    """Scene-frame points (B, N, 3), view-0 image (B, 3, H, W) -> its colour at each point's
+    view-0 pixel (B, N, 3), bilinear; the border colour outside the image."""
+    h, w = image.shape[-2:]
+    grid = ((view0_pixels(mu, frame) + 0.5) / image.new_tensor([w, h]) * 2 - 1)[:, :, None]  # (B, N, 1, 2)
     return F.grid_sample(image, grid, align_corners=False, padding_mode="border")[..., 0].transpose(1, 2)
 
 
@@ -53,14 +31,14 @@ def sample_own_pixels(
     enc: torch.Tensor,
     image: torch.Tensor,
     frame: SceneFrame,
-    image_size: tuple[int, int],
 ) -> torch.Tensor:
     """Gaussian centres mu (B, K, G, 3), offsets (B, K, G, M, 2) in pixels, slot attention maps
     (B, K, s, s), encoder map (B, C, H, W), view-0 image (B, 3, H, W) -> at each centre's view-0
     pixel + offsets: [features, rgb, its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
     b, k, g, m = offsets.shape[:4]
     uv = view0_pixels(mu.flatten(1, 2), frame)  # (B, N, 2)
-    grid = to_grid(uv[:, :, None] + offsets.flatten(1, 2), image_size)  # (B, N, M, 2)
+    h, w = image.shape[-2:]
+    grid = (uv[:, :, None] + offsets.flatten(1, 2) + 0.5) / image.new_tensor([w, h]) * 2 - 1  # (B, N, M, 2)
 
     def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
         return F.grid_sample(x, grid, align_corners=False).permute(0, 2, 3, 1)
@@ -100,12 +78,10 @@ class PixelLifter(nn.Module):
         z_dim: int,
         d: int,
         input_size: int,
-        image_size: tuple[int, int],
         rounds: int,
     ):
         super().__init__()
         self.input_size = input_size
-        self.image_size = tuple(image_size)
         self.encoder = UNetEncoder(z_dim)  # pixel features, full resolution
         self.samplers = nn.ModuleList(PixelSampler(z_dim, d) for _ in range(rounds))
 
@@ -131,6 +107,6 @@ class PixelLifter(nn.Module):
         shape = mu.shape[:2]
         offsets = sampler.to_offsets(q).unflatten(-1, (N_POINTS, 2)).unflatten(0, shape)  # (B, K, G, M, 2)
         weights = sampler.to_weights(q).softmax(-1).unflatten(0, shape)  # (B, K, G, M)
-        samples = sample_own_pixels(mu, offsets, attn, enc, image, frame, self.image_size)
+        samples = sample_own_pixels(mu, offsets, attn, enc, image, frame)
         pixel_info = (weights[..., None] * samples).sum(-2).flatten(0, 1)  # (B*K, G, C + 4)
         return q + sampler.pixel_to_q(pixel_info)
