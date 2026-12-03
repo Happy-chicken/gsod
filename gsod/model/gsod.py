@@ -184,7 +184,8 @@ class GSODModel(nn.Module):
 
         out = self.render(to_world(children, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
-        out["compact"] = compact  # the final object Gaussians', for the compact loss
+        if self.training:
+            out["compact"] = compact  # the final object Gaussians', for the compact loss
         out["rgb_pre"] = splat(self.merge(to_world(objects, frame), floor), *cams)["rgb"]  # the sketch
         out["rgb_parents"] = splat(self.merge(to_world(parents, frame), floor), *cams)["rgb"]  # auxiliary loss
         return out
