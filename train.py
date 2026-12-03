@@ -95,9 +95,11 @@ class GSODTraining(L.LightningModule):
         images, cams, ks = item["images"], item["cam2world"], item["intrinsics"]  # (B, V, ...)
         n_views = images.shape[1]
         orders = []
-        for _ in range(images.shape[0]):  # view 0: a random view of each scene
+        for _ in range(images.shape[0]):  # view 0: a random view of each scene; the others shuffled
             ref = self.rng.randrange(n_views)
-            orders.append([ref] + [i for i in range(n_views) if i != ref])
+            others = [i for i in range(n_views) if i != ref]
+            self.rng.shuffle(others)
+            orders.append([ref] + others)
         orders = torch.tensor(orders, device=images.device)
         images = torch.stack([x[o] for x, o in zip(images, orders)])
         cams = torch.stack([x[o] for x, o in zip(cams, orders)])

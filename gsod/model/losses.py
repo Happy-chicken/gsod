@@ -53,6 +53,7 @@ class GSODLoss(nn.Module):
         """progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
+        views = images  # (B, V, 3, H, W)
         rendered, images = outputs["rgb"].flatten(0, -4), images.flatten(0, -4)  # every view of every scene
         terms = {
             "recon": F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0),
@@ -66,8 +67,9 @@ class GSODLoss(nn.Module):
             aux = []
             for render in earlier:
                 pre = render.flatten(0, -4)
+                target = views[:, : render.shape[1]].flatten(0, -4)  # the views it covers (first V')
                 aux.append(
-                    cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * images - 1.0) + cfg.ssim * (1.0 - ssim(pre, images))
+                    cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (1.0 - ssim(pre, target))
                 )
             terms["refine_aux"] = sum(aux)
             weights["refine_aux"] = cfg.refine_aux

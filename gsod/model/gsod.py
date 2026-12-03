@@ -29,6 +29,10 @@ from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
+# Views the auxiliary renders (sketch, each round's parents) cover in training: view 0 and the next
+# (a random novel view: training shuffles the others). Every view in eval.
+AUX_VIEWS = 2
+
 
 class GSODModel(nn.Module):
     def __init__(
@@ -161,6 +165,8 @@ class GSODModel(nn.Module):
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         objects, box, state, q, p = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])  # the sketch
         cams = (cam2world, self.image_size, intrinsics, self.near)
+        if self.training:
+            cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
 
         # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q
         # and moves it from where it is. Each round its own sampler and head.
@@ -181,5 +187,5 @@ class GSODModel(nn.Module):
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
         out["compact"] = compact  # the final object Gaussians', for the compact loss
         out["rgb_pre"] = splat(self.merge(to_world(objects, frame), floor), *cams)["rgb"]  # the sketch
-        out["rgb_mid"] = torch.stack(mid, 1)  # (B, R, V, 3, H, W): each refine round's parents, auxiliary loss
+        out["rgb_mid"] = torch.stack(mid, 1)  # (B, R, V', 3, H, W): each refine round's parents, auxiliary loss
         return out
