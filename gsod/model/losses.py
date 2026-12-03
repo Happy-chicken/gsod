@@ -1,11 +1,9 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of the sketch (before refinement)
-        + spread * mean std of each slot's sketch Gaussians + opacity * binary entropy of the sketch's
-          opacities, both from late_start of training on
-The refinement does not flow back into the sketch or the slots: the first term trains only the
-refinement (and the background), the rest the slots and the sketch.
+        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) before refinement
+        + box * mean object box half size + opacity * binary entropy of the object opacities,
+          both from late_start of training on
 """
 
 from __future__ import annotations
@@ -75,9 +73,9 @@ class GSODLoss(nn.Module):
             )
             weights["refine_aux"] = cfg.refine_aux
         if progress >= cfg.late_start:  # late terms, once objects exist
-            if cfg.spread > 0:  # opacity-weighted std of each slot's Gaussians, scene units
-                terms["spread"] = outputs["extent"].mean()
-                weights["spread"] = cfg.spread
+            if cfg.box > 0:  # object box half sizes, scene units
+                terms["box"] = outputs["extent"].mean()
+                weights["box"] = cfg.box
             if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
                 terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
                 weights["opacity"] = cfg.opacity

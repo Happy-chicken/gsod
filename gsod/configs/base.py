@@ -13,9 +13,9 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
-    late_start: float = 0.3  # spread and opacity from this fraction of training on
-    refine_aux: float = 1.0  # MSE + SSIM on the sketch's render: the only loss that trains the slots' split
-    spread: float = 0.005  # mean std of each slot's Gaussians, scene units (keeps objects compact)
+    late_start: float = 0.3  # box and opacity from this fraction of training on
+    refine_aux: float = 0.5  # MSE + SSIM terms on the render before refinement
+    box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # binary entropy of the object opacities (opaque or gone, no haze)
 
 

@@ -28,7 +28,7 @@ def build_model(cfg: BaseConfig) -> GSODModel:
 def load_model(cfg: BaseConfig, checkpoint, suffix: str, device) -> GSODModel:
     """The model of a run with its saved weights."""
     model = build_model(cfg).to(device)
-    load_networks(checkpoint, suffix, model.networks(), device=device)
+    load_networks(checkpoint, suffix, model.networks(legacy=True), device=device)
     return model
 
 

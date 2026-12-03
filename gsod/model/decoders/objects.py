@@ -1,145 +1,122 @@
-"""Object decoder: slot -> sketch Gaussians from the slot alone -> refined from view 0.
+"""Object decoder: slot -> a box standing on the floor -> G Gaussians in it,
+decoded twice: a sketch, then a refinement from what the sketch sees in view 0.
 
-1. place   the slot's attention over view 0's tokens, lifted with the aligned depth map: its
-           attention-weighted centre c, spread r (its position and size; gradients reach the
-           attention) and mean colour.
-2. sketch  G learned queries, SKETCH_LAYERS x [self-attention, FFN], each adaLN-Zero modulated by
-           the slot vector (DiT) -> head: mu = c + MU_RANGE r tanh(.), colour = the slot's mean
-           colour + a residual. Nothing is read per pixel: what the sketch draws must come through
-           the slot, so the slots must split the scene.
-3. refine  small corrections of each sketch Gaussian from what view 0 shows around it. Its input
-           (the sketch Gaussians, their features, the slot, its attention, the DINO features) is
-           detached: the refine cannot change the sketch, the slots or their attention, so the
-           decomposition is learnt through the sketch alone. REFINE_LAYERS x
-             x += ImageRead(x, mu)            deformable read around mu's view-0 pixel (sampling.py)
-             x += SelfAttn(x + PE(mu))        among the slot's Gaussians; PE relative to c, in units of r
-             x += FFN(x)
-             mu += STEP s tanh(Linear(x))     s: the sketch Gaussian's size
-           each sub-layer adaLN-Zero modulated by the slot -> RefineHead: bounded residuals on the
-           sketch Gaussian's scale (x / exp(SCALE_RANGE)), opacity and colour (+- OPACITY_RANGE,
-           COLOUR_RANGE in logit space), rotation and SH. All zero at first: refined = sketch.
+1. anchor_init  each view-0 token's ray (pixel back-projected with the
+                camera) meets the floor z = 0; their attention-weighted mean
+                = anchor_init, the starting point on the floor.
+2. box          RegionHead: anchor = anchor_init + learned shift along /
+                across the ray (on the floor); half sizes (ex, ey, ez). The
+                box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
+                centre is at height ez.
+3. sketch       G learned queries through the decoder layers (cross-attention
+                to the slot's tokens) -> ObjectHead: G Gaussians in the box.
+4. lift         PixelLifter (lifter.py): each sketch Gaussian reads view 0
+                around its pixel -> its q is updated.
+5. refine       the updated q through the same layers and head -> the final
+                Gaussians (the sketch is kept for an auxiliary loss).
 
-Opacity = per-slot share of its brightest Gaussian x presence (attention area / AREA_FULL, at most
-1). Gaussians stay above the floor's. "extent": the opacity-weighted std of each slot's sketch
-Gaussians (for the spread loss, which keeps objects compact).
+Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
+Opacity = per-slot share of its brightest Gaussian x presence (attention area /
+AREA_FULL, at most 1): the attention decides whether a slot shows, never 0.
 """
 
 from __future__ import annotations
-
-import math
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.background import BACKGROUND_THICKNESS
-from gsod.model.decoders.sampling import ImageRead, View
-from gsod.model.encoders import UNetEncoder
+from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
+from gsod.model.decoders.lifter import PixelLifter
 from gsod.model.layers import mlp, shift_colour
 from gsod.utils.geometry import SceneFrame, camera_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.004
-# Placement weights tokens by attn ** this (lean to the slot's core).
-SHARPNESS = 2.0
-# Smallest slot size r (scene units).
-R_MIN = 0.01
-# Sketch Gaussians within c +- MU_RANGE r.
-MU_RANGE = 1.5
-# Initial Gaussian scale, units of r.
-SCALE_INIT = 0.1
-# Refine bounds: largest move per layer (units of the sketch Gaussian's size), scale factor (log),
-# opacity and colour shifts (logit).
-STEP = 1.0
-SCALE_RANGE = math.log(2.0)
-OPACITY_RANGE = 2.0
-COLOUR_RANGE = 1.0
-# Transformer: heads, layers; PE frequency bands.
-N_HEADS, SKETCH_LAYERS, REFINE_LAYERS, PE_BANDS = 4, 2, 2, 4
+# Initial box half side (units of R; an initial value, not a limit).
+BOX_INIT = 0.25
+# Initial Gaussian scale, as a fraction of the initial box (not the current one).
+SCALE_FRACTION = 0.1
+# Spread of the learned queries (how far apart Gaussians start).
+QUERY_STD = 2.0
+# Transformer: heads, slot tokens, layers; RegionHead MLP width.
+N_HEADS, N_TOKENS, N_LAYERS = 4, 8, 2
+REGION_HIDDEN = 64
 
 
-def _fourier(x: torch.Tensor) -> torch.Tensor:
-    """(..., 3) -> (..., 3 + 6 PE_BANDS)."""
-    freqs = math.pi * 2.0 ** torch.arange(PE_BANDS, device=x.device, dtype=x.dtype)
-    angles = (x[..., None] * freqs).flatten(-2)
-    return torch.cat([x, angles.sin(), angles.cos()], -1)
+# anchor_init weights tokens by attn ** this (lean to the stronger core).
+_ANCHOR_SHARPNESS = 2.0
 
 
-def _above_floor(mu: torch.Tensor) -> torch.Tensor:
-    return torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1)
+def init_attention_anchor(
+    attn: torch.Tensor,
+    colours: torch.Tensor,
+    frame: SceneFrame,
+    image_size: tuple[int, int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
+    anchor_init on the floor, colour there (B, K, 3); scene frame."""
+    # Pixel centre of each token (a side x side grid over the image).
+    h, w = image_size
+    side = int(round(attn.shape[-1] ** 0.5))
+    idx = torch.arange(side, device=frame.rot.device, dtype=frame.rot.dtype)
+    u = (idx + 0.5) * w / side - 0.5
+    v = (idx + 0.5) * h / side - 0.5
+    vv, uu = torch.meshgrid(v, u, indexing="ij")
+    # Back-project with the camera: each token's view-0 ray (B, N, 3).
+    rays = camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), frame.intrinsics) @ frame.rot.mT
+    # Where each ray meets the floor z = 0 (rays not going down stay at the camera), kept on the floor.
+    t = (-frame.origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
+    xy = (frame.origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
+    points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
+    # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
+    p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
+    return p @ points, p @ colours
 
 
-class AdaLN(nn.Module):
-    """Slot vector -> (shift, scale, gate) per sub-layer; zero at first (adaLN-Zero)."""
+def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
+    """Anchor on the floor (..., 2), half sizes (..., 3) -> 8 corners (..., 8, 3);
+    0-3 bottom, 4-7 top, both counter-clockwise."""
+    sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
+    sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
+    top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
+    x = anchor[..., None, 0] + sx * extent[..., None, 0]
+    y = anchor[..., None, 1] + sy * extent[..., None, 1]
+    z = 2.0 * top * extent[..., None, 2]
+    return torch.stack([x, y, z], -1)
 
-    def __init__(self, z_dim: int, d: int, n_sub: int):
+
+class RegionHead(nn.Module):
+    """Slot -> the box: anchor = anchor_init + shift along / across view 0's
+    ray, half sizes; in units of BOX_INIT, zero at first (a box of half side
+    BOX_INIT at anchor_init)."""
+
+    def __init__(self, z_dim: int):
         super().__init__()
-        self.n = 3 * n_sub
-        self.norm = nn.LayerNorm(d, elementwise_affine=False)
-        self.linear = nn.Linear(z_dim, self.n * d)
-        nn.init.zeros_(self.linear.weight)
-        nn.init.zeros_(self.linear.bias)
+        self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
+        with torch.no_grad():
+            self.mlp[-1].weight.zero_()
+            self.mlp[-1].bias.zero_()
 
-    def forward(self, z: torch.Tensor) -> list[torch.Tensor]:
-        return list(self.linear(F.silu(z))[:, None].chunk(self.n, -1))
+    def forward(
+        self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
+        raw = self.mlp(slots)
+        along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
+        across = torch.stack([-along[:, 1], along[:, 0]], -1)
+        shift = BOX_INIT * raw[:, :2]
+        anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
+        extent = BOX_INIT * torch.exp(raw[:, 2:])
+        return anchor, extent
 
-    def modulate(self, x: torch.Tensor, mod: list[torch.Tensor], i: int) -> torch.Tensor:
-        return self.norm(x) * (1 + mod[3 * i + 1]) + mod[3 * i]
 
+class ObjectHead(nn.Module):
+    """Gaussian feature -> one Gaussian."""
 
-class SketchLayer(nn.Module):
-    """Self-attention, FFN; adaLN-Zero modulated by the slot."""
-
-    def __init__(self, d: int, z_dim: int):
+    def __init__(self, d_model: int):
         super().__init__()
-        self.ada = AdaLN(z_dim, d, 2)
-        self.self_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
-        self.ffn = mlp(d, 2 * d, d, act=nn.GELU)
-
-    def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        mod = self.ada(z)
-        h = self.ada.modulate(x, mod, 0)
-        x = x + mod[2] * self.self_attn(h, h, h, need_weights=False)[0]
-        return x + mod[5] * self.ffn(self.ada.modulate(x, mod, 1))
-
-
-class RefineLayer(nn.Module):
-    """ImageRead, self-attention (+ PE(mu)), FFN, adaLN-Zero modulated by the slot; then mu moves."""
-
-    def __init__(self, d: int, z_dim: int, channels: int):
-        super().__init__()
-        self.ada = AdaLN(z_dim, d, 3)
-        self.read = ImageRead(d, channels)
-        self.pe = nn.Linear(3 + 6 * PE_BANDS, d)
-        self.self_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
-        self.ffn = mlp(d, 2 * d, d, act=nn.GELU)
-        self.norm_step = nn.LayerNorm(d)
-        self.to_step = nn.Linear(d, 3)
-        nn.init.zeros_(self.to_step.weight)
-        nn.init.zeros_(self.to_step.bias)
-
-    def forward(self, x: torch.Tensor, mu: torch.Tensor, slot: dict, view: View) -> tuple[torch.Tensor, torch.Tensor]:
-        """x (B*K, G, d), mu (B*K, G, 3), slot {"z", "centre", "r", "size" (B*K, G)} (detached) -> x, mu."""
-        shape = slot["shape"]
-        mod = self.ada(slot["z"])
-        held = mu.detach()
-        h = self.ada.modulate(x, mod, 0)
-        x = x + mod[2] * self.read(h, held.unflatten(0, shape), slot["size"].unflatten(0, shape), slot["r"].view(shape), view)
-        h = self.ada.modulate(x, mod, 1)
-        pos = self.pe(_fourier((held - slot["centre"][:, None]) / slot["r"][:, None, None]))
-        x = x + mod[5] * self.self_attn(h + pos, h + pos, h, need_weights=False)[0]
-        x = x + mod[8] * self.ffn(self.ada.modulate(x, mod, 2))
-        step = STEP * slot["size"][..., None] * torch.tanh(self.to_step(self.norm_step(x)))
-        return x, _above_floor(mu + step)
-
-
-class SketchHead(nn.Module):
-    """Gaussian feature -> position in [-1, 1]^3 (units of MU_RANGE r about c) and a Gaussian."""
-
-    def __init__(self, d: int):
-        super().__init__()
-        self.norm = nn.LayerNorm(d)
-        self.mlp = mlp(d, d, 23)  # position (3), log scale (3), quaternion (4), opacity, rgb residual (3), sh1 (9)
+        self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
             out = self.mlp[-1]
             out.weight[3:].mul_(0.1)
@@ -147,41 +124,55 @@ class SketchHead(nn.Module):
             out.bias.zero_()
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
-    def forward(self, x: torch.Tensor, slot: dict) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        raw = self.mlp(self.norm(x))
-        return torch.tanh(raw[..., 0:3]), {
-            "scale": SCALE_INIT * slot["r"][:, None, None] * torch.exp(raw[..., 3:6]),
+    def forward(
+        self,
+        feat: torch.Tensor,
+        anchor: torch.Tensor,
+        extent: torch.Tensor,
+        colour: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """feat (K, G, d), box anchor (K, 2), half sizes / slot colour (K, 3) -> Gaussians (K, G, ...)."""
+        raw = self.mlp(feat)
+        t = torch.tanh(raw[..., 0:3])  # position in the box, [-1, 1]^3
+        xy = anchor[:, None] + extent[:, None, :2] * t[..., :2]
+        # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
+        lo = BACKGROUND_THICKNESS
+        hi = (2.0 * extent[:, 2])[:, None, None]
+        mu = torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
+
+        return {
+            "mu": mu,
+            "scale": SCALE_FRACTION * BOX_INIT * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(raw[..., 6:10], dim=-1),
             "opacity": torch.sigmoid(raw[..., 10]),
-            "rgb": shift_colour(slot["colour"][:, None], raw[..., 11:14]),
+            "rgb": shift_colour(colour[:, None], raw[..., 11:14]),  # slot colour + a residual
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
         }
 
 
-class RefineHead(nn.Module):
-    """Gaussian feature, its sketch Gaussian -> the refined one (bounded residuals; zero at first)."""
+class DecoderLayer(nn.Module):
+    """Self-attention among the Gaussians, cross-attention to the slot tokens,
+    FFN; pre-norm."""
 
-    def __init__(self, d: int):
+    def __init__(self, d_model: int, n_heads: int):
         super().__init__()
-        self.norm = nn.LayerNorm(d)
-        self.mlp = mlp(d, d, 20)  # log scale (3), quaternion (4), opacity, rgb (3), sh1 (9)
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
+        self.norm_self = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_cross = nn.LayerNorm(d_model)
+        self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_mlp = nn.LayerNorm(d_model)
+        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
 
-    def forward(self, x: torch.Tensor, sketch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        raw = self.mlp(self.norm(x))
-        opacity = sketch["opacity"].clamp(1e-4, 1 - 1e-4)
-        return {
-            "scale": sketch["scale"] * torch.exp(SCALE_RANGE * torch.tanh(raw[..., 0:3])),
-            "quat": F.normalize(sketch["quat"] + 0.5 * torch.tanh(raw[..., 3:7]), dim=-1),
-            "opacity": torch.sigmoid(torch.logit(opacity) + OPACITY_RANGE * torch.tanh(raw[..., 7])),
-            "rgb": shift_colour(sketch["rgb"], COLOUR_RANGE * torch.tanh(raw[..., 8:11])),
-            "sh1": sketch["sh1"] + raw[..., 11:20].unflatten(-1, (3, 3)),
-        }
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """q (K, G, d), slot tokens k, v (K, M, d) -> (K, G, d)."""
+        x = self.norm_self(q)
+        q = q + self.self_attn(x, x, x, need_weights=False)[0]
+        q = q + self.cross_attn(self.norm_cross(q), k, v, need_weights=False)[0]
+        return q + self.mlp(self.norm_mlp(q))
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots + view 0 -> sketch and refined Gaussians; scene frame."""
+    """Object slots -> sketch and refined Gaussians, boxes; scene frame."""
 
     def __init__(
         self,
@@ -193,104 +184,68 @@ class ObjectDecoder(nn.Module):
     ):
         super().__init__()
         self.image_size = tuple(image_size)
-        self.input_size = input_size
         d = int(hidden_dim)
-        channels = 2 * z_dim + 4  # DINO + U-Net features, rgb, ownership
-
-        self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d))
-        self.sketch_layers = nn.ModuleList(SketchLayer(d, z_dim) for _ in range(SKETCH_LAYERS))
-        self.sketch_head = SketchHead(d)
-        self.pixel_encoder = UNetEncoder(z_dim)  # pixel features for the refine, s x s
-        self.refine_layers = nn.ModuleList(RefineLayer(d, z_dim, channels) for _ in range(REFINE_LAYERS))
-        self.refine_head = RefineHead(d)
+        self.d = d
+        self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
+        self.to_k = nn.Linear(z_dim, N_TOKENS * d)
+        self.to_v = nn.Linear(z_dim, N_TOKENS * d)
+        self.norm_kv = nn.LayerNorm(d)
+        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))
+        self.region = RegionHead(z_dim)
+        self.head = ObjectHead(d)
+        self.lifter = PixelLifter(z_dim, d, input_size, image_size)
 
     def forward(
         self,
         slots: torch.Tensor,
         attn: torch.Tensor,
         colours: torch.Tensor,
-        features: torch.Tensor,
         image: torch.Tensor,
-        depth: torch.Tensor,
         frame: SceneFrame,
     ) -> dict:
-        """Object slots (B, K, C), their attention (B, K, s*s), token colours (B, s*s, 3), DINO features
-        (B, C, s, s), view-0 image (B, 3, H, W), its aligned depth (B, 1, H, W), view 0's SceneFrames
-        -> {"sketch", "refined": Gaussians (B, K, G, ...), "extent" (B, K, 3), "presence" (B, K)};
-        scene frame."""
-        b, k = slots.shape[:2]
-        centre, r, colour = self._place(attn, colours, depth, frame)
-        presence = (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0)
-        slot = {
-            "z": slots.flatten(0, 1),
-            "centre": centre.flatten(0, 1),
-            "r": r.flatten(),
-            "colour": colour.flatten(0, 1),
-            "shape": (b, k),
+        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view-0
+        image (B, 3, H, W), view 0's SceneFrames -> {"sketch", "refined": Gaussians (B, K, G, ...),
+        "box": {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)},
+        "presence" (B, K)}; scene frame."""
+        ctx, box = self._context(slots, attn, colours, frame)
+        n = ctx["k"].shape[0]
+        sketch, q = self._decode(self.queries.expand(n, -1, -1), ctx)
+        q = self.lifter(q, sketch["mu"], image, attn, frame)  # what each sketch Gaussian sees
+        refined, _ = self._decode(q, ctx)
+        return {"sketch": sketch, "refined": refined, "box": box, "presence": ctx["presence"].view(ctx["shape"])}
+
+    def _context(
+        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
+    ) -> tuple[dict, dict[str, torch.Tensor]]:
+        """Per slot, shared by both decodes: its box, tokens, colour and presence (B*K, ...);
+        the box also as (B, K, ...)."""
+        b, n_slots = slots.shape[:2]
+        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
+        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
+        box = {"anchor_init": anchor_init}
+        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
+        n = slots.shape[0]
+        anchor, extent = self.region(slots, anchor_init, ray)
+        ctx = {
+            "k": self.norm_kv(self.to_k(slots).view(n, N_TOKENS, self.d)),  # slot tokens
+            "v": self.norm_kv(self.to_v(slots).view(n, N_TOKENS, self.d)),
+            "anchor": anchor,
+            "extent": extent,
+            "colour": colour,
+            "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
+            "shape": (b, n_slots),
         }
+        box["anchor"] = anchor.unflatten(0, (b, n_slots))
+        box["extent"] = extent.unflatten(0, (b, n_slots))
+        return ctx, box
 
-        # Sketch: the slot alone.
-        x = self.queries.expand(b * k, -1, -1)
-        for layer in self.sketch_layers:
-            x = layer(x, slot["z"])
-        t, sketch = self.sketch_head(x, slot)
-        sketch["mu"] = _above_floor(slot["centre"][:, None] + MU_RANGE * slot["r"][:, None, None] * t)
-
-        # Refine: small corrections from view 0; nothing flows back into the sketch or the slots.
-        held = {name: value.detach() for name, value in sketch.items()}
-        fixed = {name: (value.detach() if torch.is_tensor(value) else value) for name, value in slot.items()}
-        fixed["size"] = held["scale"].mean(-1)  # (B*K, G)
-        side = (self.input_size, self.input_size)
-        pixel = self.pixel_encoder(F.interpolate(image, size=side, mode="bilinear", align_corners=False))
-        maps = torch.cat([features.detach(), pixel], 1)
-        view = View(frame, self.image_size, maps, image, depth, attn.detach().unflatten(-1, side))
-        x, mu = x.detach(), held["mu"]
-        for layer in self.refine_layers:
-            x, mu = layer(x, mu, fixed, view)
-        refined = self.refine_head(x, held)
-        refined["mu"] = mu
-
-        sketch = self._finish(sketch, slot, presence)
-        return {
-            "sketch": sketch,
-            "refined": self._finish(refined, slot, presence.detach()),
-            "extent": self._extent(sketch),
-            "presence": presence.view(b, k),
-        }
-
-    def _place(
-        self, attn: torch.Tensor, colours: torch.Tensor, depth: torch.Tensor, frame: SceneFrame
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """-> each slot's centre (B, K, 3), size r (B, K), colour (B, K, 3): its view-0 tokens lifted
-        with the depth map, weighted by attn ** SHARPNESS (normalised)."""
-        b, k, n = attn.shape
-        s = self.input_size
-        h, w = self.image_size
-        with torch.no_grad():
-            idx = torch.arange(s, device=depth.device, dtype=depth.dtype)
-            vv, uu = torch.meshgrid((idx + 0.5) * h / s - 0.5, (idx + 0.5) * w / s - 0.5, indexing="ij")
-            uv = torch.stack([uu, vv], -1).reshape(1, n, 2).expand(b, -1, -1)
-            grid = (uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1
-            z = F.grid_sample(depth, grid[:, :, None], mode="nearest", align_corners=False)[:, 0, :, 0]
-            rays = camera_directions(uv, frame.intrinsics) @ frame.rot.mT  # z_cam = 1
-            points = frame.origin[:, None] + z[..., None] * rays  # (B, N, 3)
-        p = (SHARPNESS * attn.clamp_min(1e-8).log()).softmax(-1)
-        centre = p @ points
-        spread = (p @ points.square() - centre.square()).sum(-1).clamp_min(0.0)
-        r = (spread + R_MIN**2).sqrt()
-        return centre, r, p @ colours
-
-    @staticmethod
-    def _finish(gaussians: dict, slot: dict, presence: torch.Tensor) -> dict:
-        """Each slot's brightest Gaussian at its presence -> (B, K, G, ...)."""
+    def _decode(self, q: torch.Tensor, ctx: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens) ->
+        Gaussians (B, K, G, ...) in the box, and q after the layers."""
+        for layer in self.layers:
+            q = layer(q, ctx["k"], ctx["v"])
+        gaussians = self.head(q, ctx["anchor"], ctx["extent"], ctx["colour"])
+        # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]
-        gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * presence[:, None]
-        return {name: value.unflatten(0, slot["shape"]) for name, value in gaussians.items()}
-
-    @staticmethod
-    def _extent(gaussians: dict) -> torch.Tensor:
-        """Opacity-weighted std of each slot's Gaussians (B, K, 3)."""
-        weight = gaussians["opacity"].detach()[..., None]
-        weight = weight / weight.sum(2, keepdim=True).clamp_min(1e-8)
-        centre = (weight * gaussians["mu"]).sum(2, keepdim=True)
-        return ((weight * (gaussians["mu"] - centre).square()).sum(2) + 1e-10).sqrt()
+        gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * ctx["presence"][:, None]
+        return {name: value.unflatten(0, ctx["shape"]) for name, value in gaussians.items()}, q
