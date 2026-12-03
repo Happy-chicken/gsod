@@ -73,7 +73,7 @@ class GSODLoss(nn.Module):
             )
             weights["refine_aux"] = cfg.refine_aux
         if progress >= cfg.late_start:  # late terms, once objects exist
-            if cfg.box > 0:  # object box half sizes, scene units
+            if cfg.box > 0:  # half sizes of the boxes around the object Gaussians (2 std), scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
             if cfg.opacity > 0:  # opaque or gone: no half-transparent haze

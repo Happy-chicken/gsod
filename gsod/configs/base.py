@@ -15,7 +15,7 @@ class LossConfig:
     ssim: float = 0.2  # 1 - SSIM
     late_start: float = 0.3  # box and opacity from this fraction of training on
     refine_aux: float = 0.5  # MSE + SSIM terms on the render before refinement
-    box: float = 0.005  # mean box half size (keeps boxes tight)
+    box: float = 0.005  # mean half size of the box around each slot's Gaussians (keeps objects compact)
     opacity: float = 0.01  # binary entropy of the object opacities (opaque or gone, no haze)
 
 

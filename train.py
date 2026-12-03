@@ -204,7 +204,7 @@ def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> No
     start_epoch, best_psnr = 0, float("-inf")
     if resume is not None:
         # Optimizer state is loaded in on_fit_start.
-        load_networks(str(out), resume, model.networks(legacy=True), device="cpu")
+        load_networks(str(out), resume, model.networks(), device="cpu")
         state = json.loads((out / f"{resume}_state.json").read_text())
         start_epoch, best_psnr = state["epoch"], state["best_psnr"]
         print(f"resuming from {out} suffix={resume} after epoch {start_epoch}")
@@ -299,8 +299,8 @@ def main() -> None:
     torch._dynamo.config.cache_size_limit = 64
     for net in (model.slot_attention, model.obj_decoder, model.bg_decoder):
         net.compile()
-    lifter = model.obj_decoder.lifter
-    lifter.encoder.forward = torch.compiler.disable(lifter.encoder.forward)  # its U-Net
+    pixel_encoder = model.obj_decoder.pixel_encoder
+    pixel_encoder.forward = torch.compiler.disable(pixel_encoder.forward)  # its U-Net
     train(model, cfg, resume=args.resume)
 
 

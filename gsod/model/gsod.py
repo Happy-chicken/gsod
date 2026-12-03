@@ -2,10 +2,12 @@
 batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
-    decode_objects            object slot -> box on the floor at its anchor ->
-                              sketch Gaussians in it, fainter as its attention
-                              shrinks -> lifted from view 0 -> refined Gaussians
-                              (all in ObjectDecoder, decoders/objects.py)
+    depth                     view 0 -> Depth Anything V2, aligned to metric depth
+                              on the floor (encoders/depth.py)
+    decode_objects            object slot -> its pixels lifted onto the depth
+                              map (and behind it) -> Gaussians refined layer by
+                              layer from view 0, fainter as its attention
+                              shrinks (decoders/objects.py)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending
@@ -22,7 +24,7 @@ from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.decoders.objects import box_corners
-from gsod.model.encoders import DinoEncoder
+from gsod.model.encoders import DepthEncoder, DinoEncoder, align_to_floor
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
@@ -50,41 +52,40 @@ class GSODModel(nn.Module):
         self.focal_ratio = tuple(focal_ratio)  # the default camera, for views without their own K
         self.near = near
 
-        self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
+        self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention and the object decoder
+        self.depth = DepthEncoder()  # frozen, pretrained: not among networks() (not saved)
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, input_size, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
 
-    def networks(self, legacy: bool = False) -> dict[str, nn.Module]:
-        """Named networks (checkpoint files). legacy=True (for loading) adds the files of older
-        checkpoints: the lifter, now inside ObjDecoder, had its own file there."""
-        nets = {
+    def networks(self) -> dict[str, nn.Module]:
+        """Named networks (checkpoint files)."""
+        return {
             "Encoder": self.encoder,
             "SlotAttention": self.slot_attention,
             "ObjDecoder": self.obj_decoder,
             "BgDecoder": self.bg_decoder,
         }
-        if legacy:
-            nets["PixelLifter"] = self.obj_decoder.lifter
-        return nets
-
-    def encode(self, images: torch.Tensor) -> torch.Tensor:
-        """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""
-        return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
 
     def decode_objects(
-        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, image: torch.Tensor, frame: SceneFrame
+        self,
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        features: torch.Tensor,
+        image: torch.Tensor,
+        depth: torch.Tensor,
+        frame: SceneFrame,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor]:
-        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view-0 image
-        (B, 3, H, W) -> world sketch and refined Gaussians (B, K-1, G, ...), the box {"extent"
-        (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3)
-        world}, presence (B, K-1)."""
-        out = self.obj_decoder(slots, attn, colours, image, frame)
+        """slots (B, K-1, C), their attention (B, K-1, s*s), DINO features (B, C, s, s), view-0 image
+        (B, 3, H, W) and depth (B, 1, H, W) -> world sketch and final Gaussians (B, K-1, G, ...), the
+        box {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "centre_init"
+        (B, K-1, 3) world}, presence (B, K-1)."""
+        out = self.obj_decoder(slots, attn, features, image, depth, frame)
         box = out["box"]
         box = {
             "extent": box["extent"],
-            "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),
-            "anchor_init": points_to_world(box["anchor_init"], frame),
+            "box": points_to_world(box_corners(box["centre"], box["extent"]), frame),
+            "centre_init": points_to_world(box["centre_init"], frame),
         }
         return to_world(out["sketch"], frame), to_world(out["refined"], frame), box, out["presence"]
 
@@ -152,16 +153,18 @@ class GSODModel(nn.Module):
         the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
-        tokens = self.encode(images[:, 0])  # DINO
+        features = self.encoder(images[:, 0])  # DINO, (B, C, s, s)
         frame = scene_frame(cam2world[:, 0], intrinsics[:, 0], self.image_size)
-        bg_slot, slots, attn = self.slot_attention(tokens)
+        bg_slot, slots, attn = self.slot_attention(features.flatten(2).transpose(1, 2))
+        side = (self.input_size, self.input_size)
+        depth = align_to_floor(self.depth(images[:, 0]), attn[:, 0].unflatten(-1, side), frame, self.image_size)
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        sketch, objects, box, presence = self.decode_objects(slots, attn[:, 1:], colours, images[:, 0], frame)
+        sketch, objects, box, presence = self.decode_objects(slots, attn[:, 1:], features, images[:, 0], depth, frame)
 
         out = self.render(objects, floor, cam2world, intrinsics)
-        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
+        out.update(attn=attn, depth=depth, **box)  # attn (B, K, s*s); view-0 depth; extent, box, centre_init
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         out["presence"] = presence  # (B, K-1)
         cams = (cam2world, self.image_size, intrinsics, self.near)

@@ -125,7 +125,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "occupancy": occupancy,
         "extent": np_(result["extent"]),  # (K-1, 3)
         "box": np_(result["box"]),  # (K-1, 8, 3) world
-        "anchor_init": np_(result["anchor_init"]),  # (K-1, 3) world
+        "centre_init": np_(result["centre_init"]),  # (K-1, 3) world, from the depth map
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
         "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
         "ssim": _nanmean(novel_ssim),
