@@ -2,14 +2,13 @@
 batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
-    decode_objects            object slot -> box on the floor at its anchor ->
-                              Gaussians in it, fainter as its attention shrinks
+    decode_objects            object slot -> box on the floor at its anchor -> Gaussians in
+                              it, fainter as its attention shrinks, in stages: the sketch
+                              (slot alone), the parents (reading view 0), the children
+                              (SPLIT per parent)
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    the parents' block: a decoder layer whose cross-attention reads
-                              view 0 around each Gaussian, and a head that moves it
-    split                     each parent -> SPLIT children, then the children's block
     render                    all Gaussians blended together; masks from the
-                              same blending
+                              same blending; the earlier stages rendered for the aux losses
 
 Decoders work in view 0's scene frame (utils/geometry.py). Slot 0 is the
 background.
@@ -23,13 +22,12 @@ from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.decoders.objects import box_corners
-from gsod.model.encoders import DinoEncoder
-from gsod.model.lifter import PixelLifter
+from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
-# Views the auxiliary renders (the sketch, the parents) cover in training: view 0 and the next
+# Views the earlier stages' renders (the sketch, the parents) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 
@@ -58,10 +56,10 @@ class GSODModel(nn.Module):
         self.near = near
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
+        self.pixel_encoder = UNetEncoder(z_dim)  # view 0's pixels, for the object decoder's cross-attention
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
-        self.lifter = PixelLifter(z_dim)  # view 0's pixel features, for the decoder's cross-attention
 
     def networks(self) -> dict[str, nn.Module]:
         """Named networks (checkpoint files)."""
@@ -70,7 +68,7 @@ class GSODModel(nn.Module):
             "SlotAttention": self.slot_attention,
             "ObjDecoder": self.obj_decoder,
             "BgDecoder": self.bg_decoder,
-            "PixelLifter": self.lifter,
+            "PixelEncoder": self.pixel_encoder,
         }
 
     def encode(self, images: torch.Tensor) -> torch.Tensor:
@@ -79,18 +77,19 @@ class GSODModel(nn.Module):
 
     def decode_objects(
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict, torch.Tensor, torch.Tensor]:
+    ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
-        -> scene-frame Gaussians (B, K-1, G, ...), the box {"extent" (B, K-1, 3, scene
-        frame), "box" (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3) world},
-        the decoder state, q and p for the refine."""
-        local, box, state, q, p = self.obj_decoder(slots, attn, colours, frame, image)
+        -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
+        {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
+        (B, K-1, 3) world, "presence" (B, K-1)}."""
+        stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         box = {
             "extent": box["extent"],
             "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),
             "anchor_init": points_to_world(box["anchor_init"], frame),
+            "presence": box["presence"],
         }
-        return local, box, state, q, p
+        return stages, box
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -162,31 +161,15 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        objects, box, state, q, p = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])  # the sketch
+        stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
+        *earlier, objects = stages  # the sketch, the parents; the children
+
+        out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
+        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
+        out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
-
-        dec = self.obj_decoder
-        view = {  # what the cross-attention reads, besides where the Gaussians are
-            "image": images[:, 0],
-            "enc": self.lifter(images[:, 0]),
-            "attn": attn[:, 1:].unflatten(2, (self.input_size, self.input_size)),
-            "frame": frame,
-        }
-
-        # The parents' block: decoding continues from the sketch's q (its own decoder layer, whose
-        # cross-attention reads view 0 around each Gaussian, and head) and moves it from where it is.
-        parents, q, p = dec.decode(dec.refine_layer, dec.refine_head, q, p, state, {**view, "gaussians": objects})
-
-        # Split: each parent -> SPLIT children around it; then the children's block, the same way.
-        q, p, at = dec.split(q, parents, state)
-        children, q, p = dec.decode(dec.child_layer, dec.child_head, q, p, state, {**view, "gaussians": at})
-
-        out = self.render(to_world(children, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
-        out["opacity"] = children["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
-        out["presence"] = state["presence"].view(*children["opacity"].shape[:2])  # (B, K-1)
-        out["rgb_pre"] = splat(self.merge(to_world(objects, frame), floor), *cams)["rgb"]  # the sketch
-        out["rgb_parents"] = splat(self.merge(to_world(parents, frame), floor), *cams)["rgb"]  # auxiliary loss
+        # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
+        out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
         return out

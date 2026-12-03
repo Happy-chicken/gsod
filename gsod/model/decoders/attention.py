@@ -1,8 +1,7 @@
-"""View 0 for the object decoder's cross-attention: PixelLifter, its U-Net features (full
-resolution, once for every block); DeformableAttention, each Gaussian reading them (with rgb and
-its slot's ownership) around itself. As GaussianFormer: the points are its centre and learned
-offsets in the Gaussian's own frame (units of its scale, turned by its rotation), projected into
-view 0."""
+"""The object decoder's layers: DiT blocks on the Gaussians, conditioned on their slot
+(adaLN-Zero), whose cross-attention reads view 0 around each Gaussian (Deformable DETR's attention;
+as GaussianFormer, the points are its centre and learned offsets in the Gaussian's own frame, units
+of its scale, turned by its rotation, projected into view 0)."""
 
 from __future__ import annotations
 
@@ -10,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.encoders import UNetEncoder
+from gsod.model.layers import mlp
 from gsod.utils.geometry import SceneFrame, project, quat_rotate, sphere_directions, view0_pixels
 
 N_POINTS = 4  # learned points per head, besides the centre
@@ -73,19 +72,19 @@ class DeformableAttention(nn.Module):
         q: torch.Tensor,
         gaussians: dict[str, torch.Tensor],
         image: torch.Tensor,
-        enc: torch.Tensor,
+        features: torch.Tensor,
         attn: torch.Tensor,
         frame: SceneFrame,
     ) -> torch.Tensor:
         """q (B*K, G, d), the Gaussians' "mu", "scale", "quat" (B, K, G, ...), view 0 (B, 3, H, W),
-        its PixelLifter features (B, C, H, W), the object slots' attention (B, K, s, s) -> (B*K, G, d)."""
+        its pixel features (B, C, H, W), the object slots' attention (B, K, s, s) -> (B*K, G, d)."""
         g = {name: gaussians[name].detach() for name in ("mu", "scale", "quat")}  # no gradient to the Gaussians
         shape, heads = g["mu"].shape[:2], (self.n_heads, N_POINTS + 1)
         local = self.to_offsets(q).unflatten(-1, (self.n_heads, N_POINTS, 3)).unflatten(0, shape)
         local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2).flatten(-3, -2)  # (B, K, G, M, 3)
         quat = g["quat"][..., None, :].expand(*local.shape[:-1], 4)
         points = g["mu"][..., None, :] + quat_rotate(quat, g["scale"][..., None, :] * local)
-        samples = sample_own_pixels(points, attn, enc, image, frame, self.image_size).flatten(0, 1)
+        samples = sample_own_pixels(points, attn, features, image, frame, self.image_size).flatten(0, 1)
         samples = samples.unflatten(2, heads)  # (B*K, G, heads, N_POINTS + 1, C + 4)
         own = samples[..., -1].detach().clamp_min(1e-6).log()  # ownership 0 outside the image
         weights = (self.to_weights(q).unflatten(-1, heads) + own).softmax(-1)
@@ -93,12 +92,42 @@ class DeformableAttention(nn.Module):
         return self.out(per_head.flatten(-2))
 
 
-class PixelLifter(nn.Module):
-    """View 0 (B, 3, H, W) -> U-Net features (B, C, H, W), full resolution."""
+class DecoderLayer(nn.Module):
+    """A DiT block conditioned on the slot (adaLN-Zero): self-attention among the Gaussians,
+    cross-attention to view 0 (if given), FFN. Each sublayer: pre-norm, shifted and scaled by the
+    slot; its output gated by the slot (gate 0 at first, so the block starts as the identity).
+    With the cross-attention, the self-attention's queries and keys also get an embedding of where
+    each Gaussian is (DAB-DETR's positional queries)."""
 
-    def __init__(self, z_dim: int):
+    def __init__(self, d_model: int, n_heads: int, z_dim: int, cross_attn: DeformableAttention | None = None):
         super().__init__()
-        self.encoder = UNetEncoder(z_dim)
+        self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.cross_attn = cross_attn
+        if cross_attn is not None:  # box coordinates (3) and log scale / box half size (3) -> d
+            self.pos_embed = mlp(6, d_model, d_model)
+        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
+        self.sublayers = 2 if cross_attn is None else 3
+        self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(z_dim, self.sublayers * 3 * d_model))  # shift, scale, gate
+        nn.init.zeros_(self.modulation[-1].weight)
+        nn.init.zeros_(self.modulation[-1].bias)
 
-    def forward(self, image: torch.Tensor) -> torch.Tensor:
-        return self.encoder(image)
+    def forward(
+        self, q: torch.Tensor, slot: torch.Tensor, view: dict | None = None, pos: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """q (K, G, d), slots (K, C); with the cross-attention, view: its inputs besides q, and pos
+        (K, G, 6): where each Gaussian is (see decode) -> (K, G, d)."""
+        mod = self.modulation(slot)[:, None].chunk(3 * self.sublayers, -1)
+
+        def sublayer(i: int, q: torch.Tensor, f) -> torch.Tensor:
+            shift, scale, gate = mod[3 * i : 3 * i + 3]
+            return q + gate * f(self.norm(q) * (1 + scale) + shift)
+
+        def self_attention(x: torch.Tensor) -> torch.Tensor:
+            qk = x if pos is None else x + self.pos_embed(pos)
+            return self.self_attn(qk, qk, x, need_weights=False)[0]
+
+        q = sublayer(0, q, self_attention)
+        if self.cross_attn is not None:
+            q = sublayer(1, q, lambda x: self.cross_attn(x, **view))
+        return sublayer(self.sublayers - 1, q, self.mlp)
