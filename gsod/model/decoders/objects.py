@@ -11,7 +11,8 @@ decoded twice: a sketch, then a refinement from what the sketch sees in view 0.
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
 3. sketch       G learned queries through the decoder layers (cross-attention
-                to the slot's tokens) -> ObjectHead: G Gaussians in the box.
+                to the slot's tokens, self-attention, FFN; each modulated by
+                the slot vector, adaLN-Zero) -> ObjectHead: G Gaussians in the box.
 4. lift         PixelLifter (lifter.py): each sketch Gaussian reads view 0
                 around its pixel, with its depth relative to the depth map
                 -> its q is updated.
@@ -157,24 +158,34 @@ class ObjectHead(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    """Self-attention among the Gaussians, cross-attention to the slot tokens,
-    FFN; pre-norm."""
+    """Cross-attention to the slot tokens, self-attention among the Gaussians, FFN; pre-norm, each
+    sub-layer modulated by the slot vector (adaLN-Zero, DiT: shift, scale and gate regressed from
+    the slot; zero at first, so every layer starts as the identity).
 
-    def __init__(self, d_model: int, n_heads: int):
+    Cross-attention first (Mask2Former, LRM): the queries are shared by all slots, so before it a
+    self-attention would see the same input for every slot and add nothing slot-specific."""
+
+    def __init__(self, d_model: int, n_heads: int, z_dim: int):
         super().__init__()
-        self.norm_self = nn.LayerNorm(d_model)
-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_cross = nn.LayerNorm(d_model)
+        self.modulation = nn.Linear(z_dim, 9 * d_model)  # (shift, scale, gate) x 3 sub-layers
+        nn.init.zeros_(self.modulation.weight)
+        nn.init.zeros_(self.modulation.bias)
+        self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
         self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """q (K, G, d), slot tokens k, v (K, M, d) -> (K, G, d)."""
-        x = self.norm_self(q)
-        q = q + self.self_attn(x, x, x, need_weights=False)[0]
-        q = q + self.cross_attn(self.norm_cross(q), k, v, need_weights=False)[0]
-        return q + self.mlp(self.norm_mlp(q))
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """q (K, G, d), slot tokens k, v (K, M, d), slot vectors z (K, C) -> (K, G, d)."""
+        mod = self.modulation(F.silu(z))[:, None].chunk(9, -1)
+
+        def norm(x: torch.Tensor, i: int) -> torch.Tensor:
+            return self.norm(x) * (1 + mod[3 * i + 1]) + mod[3 * i]
+
+        q = q + mod[2] * self.cross_attn(norm(q, 0), k, v, need_weights=False)[0]
+        x = norm(q, 1)
+        q = q + mod[5] * self.self_attn(x, x, x, need_weights=False)[0]
+        return q + mod[8] * self.mlp(norm(q, 2))
 
 
 class ObjectDecoder(nn.Module):
@@ -196,7 +207,7 @@ class ObjectDecoder(nn.Module):
         self.to_k = nn.Linear(z_dim, N_TOKENS * d)
         self.to_v = nn.Linear(z_dim, N_TOKENS * d)
         self.norm_kv = nn.LayerNorm(d)
-        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))
+        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS, z_dim) for _ in range(N_LAYERS))
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
         self.lifter = PixelLifter(z_dim, d, input_size, image_size)
@@ -236,6 +247,7 @@ class ObjectDecoder(nn.Module):
         n = slots.shape[0]
         anchor, extent = self.region(slots, anchor_init, ray)
         ctx = {
+            "z": slots,  # slot vectors, for the layers' adaLN
             "k": self.norm_kv(self.to_k(slots).view(n, N_TOKENS, self.d)),  # slot tokens
             "v": self.norm_kv(self.to_v(slots).view(n, N_TOKENS, self.d)),
             "anchor": anchor,
@@ -249,10 +261,11 @@ class ObjectDecoder(nn.Module):
         return ctx, box
 
     def _decode(self, q: torch.Tensor, ctx: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens) ->
+        """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens, self-attention,
+        FFN; adaLN-Zero from the slot) ->
         Gaussians (B, K, G, ...) in the box, and q after the layers."""
         for layer in self.layers:
-            q = layer(q, ctx["k"], ctx["v"])
+            q = layer(q, ctx["k"], ctx["v"], ctx["z"])
         gaussians = self.head(q, ctx["anchor"], ctx["extent"], ctx["colour"])
         # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]
