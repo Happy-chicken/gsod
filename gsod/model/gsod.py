@@ -5,8 +5,8 @@ batch of scenes at once.
     decode_objects            object slot -> box on the floor at its anchor ->
                               Gaussians in it, fainter as its attention shrinks
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    the parents' block: each Gaussian reads points around itself in
-                              view 0, a decoder layer and a head move it
+    refine                    the parents' block: a decoder layer whose cross-attention reads
+                              view 0 around each Gaussian, and a head that moves it
     split                     each parent -> SPLIT children, then the children's block
     render                    all Gaussians blended together; masks from the
                               same blending
@@ -61,8 +61,7 @@ class GSODModel(nn.Module):
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
-        # A sampler for the parents' block, one for the children's.
-        self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size, 2)
+        self.lifter = PixelLifter(z_dim)  # view 0's pixel features, for the decoder's cross-attention
 
     def networks(self) -> dict[str, nn.Module]:
         """Named networks (checkpoint files)."""
@@ -168,18 +167,21 @@ class GSODModel(nn.Module):
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
 
-        dec, view0, enc = self.obj_decoder, images[:, 0], self.lifter.encode(images[:, 0])
-        parent_sampler, child_sampler = self.lifter.samplers
+        dec = self.obj_decoder
+        view = {  # what the cross-attention reads, besides where the Gaussians are
+            "image": images[:, 0],
+            "enc": self.lifter(images[:, 0]),
+            "attn": attn[:, 1:].unflatten(2, (self.input_size, self.input_size)),
+            "frame": frame,
+        }
 
-        # The parents' block: each object Gaussian reads view 0 around itself; decoding continues from
-        # its q (its own decoder layer and head) and moves it from where it is.
-        q = self.lifter(parent_sampler, q, objects, view0, enc, attn[:, 1:], frame)
-        parents, q, p = dec.decode(dec.refine_layer, dec.refine_head, q, p, state, frame, view0)
+        # The parents' block: decoding continues from the sketch's q (its own decoder layer, whose
+        # cross-attention reads view 0 around each Gaussian, and head) and moves it from where it is.
+        parents, q, p = dec.decode(dec.refine_layer, dec.refine_head, q, p, state, {**view, "gaussians": objects})
 
         # Split: each parent -> SPLIT children around it; then the children's block, the same way.
         q, p, at = dec.split(q, parents, state)
-        q = self.lifter(child_sampler, q, at, view0, enc, attn[:, 1:], frame)
-        children, q, p = dec.decode(dec.child_layer, dec.child_head, q, p, state, frame, view0)
+        children, q, p = dec.decode(dec.child_layer, dec.child_head, q, p, state, {**view, "gaussians": at})
 
         out = self.render(to_world(children, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
