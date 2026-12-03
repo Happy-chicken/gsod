@@ -3,9 +3,10 @@ batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
     decode_objects            object slot -> box on the floor at its anchor ->
-                              Gaussians in it, fainter as its attention shrinks
+                              sketch Gaussians in it, fainter as its attention
+                              shrinks -> lifted from view 0 -> refined Gaussians
+                              (all in ObjectDecoder, decoders/objects.py)
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    objects decoded on once from points around each Gaussian's view-0 pixel
     render                    all Gaussians blended together; masks from the
                               same blending
 
@@ -22,7 +23,6 @@ from torch import nn
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.decoders.objects import box_corners
 from gsod.model.encoders import DinoEncoder
-from gsod.model.lifter import PixelLifter
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
@@ -52,38 +52,41 @@ class GSODModel(nn.Module):
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
-        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
+        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, input_size, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
-        self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size)
 
-    def networks(self) -> dict[str, nn.Module]:
-        """Named networks (checkpoint files)."""
-        return {
+    def networks(self, legacy: bool = False) -> dict[str, nn.Module]:
+        """Named networks (checkpoint files). legacy=True (for loading) adds the files of older
+        checkpoints: the lifter, now inside ObjDecoder, had its own file there."""
+        nets = {
             "Encoder": self.encoder,
             "SlotAttention": self.slot_attention,
             "ObjDecoder": self.obj_decoder,
             "BgDecoder": self.bg_decoder,
-            "PixelLifter": self.lifter,
         }
+        if legacy:
+            nets["PixelLifter"] = self.obj_decoder.lifter
+        return nets
 
     def encode(self, images: torch.Tensor) -> torch.Tensor:
         """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""
         return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
 
     def decode_objects(
-        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
-        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3)
-        -> world Gaussians (B, K-1, G, ...), the box {"extent" (B, K-1, 3, scene
-        frame), "box" (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3) world},
-        the decoder state for the refine."""
-        local, box, state = self.obj_decoder(slots, attn, colours, frame)
+        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, image: torch.Tensor, frame: SceneFrame
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor]:
+        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view-0 image
+        (B, 3, H, W) -> world sketch and refined Gaussians (B, K-1, G, ...), the box {"extent"
+        (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3)
+        world}, presence (B, K-1)."""
+        out = self.obj_decoder(slots, attn, colours, image, frame)
+        box = out["box"]
         box = {
             "extent": box["extent"],
             "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),
             "anchor_init": points_to_world(box["anchor_init"], frame),
         }
-        return to_world(local, frame), box, state
+        return to_world(out["sketch"], frame), to_world(out["refined"], frame), box, out["presence"]
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -155,16 +158,12 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        objects, box, state = self.decode_objects(slots, attn[:, 1:], colours, frame)  # the sketch
+        sketch, objects, box, presence = self.decode_objects(slots, attn[:, 1:], colours, images[:, 0], frame)
 
-        # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q.
-        q = self.lifter(state["q"], state["mu"], images[:, 0], attn[:, 1:], frame)
-        refined, _ = self.obj_decoder.decode(q, state)
-
-        out = self.render(to_world(refined, frame), floor, cam2world, intrinsics)
+        out = self.render(objects, floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
-        out["opacity"] = refined["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
-        out["presence"] = state["presence"].view(*refined["opacity"].shape[:2])  # (B, K-1)
+        out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
+        out["presence"] = presence  # (B, K-1)
         cams = (cam2world, self.image_size, intrinsics, self.near)
-        out["rgb_pre"] = splat(self.merge(objects, floor), *cams)["rgb"]  # the sketch: auxiliary loss, panels
+        out["rgb_pre"] = splat(self.merge(sketch, floor), *cams)["rgb"]  # the sketch: auxiliary loss, panels
         return out

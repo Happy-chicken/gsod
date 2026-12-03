@@ -1,5 +1,6 @@
-"""PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features, rgb, its slot's
-ownership; deformable sampling) -> a refined q, decoded on by the object decoder."""
+"""PixelLifter, the object decoder's lifting step: each sketch Gaussian reads view 0 around its
+pixel (U-Net features, rgb, its slot's ownership; deformable sampling) -> a refined q, which the
+object decoder decodes again (objects.py)."""
 
 from __future__ import annotations
 

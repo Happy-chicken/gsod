@@ -1,4 +1,5 @@
-"""Object decoder: slot -> a box standing on the floor -> G Gaussians in it.
+"""Object decoder: slot -> a box standing on the floor -> G Gaussians in it,
+decoded twice: a sketch, then a refinement from what the sketch sees in view 0.
 
 1. anchor_init  each view-0 token's ray (pixel back-projected with the
                 camera) meets the floor z = 0; their attention-weighted mean
@@ -7,7 +8,12 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Gaussians  ObjectHead: G Gaussians inside the box.
+3. sketch       G learned queries through the decoder layers (cross-attention
+                to the slot's tokens) -> ObjectHead: G Gaussians in the box.
+4. lift         PixelLifter (lifter.py): each sketch Gaussian reads view 0
+                around its pixel -> its q is updated.
+5. refine       the updated q through the same layers and head -> the final
+                Gaussians (the sketch is kept for an auxiliary loss).
 
 Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
 Opacity = per-slot share of its brightest Gaussian x presence (attention area /
@@ -21,6 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
+from gsod.model.decoders.lifter import PixelLifter
 from gsod.model.layers import mlp, shift_colour
 from gsod.utils.geometry import SceneFrame, camera_directions
 
@@ -165,13 +172,14 @@ class DecoderLayer(nn.Module):
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> Gaussians, scene frame."""
+    """Object slots -> sketch and refined Gaussians, boxes; scene frame."""
 
     def __init__(
         self,
         z_dim: int,
         gaussians_per_slot: int,
         hidden_dim: int,
+        input_size: int,
         image_size: tuple[int, int],
     ):
         super().__init__()
@@ -185,24 +193,42 @@ class ObjectDecoder(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
+        self.lifter = PixelLifter(z_dim, d, input_size, image_size)
 
     def forward(
+        self,
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        colours: torch.Tensor,
+        image: torch.Tensor,
+        frame: SceneFrame,
+    ) -> dict:
+        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view-0
+        image (B, 3, H, W), view 0's SceneFrames -> {"sketch", "refined": Gaussians (B, K, G, ...),
+        "box": {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)},
+        "presence" (B, K)}; scene frame."""
+        ctx, box = self._context(slots, attn, colours, frame)
+        n = ctx["k"].shape[0]
+        sketch, q = self._decode(self.queries.expand(n, -1, -1), ctx)
+        q = self.lifter(q, sketch["mu"], image, attn, frame)  # what each sketch Gaussian sees
+        refined, _ = self._decode(q, ctx)
+        return {"sketch": sketch, "refined": refined, "box": box, "presence": ctx["presence"].view(ctx["shape"])}
+
+    def _context(
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
-        """Object slots (B, K, C), their attention (B, K, N), token colours
-        (B, N, 3), view 0's SceneFrames -> Gaussians (B, K, G, ...), the box
-        {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)} and the
-        state for decode(); scene frame."""
+    ) -> tuple[dict, dict[str, torch.Tensor]]:
+        """Per slot, shared by both decodes: its box, tokens, colour and presence (B*K, ...);
+        the box also as (B, K, ...)."""
         b, n_slots = slots.shape[:2]
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        K = slots.shape[0]
+        n = slots.shape[0]
         anchor, extent = self.region(slots, anchor_init, ray)
-        state = {
-            "k": self.norm_kv(self.to_k(slots).view(K, N_TOKENS, self.d)),  # slot tokens
-            "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
+        ctx = {
+            "k": self.norm_kv(self.to_k(slots).view(n, N_TOKENS, self.d)),  # slot tokens
+            "v": self.norm_kv(self.to_v(slots).view(n, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
             "colour": colour,
@@ -211,17 +237,15 @@ class ObjectDecoder(nn.Module):
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
-        gaussians, state["q"] = self.decode(self.queries.expand(K, -1, -1), state)
-        state["mu"] = gaussians["mu"]  # where the lifter samples
-        return gaussians, box, state
+        return ctx, box
 
-    def decode(self, q: torch.Tensor, state: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    def _decode(self, q: torch.Tensor, ctx: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens) ->
         Gaussians (B, K, G, ...) in the box, and q after the layers."""
         for layer in self.layers:
-            q = layer(q, state["k"], state["v"])
-        gaussians = self.head(q, state["anchor"], state["extent"], state["colour"])
+            q = layer(q, ctx["k"], ctx["v"])
+        gaussians = self.head(q, ctx["anchor"], ctx["extent"], ctx["colour"])
         # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]
-        gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * state["presence"][:, None]
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, q
+        gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * ctx["presence"][:, None]
+        return {name: value.unflatten(0, ctx["shape"]) for name, value in gaussians.items()}, q
