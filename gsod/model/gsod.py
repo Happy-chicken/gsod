@@ -5,7 +5,7 @@ batch of scenes at once.
     decode_objects            object slot -> box on the floor at its anchor ->
                               Gaussians in it, fainter as its attention shrinks
     decode_background         background slot -> flat Gaussians on the floor
-    refine                    REFINE_ITERS rounds: each Gaussian reads points around its view-0
+    refine                    REFINE_BLOCKS blocks: each Gaussian reads points around its view-0
                               pixel, its own head decodes on and moves it
     split                     each parent -> SPLIT children (own pixel read, then a head)
     render                    all Gaussians blended together; masks from the
@@ -22,14 +22,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import REFINE_ITERS, box_corners
+from gsod.model.decoders.objects import REFINE_BLOCKS, box_corners
 from gsod.model.encoders import DinoEncoder
 from gsod.model.lifter import PixelLifter
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
-# Views the auxiliary renders (sketch, each round's parents) cover in training: view 0 and the next
+# Views the auxiliary renders (sketch, each block's parents) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 
@@ -61,7 +61,8 @@ class GSODModel(nn.Module):
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
-        self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size, REFINE_ITERS + 1)
+        # A sampler per refine block, the last one for the split's children.
+        self.lifter = PixelLifter(z_dim, decoder_hidden_dim, input_size, image_size, REFINE_BLOCKS + 1)
 
     def networks(self) -> dict[str, nn.Module]:
         """Named networks (checkpoint files)."""
@@ -169,23 +170,22 @@ class GSODModel(nn.Module):
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
 
         # Refine: each object Gaussian reads view 0 around its pixel; decoding continues from its q
-        # and moves it from where it is. Each round its own sampler and head.
+        # and moves it from where it is. Each block its own sampler, decoder layer and head.
         enc, mid, refined = self.lifter.encode(images[:, 0]), [], objects
-        for i in range(REFINE_ITERS):
-            if i > 0:  # the previous round's render: auxiliary loss
-                mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])
-            q = self.lifter(i, q, refined["mu"], images[:, 0], enc, attn[:, 1:], frame)
-            refined, q, p = self.obj_decoder.decode(i, q, p, state, frame, images[:, 0])
+        blocks = zip(self.lifter.samplers[:-1], self.obj_decoder.refine_layers, self.obj_decoder.refine_heads)
+        for sampler, layer, head in blocks:
+            q = self.lifter(sampler, q, refined["mu"], images[:, 0], enc, attn[:, 1:], frame)
+            refined, q, p = self.obj_decoder.decode(layer, head, q, p, state, frame, images[:, 0])
+            mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])  # auxiliary loss
 
         # Split: each parent -> SPLIT children, which read view 0 around their parent's pixel first.
-        mid.append(splat(self.merge(to_world(refined, frame), floor), *cams)["rgb"])  # the parents
         feat, at = self.obj_decoder.spawn(q, refined)
-        feat = self.lifter(REFINE_ITERS, feat, at, images[:, 0], enc, attn[:, 1:], frame)
+        feat = self.lifter(self.lifter.samplers[-1], feat, at, images[:, 0], enc, attn[:, 1:], frame)
         refined, compact = self.obj_decoder.split(feat, refined, state, frame, images[:, 0])
 
         out = self.render(to_world(refined, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
         out["compact"] = compact  # the final object Gaussians', for the compact loss
         out["rgb_pre"] = splat(self.merge(to_world(objects, frame), floor), *cams)["rgb"]  # the sketch
-        out["rgb_mid"] = torch.stack(mid, 1)  # (B, R, V', 3, H, W): each refine round's parents, auxiliary loss
+        out["rgb_mid"] = torch.stack(mid, 1)  # (B, R, V', 3, H, W): each refine block's parents, auxiliary loss
         return out

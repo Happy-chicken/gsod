@@ -1,6 +1,6 @@
 """PixelLifter: each object Gaussian reads view 0 around its pixel (U-Net features, rgb, its slot's
 ownership; deformable sampling) -> a refined q, decoded on by the object decoder. One U-Net (full
-resolution) for every round; each round its own sampler."""
+resolution) for every block; each block its own sampler."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def sample_own_pixels(
 
 
 class PixelSampler(nn.Module):
-    """One round's reading: q -> points around each Gaussian's view-0 pixel -> what it sees."""
+    """One block's reading: q -> points around each Gaussian's view-0 pixel -> what it sees."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
@@ -80,21 +80,21 @@ class PixelLifter(nn.Module):
         d: int,
         input_size: int,
         image_size: tuple[int, int],
-        rounds: int,
+        n_samplers: int,
     ):
         super().__init__()
         self.input_size = input_size
         self.image_size = tuple(image_size)
         self.encoder = UNetEncoder(z_dim)  # pixel features, full resolution
-        self.samplers = nn.ModuleList(PixelSampler(z_dim, d) for _ in range(rounds))
+        self.samplers = nn.ModuleList(PixelSampler(z_dim, d) for _ in range(n_samplers))
 
     def encode(self, image: torch.Tensor) -> torch.Tensor:
-        """View-0 image (B, 3, H, W) -> U-Net features (B, C, H, W), once for every round."""
+        """View-0 image (B, 3, H, W) -> U-Net features (B, C, H, W), once for every block."""
         return self.encoder(image)
 
     def forward(
         self,
-        round_: int,
+        sampler: PixelSampler,
         q: torch.Tensor,
         mu: torch.Tensor,
         image: torch.Tensor,
@@ -102,9 +102,9 @@ class PixelLifter(nn.Module):
         attn: torch.Tensor,
         frame: SceneFrame,
     ) -> torch.Tensor:
-        """q (B*K, G, d), Gaussian centres mu (B, K, G, 3), view-0 image (B, 3, H, W) and its
-        encode(), the object slots' attention (B, K, s*s) -> q + what each Gaussian sees (B*K, G, d)."""
-        sampler = self.samplers[round_]
+        """With sampler (one of self.samplers): q (B*K, G, d), Gaussian centres mu (B, K, G, 3),
+        view-0 image (B, 3, H, W) and its encode(), the object slots' attention (B, K, s*s) -> q +
+        what each Gaussian sees (B*K, G, d)."""
         side = (self.input_size, self.input_size)
         attn = attn.unflatten(2, side)  # (B, K, s, s)
         shape = mu.shape[:2]

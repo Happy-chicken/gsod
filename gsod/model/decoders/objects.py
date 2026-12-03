@@ -8,7 +8,7 @@
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
 3. Gaussians  ObjectHead: G Gaussians inside the box (the sketch), then
-                REFINE_ITERS refine rounds, each a lifter read, its own decoder layer and
+                REFINE_BLOCKS refine blocks, each a lifter read, its own decoder layer and
                 ObjectHead: the box coordinates before tanh move by a residual.
 4. Split      SplitHead: each parent -> SPLIT children, one parent sigma out
                 along fixed directions + a residual; colour from view 0's pixels.
@@ -34,8 +34,9 @@ from gsod.utils.geometry import SceneFrame, camera_directions, pixel_size, quat_
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Refine rounds after the sketch; children per parent in the split.
-REFINE_ITERS = 2
+# Refine blocks after the sketch (each its own sampler, layer and head; no shared weights);
+# children per parent in the split.
+REFINE_BLOCKS = 2
 SPLIT = 4
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
@@ -119,7 +120,7 @@ class ObjectHead(nn.Module):
     pixel_colour = False  # base colour: the slot's; SplitHead: view 0's pixel under each Gaussian
 
     def __init__(self, d_model: int, residual: bool = False):
-        """residual: the position starts where the previous round (or the parent) left it."""
+        """residual: the position starts where the previous block (or the parent) left it."""
         super().__init__()
         self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
@@ -242,9 +243,9 @@ class ObjectDecoder(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(N_LAYERS))
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
-        # Each refine round its own decoder layer (one: its q already knows its slot and pixels) and head.
-        self.refine_layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(REFINE_ITERS))
-        self.refine_heads = nn.ModuleList(ObjectHead(d, residual=True) for _ in range(REFINE_ITERS))
+        # Each refine block its own decoder layer (one: its q already knows its slot and pixels) and head.
+        self.refine_layers = nn.ModuleList(DecoderLayer(d, N_HEADS) for _ in range(REFINE_BLOCKS))
+        self.refine_heads = nn.ModuleList(ObjectHead(d, residual=True) for _ in range(REFINE_BLOCKS))
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
         self.split_head = SplitHead(d)
 
@@ -280,12 +281,19 @@ class ObjectDecoder(nn.Module):
         return gaussians, box, state, q, p
 
     def decode(
-        self, round_: int, q: torch.Tensor, p: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor
+        self,
+        layer: DecoderLayer,
+        head: ObjectHead,
+        q: torch.Tensor,
+        p: torch.Tensor,
+        state: dict,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
-        """Refine round round_: q (B*K, G, d) through its decoder layer, p (B*K, G, 3) ->
-        Gaussians (B, K, G, ...), q, p."""
-        q = self.refine_layers[round_](q, state["k"], state["v"])
-        gaussians, p, _ = self.refine_heads[round_](q, state, frame, image, p)
+        """One refine block's layer and head: q (B*K, G, d), p (B*K, G, 3) -> Gaussians
+        (B, K, G, ...), q, p."""
+        q = layer(q, state["k"], state["v"])
+        gaussians, p, _ = head(q, state, frame, image, p)
         return gaussians, q, p
 
     def spawn(self, q: torch.Tensor, parents: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
