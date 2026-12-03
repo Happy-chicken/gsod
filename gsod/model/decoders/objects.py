@@ -133,29 +133,24 @@ class ObjectHead(nn.Module):
 
     def forward(
         self, feat: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor, prev=None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None, torch.Tensor]:
-        """feat (B*K, G, d), view 0 (B, 3, H, W), prev (see position) -> Gaussians (B, K, G, ...), p,
-        compactness (presence-weighted mean of log(scale / pixel) - log sigmoid(logit): 0 when
-        pixel-sized and opaque)."""
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """feat (B*K, G, d), view 0 (B, 3, H, W), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
         mu, p = self.position(raw[..., 0:3], state, prev)
         flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*G, 3)
         base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else state["colour"][:, None]
         pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
         unit = state["extent"].mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
-        logit = raw[..., 10]
 
         gaussians = {
             "mu": mu,
             "scale": pixel + unit * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(raw[..., 6:10], dim=-1),
-            "opacity": torch.sigmoid(logit) * state["presence"][:, None],
+            "opacity": torch.sigmoid(raw[..., 10]) * state["presence"][:, None],
             "rgb": shift_colour(base, raw[..., 11:14]),  # slot (or pixel) colour + a residual
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
         }
-        per_slot = ((gaussians["scale"] / pixel).log().mean(-1) - F.logsigmoid(logit)).mean(-1)
-        compact = (state["presence"] * per_slot).sum() / state["presence"].sum().clamp_min(1e-6)
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, p, compact
+        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, p
 
     def position(self, raw: torch.Tensor, state: dict, prev: torch.Tensor | None):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
@@ -254,7 +249,7 @@ class ObjectDecoder(nn.Module):
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
         q = self.layer(self.queries.expand(K, -1, -1), state["k"], state["v"])
-        gaussians, p, _ = self.head(q, state, frame, image)
+        gaussians, p = self.head(q, state, frame, image)
         return gaussians, box, state, q, p
 
     def decode(
@@ -266,12 +261,12 @@ class ObjectDecoder(nn.Module):
         state: dict,
         frame: SceneFrame,
         image: torch.Tensor,
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         """One block's layer and head (the parents' or the children's): q (B*K, G, d), p (B*K, G, 3)
-        -> Gaussians (B, K, G, ...), q, p, compactness."""
+        -> Gaussians (B, K, G, ...), q, p."""
         q = layer(q, state["k"], state["v"])
-        gaussians, p, compact = head(q, state, frame, image, p)
-        return gaussians, q, p, compact
+        gaussians, p = head(q, state, frame, image, p)
+        return gaussians, q, p
 
     def split(
         self, q: torch.Tensor, parents: dict[str, torch.Tensor], state: dict

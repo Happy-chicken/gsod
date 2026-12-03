@@ -154,8 +154,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention, boxes and
-        "compact" (how far the final object Gaussians are from small and opaque)."""
+        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -175,17 +174,17 @@ class GSODModel(nn.Module):
         # The parents' block: each object Gaussian reads view 0 around itself; decoding continues from
         # its q (its own decoder layer and head) and moves it from where it is.
         q = self.lifter(parent_sampler, q, objects, view0, enc, attn[:, 1:], frame)
-        parents, q, p, _ = dec.decode(dec.refine_layer, dec.refine_head, q, p, state, frame, view0)
+        parents, q, p = dec.decode(dec.refine_layer, dec.refine_head, q, p, state, frame, view0)
 
         # Split: each parent -> SPLIT children around it; then the children's block, the same way.
         q, p, at = dec.split(q, parents, state)
         q = self.lifter(child_sampler, q, at, view0, enc, attn[:, 1:], frame)
-        children, q, p, compact = dec.decode(dec.child_layer, dec.child_head, q, p, state, frame, view0)
+        children, q, p = dec.decode(dec.child_layer, dec.child_head, q, p, state, frame, view0)
 
         out = self.render(to_world(children, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init
-        if self.training:
-            out["compact"] = compact  # the final object Gaussians', for the compact loss
+        out["opacity"] = children["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
+        out["presence"] = state["presence"].view(*children["opacity"].shape[:2])  # (B, K-1)
         out["rgb_pre"] = splat(self.merge(to_world(objects, frame), floor), *cams)["rgb"]  # the sketch
         out["rgb_parents"] = splat(self.merge(to_world(parents, frame), floor), *cams)["rgb"]  # auxiliary loss
         return out

@@ -3,9 +3,8 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each render before the split (the sketch and the
           parents), summed with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + compact * the final object Gaussians' mean
-          log(scale / pixel) - log opacity (small and opaque; empty slots left out), both from
-          late_start of training on
+        + box * mean object box half size + opacity * binary entropy of the object opacities,
+          both from late_start of training on
 """
 
 from __future__ import annotations
@@ -40,6 +39,15 @@ def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -
     num = (2 * mu_xy + c1) * (2 * sig_xy + c2)
     den = (mu_xx + mu_yy + c1) * (sig_xx + sig_yy + c2)
     return (num / den).mean()
+
+
+def opacity_entropy(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
+    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean binary entropy of the
+    opacities before presence, slots weighted by presence: low when every Gaussian is opaque or
+    gone, high for a haze of half-transparent ones."""
+    o = (opacity / presence[..., None].clamp_min(1e-6)).clamp(1e-6, 1 - 1e-6)
+    entropy = -(o * o.log() + (1 - o) * (1 - o).log()).mean(-1)  # (B, K-1)
+    return (presence * entropy).sum() / presence.sum().clamp_min(1e-6)
 
 
 class GSODLoss(nn.Module):
@@ -77,9 +85,9 @@ class GSODLoss(nn.Module):
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
-            if cfg.compact > 0 and "compact" in outputs:  # small, opaque Gaussians: no haze
-                terms["compact"] = outputs["compact"]
-                weights["compact"] = cfg.compact
+            if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
+                terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
+                weights["opacity"] = cfg.opacity
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
