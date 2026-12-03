@@ -7,10 +7,9 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Gaussians  ObjectHead: G Gaussians inside the box (the sketch: cross-
-                attention, then self- and cross-attention). Then a block: a lifter
-                read, a decoder layer and an ObjectHead; the box coordinates
-                before tanh move by a residual.
+3. Gaussians  ObjectHead: G Gaussians inside the box (the sketch: one decoder
+                layer). Then a block: a lifter read, a decoder layer and an
+                ObjectHead; the box coordinates before tanh move by a residual.
 4. Split      each parent -> SPLIT children, one parent sigma out along fixed
                 directions (q: the parent's + a child embedding). The children
                 then go through a block of their own; colour from view 0's pixels.
@@ -42,8 +41,8 @@ SPLIT = 4
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
 QUERY_STD = 2.0
-# Transformer: heads, slot tokens, layers; RegionHead MLP width.
-N_HEADS, N_TOKENS, N_LAYERS = 4, 8, 2
+# Transformer: heads, slot tokens; RegionHead MLP width.
+N_HEADS, N_TOKENS = 4, 8
 REGION_HIDDEN = 64
 
 
@@ -181,17 +180,13 @@ def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
 
 
 class DecoderLayer(nn.Module):
-    """Self-attention among the Gaussians, cross-attention to the slot tokens,
+    """Cross-attention to the slot tokens, self-attention among the Gaussians,
     FFN; pre-norm."""
 
-    def __init__(self, d_model: int, n_heads: int, self_attention: bool = True):
-        """self_attention False: cross-attention and FFN only (the first layer of the sketch, whose
-        queries are the same for every slot)."""
+    def __init__(self, d_model: int, n_heads: int):
         super().__init__()
-        self.self_attention = self_attention
-        if self_attention:
-            self.norm_self = nn.LayerNorm(d_model)
-            self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_self = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_cross = nn.LayerNorm(d_model)
         self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_mlp = nn.LayerNorm(d_model)
@@ -199,10 +194,9 @@ class DecoderLayer(nn.Module):
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """q (K, G, d), slot tokens k, v (K, M, d) -> (K, G, d)."""
-        if self.self_attention:
-            x = self.norm_self(q)
-            q = q + self.self_attn(x, x, x, need_weights=False)[0]
         q = q + self.cross_attn(self.norm_cross(q), k, v, need_weights=False)[0]
+        x = self.norm_self(q)
+        q = q + self.self_attn(x, x, x, need_weights=False)[0]
         return q + self.mlp(self.norm_mlp(q))
 
 
@@ -224,8 +218,7 @@ class ObjectDecoder(nn.Module):
         self.to_k = nn.Linear(z_dim, N_TOKENS * d)
         self.to_v = nn.Linear(z_dim, N_TOKENS * d)
         self.norm_kv = nn.LayerNorm(d)
-        # The sketch: cross-attention first (the queries are the same for every slot), then self-.
-        self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS, self_attention=i > 0) for i in range(N_LAYERS))
+        self.layer = DecoderLayer(d, N_HEADS)  # the sketch
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
         # The parents' block and the children's: each its own decoder layer (one: q already knows its
@@ -260,9 +253,7 @@ class ObjectDecoder(nn.Module):
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
-        q = self.queries.expand(K, -1, -1)
-        for layer in self.layers:
-            q = layer(q, state["k"], state["v"])
+        q = self.layer(self.queries.expand(K, -1, -1), state["k"], state["v"])
         gaussians, p, _ = self.head(q, state, frame, image)
         return gaussians, box, state, q, p
 
