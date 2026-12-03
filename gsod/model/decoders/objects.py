@@ -8,7 +8,9 @@
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
 3. Stages     a layer and an ObjectHead -> Gaussians inside the box. The
-                sketch: G of them from the slot alone. The parents: a
+                sketch: G of them from the slot alone (a SketchLayer: learned
+                queries modulated by the slot, then self-attention, FFN). The
+                parents: a
                 RefineLayer (each Gaussian reads its own slot's pixels in view 0
                 around itself, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
@@ -45,8 +47,8 @@ SPLIT = 4
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
 QUERY_STD = 2.0
-# Transformer: heads, slot tokens; RegionHead MLP width.
-N_HEADS, N_TOKENS = 4, 8
+# Transformer: heads, the sketch's layers; RegionHead MLP width.
+N_HEADS, N_SKETCH_LAYERS = 4, 2
 REGION_HIDDEN = 64
 
 
@@ -178,27 +180,6 @@ def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
     return torch.atanh(torch.cat([t_xy, t_z], -1).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
 
 
-class DecoderLayer(nn.Module):
-    """Cross-attention to the slot tokens, self-attention among the Gaussians,
-    FFN; pre-norm."""
-
-    def __init__(self, d_model: int, n_heads: int):
-        super().__init__()
-        self.norm_self = nn.LayerNorm(d_model)
-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_cross = nn.LayerNorm(d_model)
-        self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d_model)
-        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
-
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """q (K, G, d), slot tokens k, v (K, M, d) -> (K, G, d)."""
-        q = q + self.cross_attn(self.norm_cross(q), k, v, need_weights=False)[0]
-        x = self.norm_self(q)
-        q = q + self.self_attn(x, x, x, need_weights=False)[0]
-        return q + self.mlp(self.norm_mlp(q))
-
-
 class TransformerLayer(nn.Module):
     """Self-attention among a slot's Gaussians (pos, if given, added to its queries and keys:
     DAB-DETR's positional queries), FFN; pre-norm."""
@@ -216,6 +197,27 @@ class TransformerLayer(nn.Module):
         qk = h if pos is None else h + pos
         x = x + self.self_attn(qk, qk, h, need_weights=False)[0]
         return x + self.mlp(self.norm_mlp(x))
+
+
+class SketchLayer(nn.Module):
+    """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale
+    of the queries' norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
+
+    def __init__(self, z_dim: int, d: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(d, elementwise_affine=False)
+        self.modulation = nn.Linear(z_dim, 2 * d)
+        nn.init.zeros_(self.modulation.weight)
+        nn.init.zeros_(self.modulation.bias)
+        self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
+
+    def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
+        """Learned queries (G, d), slots (K, C) -> (K, G, d)."""
+        shift, scale = self.modulation(slot)[:, None].chunk(2, -1)
+        x = self.norm(queries) * (1 + scale) + shift
+        for layer in self.layers:
+            x = layer(x)
+        return x
 
 
 class RefineLayer(nn.Module):
@@ -254,11 +256,8 @@ class ObjectDecoder(nn.Module):
         d = int(hidden_dim)
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
-        self.to_k = nn.Linear(z_dim, N_TOKENS * d)
-        self.to_v = nn.Linear(z_dim, N_TOKENS * d)
-        self.norm_kv = nn.LayerNorm(d)
         self.region = RegionHead(z_dim)
-        self.sketch_layer, self.sketch_head = DecoderLayer(d, N_HEADS), ObjectHead(d)
+        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
         self.register_buffer("dirs", sphere_directions(SPLIT), persistent=False)
@@ -284,11 +283,8 @@ class ObjectDecoder(nn.Module):
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        K = slots.shape[0]
         anchor, extent = self.region(slots, anchor_init, ray)
         state = {
-            "k": self.norm_kv(self.to_k(slots).view(K, N_TOKENS, self.d)),  # slot tokens
-            "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
             "colour": colour,
@@ -300,7 +296,7 @@ class ObjectDecoder(nn.Module):
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
-        q = self.sketch_layer(self.queries.expand(K, -1, -1), state["k"], state["v"])
+        q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, state, frame, image)
         q = self.parent_layer(q, p, sketch, state, view)
         parents, p = self.parent_head(q, state, frame, image, p)
