@@ -4,10 +4,10 @@ batch of scenes at once.
     encode / slot attention   view 0 -> background slot + K-1 object slots
     depth                     view 0 -> Depth Anything V2, aligned to metric depth
                               on the floor (encoders/depth.py)
-    decode_objects            object slot -> its pixels lifted onto the depth
-                              map (and behind it) -> Gaussians refined layer by
-                              layer from view 0, fainter as its attention
-                              shrinks (decoders/objects.py)
+    decode_objects            object slot -> sketch Gaussians from the slot alone,
+                              placed by its attention lifted with the depth map ->
+                              refined layer by layer from view 0; fainter as its
+                              attention shrinks (decoders/objects.py)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending
@@ -23,10 +23,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import box_corners
 from gsod.model.encoders import DepthEncoder, DinoEncoder, align_to_floor
 from gsod.model.slot_attention import SlotAttention
-from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
+from gsod.utils.geometry import SceneFrame, default_intrinsics, scene_frame, to_world
 from gsod.utils.splatter import splat
 
 
@@ -71,23 +70,17 @@ class GSODModel(nn.Module):
         self,
         slots: torch.Tensor,
         attn: torch.Tensor,
+        colours: torch.Tensor,
         features: torch.Tensor,
         image: torch.Tensor,
         depth: torch.Tensor,
         frame: SceneFrame,
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor]:
-        """slots (B, K-1, C), their attention (B, K-1, s*s), DINO features (B, C, s, s), view-0 image
-        (B, 3, H, W) and depth (B, 1, H, W) -> world sketch and final Gaussians (B, K-1, G, ...), the
-        box {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "centre_init"
-        (B, K-1, 3) world}, presence (B, K-1)."""
-        out = self.obj_decoder(slots, attn, features, image, depth, frame)
-        box = out["box"]
-        box = {
-            "extent": box["extent"],
-            "box": points_to_world(box_corners(box["centre"], box["extent"]), frame),
-            "centre_init": points_to_world(box["centre_init"], frame),
-        }
-        return to_world(out["sketch"], frame), to_world(out["refined"], frame), box, out["presence"]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), DINO features
+        (B, C, s, s), view-0 image (B, 3, H, W) and depth (B, 1, H, W) -> world sketch and refined
+        Gaussians (B, K-1, G, ...), their spread "extent" (B, K-1, 3, scene frame), presence (B, K-1)."""
+        out = self.obj_decoder(slots, attn, colours, features, image, depth, frame)
+        return to_world(out["sketch"], frame), to_world(out["refined"], frame), out["extent"], out["presence"]
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -150,7 +143,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
+        the images (None: the default camera) -> render outputs (B, ...), attention, depth."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         features = self.encoder(images[:, 0])  # DINO, (B, C, s, s)
@@ -161,10 +154,12 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        sketch, objects, box, presence = self.decode_objects(slots, attn[:, 1:], features, images[:, 0], depth, frame)
+        sketch, objects, extent, presence = self.decode_objects(
+            slots, attn[:, 1:], colours, features, images[:, 0], depth, frame
+        )
 
         out = self.render(objects, floor, cam2world, intrinsics)
-        out.update(attn=attn, depth=depth, **box)  # attn (B, K, s*s); view-0 depth; extent, box, centre_init
+        out.update(attn=attn, depth=depth, extent=extent)  # attn (B, K, s*s); view-0 depth; Gaussians' spread
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         out["presence"] = presence  # (B, K-1)
         cams = (cam2world, self.image_size, intrinsics, self.near)

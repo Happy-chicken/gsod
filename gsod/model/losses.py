@@ -2,7 +2,7 @@
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + refine_aux * (recon * MSE + ssim * (1 - SSIM)) before refinement
-        + box * mean object box half size + opacity * binary entropy of the object opacities,
+        + spread * mean std of each slot's Gaussians + opacity * binary entropy of the object opacities,
           both from late_start of training on
 """
 
@@ -73,9 +73,9 @@ class GSODLoss(nn.Module):
             )
             weights["refine_aux"] = cfg.refine_aux
         if progress >= cfg.late_start:  # late terms, once objects exist
-            if cfg.box > 0:  # half sizes of the boxes around the object Gaussians (2 std), scene units
-                terms["box"] = outputs["extent"].mean()
-                weights["box"] = cfg.box
+            if cfg.spread > 0:  # opacity-weighted std of each slot's Gaussians, scene units
+                terms["spread"] = outputs["extent"].mean()
+                weights["spread"] = cfg.spread
             if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
                 terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
                 weights["opacity"] = cfg.opacity

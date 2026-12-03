@@ -29,7 +29,7 @@ from gsod.utils.geometry import SceneFrame, camera_directions
 REPO_DIR = "Depth-Anything-V2"
 CHECKPOINT = "checkpoints/depth_anything_v2_vits.pth"
 VITS = {"encoder": "vits", "features": 64, "out_channels": [48, 96, 192, 384]}
-INPUT = 518  # its training resolution (a multiple of the patch, 14)
+INPUT = 252  # a multiple of its patch (14); ~2x the 128 px images (it was trained at 518: slower, no sharper here)
 MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)  # ImageNet
 # Floor fit: IRLS iterations (Cauchy weights; walls and objects in the background are outliers).
 FIT_ITERS = 5
@@ -88,7 +88,8 @@ class DepthEncoder(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(images, size=INPUT, mode="bilinear", align_corners=False, antialias=True)
         x = (x - x.new_tensor(MEAN)[:, None, None]) / x.new_tensor(STD)[:, None, None]
-        disparity = self.net(x)[:, None]  # (B, 1, INPUT, INPUT)
+        with torch.autocast(images.device.type, dtype=torch.bfloat16, enabled=images.is_cuda):
+            disparity = self.net(x)[:, None].float()  # (B, 1, INPUT, INPUT)
         return F.interpolate(disparity, size=images.shape[-2:], mode="bilinear", align_corners=False)
 
 
