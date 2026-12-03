@@ -1,7 +1,7 @@
-"""PixelLifter: the object decoder's read of view 0. Each Gaussian samples its pixel features (the
-model's U-Net), rgb and its slot's ownership around itself -> q + what it sees. As GaussianFormer:
-the points are its centre and learned offsets in the Gaussian's own frame (units of its scale,
-turned by its rotation), projected into view 0; weights from q."""
+"""PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
+points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
+turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) and
+rgb, gated by its slot's ownership: it reads only its own slot's pixels."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from torch import nn
 
 from gsod.utils.geometry import SceneFrame, project, quat_rotate, sphere_directions, view0_pixels
 
-N_POINTS = 4  # learned points each Gaussian samples besides its centre
+N_POINTS = 4  # learned points per head, besides the centre
 
 
 def pixel_colours(mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
@@ -49,24 +49,26 @@ def sample_own_pixels(
 
 
 class PixelLifter(nn.Module):
-    """One block's read: q -> points around each Gaussian -> q + what it sees there."""
+    """q -> what each Gaussian reads of its own slot in view 0 (to add to q)."""
 
-    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int, d: int, n_heads: int, image_size: tuple[int, int]):
         super().__init__()
-        self.image_size = tuple(image_size)
-        # Sampled [features, rgb, ownership] -> q (zero at first).
-        self.pixel_to_q = nn.Linear(z_dim + 4, d)
-        nn.init.zeros_(self.pixel_to_q.weight)
-        nn.init.zeros_(self.pixel_to_q.bias)
-        # Deformable sampling: q -> N_POINTS offsets (units of the Gaussian's scale, its frame) and
-        # the weights of those and its centre.
-        self.to_offsets = nn.Linear(d, N_POINTS * 3)
-        self.to_weights = nn.Linear(d, N_POINTS + 1)
-        with torch.no_grad():  # one sigma out along fixed directions at first: points that start equal stay equal
+        self.n_heads, self.image_size = n_heads, tuple(image_size)
+        # q -> per head, N_POINTS offsets (units of the Gaussian's scale, its frame) and the weights of
+        # those and the centre.
+        self.to_offsets = nn.Linear(d, n_heads * N_POINTS * 3)
+        self.to_weights = nn.Linear(d, n_heads * (N_POINTS + 1))
+        # Each point's [ownership x (features, rgb), ownership, offset] -> its value, d / n_heads per head
+        # (the offset's embedding, linear too, merged in: which side of the Gaussian it was read on).
+        self.value = nn.Linear(z_dim + 7, d)
+        self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
+        with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
             self.to_offsets.weight.zero_()
-            self.to_offsets.bias.copy_(sphere_directions(N_POINTS).flatten())
+            self.to_offsets.bias.copy_(sphere_directions(n_heads * N_POINTS).flatten())
             self.to_weights.weight.zero_()
             self.to_weights.bias.zero_()
+            self.out.weight.zero_()
+            self.out.bias.zero_()
 
     def forward(
         self,
@@ -78,15 +80,18 @@ class PixelLifter(nn.Module):
         frame: SceneFrame,
     ) -> torch.Tensor:
         """q (B*K, G, d), the Gaussians' "mu", "scale", "quat" (B, K, G, ...), view 0 (B, 3, H, W),
-        its pixel features (B, C, H, W), the object slots' attention (B, K, s, s) -> q + what each
-        Gaussian sees (B*K, G, d)."""
-        g = {name: gaussians[name].detach() for name in ("mu", "scale", "quat")}  # no gradient to the Gaussians
-        shape = g["mu"].shape[:2]
-        local = self.to_offsets(q).unflatten(-1, (N_POINTS, 3)).unflatten(0, shape)  # (B, K, G, N_POINTS, 3)
-        local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre: M = N_POINTS + 1
-        quat = g["quat"][..., None, :].expand(*local.shape[:-1], 4)
-        points = g["mu"][..., None, :] + quat_rotate(quat, g["scale"][..., None, :] * local)  # (B, K, G, M, 3)
-        weights = self.to_weights(q).softmax(-1).unflatten(0, shape)  # (B, K, G, M)
-        samples = sample_own_pixels(points, attn, features, image, frame, self.image_size)
-        pixel_info = (weights[..., None] * samples).sum(-2).flatten(0, 1)  # (B*K, G, C + 4)
-        return q + self.pixel_to_q(pixel_info)
+        its pixel features (B, C, H, W), the object slots' attention (B, K, s, s) -> (B*K, G, d)."""
+        g = {name: gaussians[name].detach().flatten(0, 1) for name in ("mu", "scale", "quat")}  # no gradient to them
+        h, shape, per_head = self.n_heads, gaussians["mu"].shape[:2], N_POINTS + 1
+        local = self.to_offsets(q).unflatten(-1, (h, N_POINTS, 3))
+        local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre: (B*K, G, h, per_head, 3)
+        quat = g["quat"][:, :, None, None].expand(*local.shape[:-1], 4)
+        points = g["mu"][:, :, None, None] + quat_rotate(quat, g["scale"][:, :, None, None] * local)
+        samples = sample_own_pixels(points.flatten(2, 3).unflatten(0, shape), attn, features, image, frame, self.image_size)
+        samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 4)
+        own = samples[..., -1:]
+        x = torch.cat([own * samples[..., :-1], own, local], -1)
+        w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection
+        values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)
+        weights = self.to_weights(q).unflatten(-1, (h, per_head)).softmax(-1)  # (B*K, G, h, per_head)
+        return self.out((weights[..., None] * values).sum(-2).flatten(-2))

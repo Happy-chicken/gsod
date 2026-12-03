@@ -7,11 +7,11 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Stages     ObjectBlock: [a PixelLifter read of view 0,] a decoder layer and
-                an ObjectHead -> Gaussians inside the box. The sketch: G of them
-                from the slot alone. The parents: the sketch's, reading view 0
-                around each, moved by a residual on the box coordinates before
-                tanh.
+3. Stages     a layer and an ObjectHead -> Gaussians inside the box. The
+                sketch: G of them from the slot alone. The parents: a
+                RefineLayer (each Gaussian reads its own slot's pixels in view 0
+                around itself, then self-attention, FFN); the head moves them by
+                a residual on the box coordinates before tanh.
 4. Split      each parent -> SPLIT children, one parent sigma out along fixed
                 directions (q: the parent's + a child embedding); then the
                 children's stage, the same way; colour from view 0's pixels.
@@ -199,35 +199,44 @@ class DecoderLayer(nn.Module):
         return q + self.mlp(self.norm_mlp(q))
 
 
-class ObjectBlock(nn.Module):
-    """One stage: [a PixelLifter read of view 0 around each Gaussian,] a decoder layer, an
-    ObjectHead -> Gaussians."""
+class TransformerLayer(nn.Module):
+    """Self-attention among a slot's Gaussians (pos, if given, added to its queries and keys:
+    DAB-DETR's positional queries), FFN; pre-norm."""
 
-    def __init__(
-        self,
-        z_dim: int,
-        d: int,
-        image_size: tuple[int, int],
-        reads_view: bool = True,
-        residual: bool = True,
-        pixel_colour: bool = False,
-    ):
+    def __init__(self, d_model: int, n_heads: int):
         super().__init__()
-        self.lifter = PixelLifter(z_dim, d, image_size) if reads_view else None
-        self.layer = DecoderLayer(d, N_HEADS)
-        self.head = ObjectHead(d, residual, pixel_colour)
+        self.norm_self = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_mlp = nn.LayerNorm(d_model)
+        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
+
+    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
+        """x (K, G, d), pos (K, G, d) -> (K, G, d)."""
+        h = self.norm_self(x)
+        qk = h if pos is None else h + pos
+        x = x + self.self_attn(qk, qk, h, need_weights=False)[0]
+        return x + self.mlp(self.norm_mlp(x))
+
+
+class RefineLayer(nn.Module):
+    """q + what each Gaussian reads of its own slot in view 0 (PixelLifter) -> a TransformerLayer
+    whose self-attention knows where each Gaussian is (box coordinates, size against the box)."""
+
+    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
+        super().__init__()
+        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
+        self.layer = TransformerLayer(d, N_HEADS)
 
     def forward(
-        self, q: torch.Tensor, p: torch.Tensor | None, state: dict, view: dict, at: dict | None = None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
-        """q (B*K, G, d); where the Gaussians start, none for the sketch: p (B*K, G, 3), box
-        coordinates before tanh, and at {"mu", "scale", "quat"} (B, K, G, ...); view 0's
-        {"image", "features", "attn", "frame"} -> Gaussians (B, K, G, ...), q, p."""
-        if self.lifter is not None:
-            q = self.lifter(q, at, **view)
-        q = self.layer(q, state["k"], state["v"])
-        gaussians, p = self.head(q, state, view["frame"], view["image"], p)
-        return gaussians, q, p
+        self, q: torch.Tensor, p: torch.Tensor, gaussians: dict[str, torch.Tensor], state: dict, view: dict
+    ) -> torch.Tensor:
+        """q (B*K, G, d); where the Gaussians start: p (B*K, G, 3), box coordinates before tanh, and
+        their "mu", "scale", "quat" (B, K, G, ...); view 0's {"image", "features", "attn", "frame"}
+        -> q (B*K, G, d)."""
+        q = q + self.lifter(q, gaussians, **view)
+        size = (gaussians["scale"].flatten(0, 1) / state["extent"][:, None]).log()
+        return self.layer(q, self.pos_embed(torch.cat([torch.tanh(p), size], -1).detach()))
 
 
 class ObjectDecoder(nn.Module):
@@ -249,11 +258,12 @@ class ObjectDecoder(nn.Module):
         self.to_v = nn.Linear(z_dim, N_TOKENS * d)
         self.norm_kv = nn.LayerNorm(d)
         self.region = RegionHead(z_dim)
-        self.sketch = ObjectBlock(z_dim, d, image_size, reads_view=False, residual=False)
-        self.parent_block = ObjectBlock(z_dim, d, image_size)
+        self.sketch_layer, self.sketch_head = DecoderLayer(d, N_HEADS), ObjectHead(d)
+        self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
         self.register_buffer("dirs", sphere_directions(SPLIT), persistent=False)
-        self.child_block = ObjectBlock(z_dim, d, image_size, pixel_colour=True)
+        self.child_layer = RefineLayer(z_dim, d, image_size)
+        self.child_head = ObjectHead(d, residual=True, pixel_colour=True)
 
     def forward(
         self,
@@ -290,10 +300,13 @@ class ObjectDecoder(nn.Module):
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
-        sketch, q, p = self.sketch(self.queries.expand(K, -1, -1), None, state, view)
-        parents, q, p = self.parent_block(q, p, state, view, sketch)
+        q = self.sketch_layer(self.queries.expand(K, -1, -1), state["k"], state["v"])
+        sketch, p = self.sketch_head(q, state, frame, image)
+        q = self.parent_layer(q, p, sketch, state, view)
+        parents, p = self.parent_head(q, state, frame, image, p)
         q, p, at = self.split(q, parents, state)
-        children, _, _ = self.child_block(q, p, state, view, at)
+        q = self.child_layer(q, p, at, state, view)
+        children, _ = self.child_head(q, state, frame, image, p)
         return [sketch, parents, children], box
 
     def split(
@@ -309,7 +322,7 @@ class ObjectDecoder(nn.Module):
         # Where the children start, no gradient (as Deformable DETR's reference points between layers).
         p = box_coordinates(mu, state).detach()
         at = {
-            "mu": self.child_block.head.position(torch.zeros_like(p), state, p)[0],
+            "mu": self.child_head.position(torch.zeros_like(p), state, p)[0],
             "scale": parent["scale"] / math.sqrt(SPLIT),  # as their scale unit (box / sqrt(N))
             "quat": parent["quat"],
         }
