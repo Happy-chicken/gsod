@@ -14,7 +14,6 @@ class LossConfig:
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
     late_start: float = 0.3  # box and compact from this fraction of training on
-    refine_aux: float = 0.5  # MSE + SSIM terms on the render before refinement
     box: float = 0.005  # mean box half size (keeps boxes tight)
     compact: float = 0.01  # final object Gaussians: mean log(scale / pixel) - log opacity (small, opaque)
 

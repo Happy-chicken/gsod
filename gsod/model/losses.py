@@ -1,8 +1,8 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of each render before the split
-          (the sketch and each refine round's parents), summed: each as strongly supervised
+        + (recon * MSE + ssim * (1 - SSIM)) of each render before the split (the sketch and each
+          refine round's parents), summed with the same weight as the final one (DETR's aux losses)
         + box * mean object box half size + compact * the final object Gaussians' mean
           log(scale / pixel) - log opacity (small and opaque; empty slots left out), both from
           late_start of training on
@@ -60,7 +60,7 @@ class GSODLoss(nn.Module):
             "ssim": 1.0 - ssim(rendered, images),
         }
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        if "rgb_pre" in outputs and cfg.refine_aux > 0:
+        if "rgb_pre" in outputs:
             earlier = [outputs["rgb_pre"]]  # the sketch, then each refine round (parents)
             if "rgb_mid" in outputs:
                 earlier += list(outputs["rgb_mid"].unbind(1))
@@ -72,7 +72,7 @@ class GSODLoss(nn.Module):
                     cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (1.0 - ssim(pre, target))
                 )
             terms["refine_aux"] = sum(aux)
-            weights["refine_aux"] = cfg.refine_aux
+            weights["refine_aux"] = 1.0
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
