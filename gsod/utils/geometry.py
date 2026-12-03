@@ -8,6 +8,7 @@ looks along +x, centred where its optical axis meets the floor, scaled by
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -125,6 +126,15 @@ def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     w, u = q[..., :1], q[..., 1:]
     t = 2.0 * torch.cross(u, v, dim=-1)
     return v + w * t + torch.cross(u, t, dim=-1)
+
+
+def sphere_directions(n: int) -> torch.Tensor:
+    """(n, 3) unit vectors spread over the sphere (Fibonacci)."""
+    i = torch.arange(n, dtype=torch.float32) + 0.5
+    z = 1.0 - 2.0 * i / n
+    r = (1.0 - z**2).sqrt()
+    angle = i * math.pi * (3.0 - math.sqrt(5.0))
+    return torch.stack([r * angle.cos(), r * angle.sin(), z], -1)
 
 
 def rotate_sh1(sh1: torch.Tensor, rot: torch.Tensor) -> torch.Tensor:

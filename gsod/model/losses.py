@@ -1,8 +1,8 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + (recon * MSE + ssim * (1 - SSIM)) of each render before the split (the sketch and each
-          refine block's parents), summed with the same weight as the final one (DETR's aux losses)
+        + (recon * MSE + ssim * (1 - SSIM)) of each render before the split (the sketch and the
+          parents), summed with the same weight as the final one (DETR's aux losses)
         + box * mean object box half size + compact * the final object Gaussians' mean
           log(scale / pixel) - log opacity (small and opaque; empty slots left out), both from
           late_start of training on
@@ -61,9 +61,9 @@ class GSODLoss(nn.Module):
         }
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
         if "rgb_pre" in outputs:
-            earlier = [outputs["rgb_pre"]]  # the sketch, then each refine block (parents)
-            if "rgb_mid" in outputs:
-                earlier += list(outputs["rgb_mid"].unbind(1))
+            earlier = [outputs["rgb_pre"]]  # the sketch, then the parents
+            if "rgb_parents" in outputs:
+                earlier.append(outputs["rgb_parents"])
             aux = []
             for render in earlier:
                 pre = render.flatten(0, -4)
