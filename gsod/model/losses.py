@@ -1,9 +1,11 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) before refinement
-        + spread * mean std of each slot's Gaussians + opacity * binary entropy of the object opacities,
-          both from late_start of training on
+        + refine_aux * (recon * MSE + ssim * (1 - SSIM)) of the sketch (before refinement)
+        + spread * mean std of each slot's sketch Gaussians + opacity * binary entropy of the sketch's
+          opacities, both from late_start of training on
+The refinement does not flow back into the sketch or the slots: the first term trains only the
+refinement (and the background), the rest the slots and the sketch.
 """
 
 from __future__ import annotations

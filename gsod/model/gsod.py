@@ -6,7 +6,8 @@ batch of scenes at once.
                               on the floor (encoders/depth.py)
     decode_objects            object slot -> sketch Gaussians from the slot alone,
                               placed by its attention lifted with the depth map ->
-                              refined layer by layer from view 0; fainter as its
+                              refined from view 0 by small corrections that do not
+                              flow back into the sketch or the slots; fainter as its
                               attention shrinks (decoders/objects.py)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
@@ -78,7 +79,7 @@ class GSODModel(nn.Module):
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), DINO features
         (B, C, s, s), view-0 image (B, 3, H, W) and depth (B, 1, H, W) -> world sketch and refined
-        Gaussians (B, K-1, G, ...), their spread "extent" (B, K-1, 3, scene frame), presence (B, K-1)."""
+        Gaussians (B, K-1, G, ...), the sketch's spread "extent" (B, K-1, 3, scene frame), presence (B, K-1)."""
         out = self.obj_decoder(slots, attn, colours, features, image, depth, frame)
         return to_world(out["sketch"], frame), to_world(out["refined"], frame), out["extent"], out["presence"]
 
@@ -159,9 +160,9 @@ class GSODModel(nn.Module):
         )
 
         out = self.render(objects, floor, cam2world, intrinsics)
-        out.update(attn=attn, depth=depth, extent=extent)  # attn (B, K, s*s); view-0 depth; Gaussians' spread
-        out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
+        out.update(attn=attn, depth=depth, extent=extent)  # attn (B, K, s*s); view-0 depth; the sketch's spread
+        out["opacity"] = sketch["opacity"]  # (B, K-1, G): the sketch's, for the opacity loss
         out["presence"] = presence  # (B, K-1)
         cams = (cam2world, self.image_size, intrinsics, self.near)
-        out["rgb_pre"] = splat(self.merge(sketch, floor), *cams)["rgb"]  # the sketch: auxiliary loss, panels
+        out["rgb_pre"] = splat(self.merge(sketch, floor), *cams)["rgb"]  # the sketch: its own loss, panels
         return out

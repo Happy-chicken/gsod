@@ -7,16 +7,20 @@
            the slot vector (DiT) -> head: mu = c + MU_RANGE r tanh(.), colour = the slot's mean
            colour + a residual. Nothing is read per pixel: what the sketch draws must come through
            the slot, so the slots must split the scene.
-3. refine  each sketch Gaussian keeps its feature x and position mu; REFINE_LAYERS x
+3. refine  small corrections of each sketch Gaussian from what view 0 shows around it. Its input
+           (the sketch Gaussians, their features, the slot, its attention, the DINO features) is
+           detached: the refine cannot change the sketch, the slots or their attention, so the
+           decomposition is learnt through the sketch alone. REFINE_LAYERS x
              x += ImageRead(x, mu)            deformable read around mu's view-0 pixel (sampling.py)
              x += SelfAttn(x + PE(mu))        among the slot's Gaussians; PE relative to c, in units of r
              x += FFN(x)
-             mu += STEP r tanh(Linear(x))
-           each sub-layer adaLN-Zero modulated by the slot (zero gates: the identity at first, so the
-           refined Gaussians start as the sketch); mu is detached where it is read -> head.
+             mu += STEP s tanh(Linear(x))     s: the sketch Gaussian's size
+           each sub-layer adaLN-Zero modulated by the slot -> RefineHead: bounded residuals on the
+           sketch Gaussian's scale (x / exp(SCALE_RANGE)), opacity and colour (+- OPACITY_RANGE,
+           COLOUR_RANGE in logit space), rotation and SH. All zero at first: refined = sketch.
 
 Opacity = per-slot share of its brightest Gaussian x presence (attention area / AREA_FULL, at most
-1). Gaussians stay above the floor's. "extent": the opacity-weighted std of each slot's final
+1). Gaussians stay above the floor's. "extent": the opacity-weighted std of each slot's sketch
 Gaussians (for the spread loss, which keeps objects compact).
 """
 
@@ -42,10 +46,14 @@ SHARPNESS = 2.0
 R_MIN = 0.01
 # Sketch Gaussians within c +- MU_RANGE r.
 MU_RANGE = 1.5
-# Largest refine move of mu per layer, units of r.
-STEP = 0.25
 # Initial Gaussian scale, units of r.
 SCALE_INIT = 0.1
+# Refine bounds: largest move per layer (units of the sketch Gaussian's size), scale factor (log),
+# opacity and colour shifts (logit).
+STEP = 1.0
+SCALE_RANGE = math.log(2.0)
+OPACITY_RANGE = 2.0
+COLOUR_RANGE = 1.0
 # Transformer: heads, layers; PE frequency bands.
 N_HEADS, SKETCH_LAYERS, REFINE_LAYERS, PE_BANDS = 4, 2, 2, 4
 
@@ -55,6 +63,10 @@ def _fourier(x: torch.Tensor) -> torch.Tensor:
     freqs = math.pi * 2.0 ** torch.arange(PE_BANDS, device=x.device, dtype=x.dtype)
     angles = (x[..., None] * freqs).flatten(-2)
     return torch.cat([x, angles.sin(), angles.cos()], -1)
+
+
+def _above_floor(mu: torch.Tensor) -> torch.Tensor:
+    return torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1)
 
 
 class AdaLN(nn.Module):
@@ -107,25 +119,22 @@ class RefineLayer(nn.Module):
         nn.init.zeros_(self.to_step.bias)
 
     def forward(self, x: torch.Tensor, mu: torch.Tensor, slot: dict, view: View) -> tuple[torch.Tensor, torch.Tensor]:
-        """x (B*K, G, d), mu (B*K, G, 3), slot {"z" (B*K, C), "centre" (B*K, 3), "r" (B*K)} -> x, mu."""
+        """x (B*K, G, d), mu (B*K, G, 3), slot {"z", "centre", "r", "size" (B*K, G)} (detached) -> x, mu."""
+        shape = slot["shape"]
         mod = self.ada(slot["z"])
-        r = slot["r"][:, None, None]
         held = mu.detach()
         h = self.ada.modulate(x, mod, 0)
-        x = x + mod[2] * self.read(h, held.unflatten(0, slot["shape"]), slot["r"].view(slot["shape"]), view)
+        x = x + mod[2] * self.read(h, held.unflatten(0, shape), slot["size"].unflatten(0, shape), slot["r"].view(shape), view)
         h = self.ada.modulate(x, mod, 1)
-        pos = self.pe(_fourier((held - slot["centre"][:, None]) / r))
+        pos = self.pe(_fourier((held - slot["centre"][:, None]) / slot["r"][:, None, None]))
         x = x + mod[5] * self.self_attn(h + pos, h + pos, h, need_weights=False)[0]
         x = x + mod[8] * self.ffn(self.ada.modulate(x, mod, 2))
-        return x, _above_floor(mu + STEP * r * torch.tanh(self.to_step(self.norm_step(x))))
+        step = STEP * slot["size"][..., None] * torch.tanh(self.to_step(self.norm_step(x)))
+        return x, _above_floor(mu + step)
 
 
-def _above_floor(mu: torch.Tensor) -> torch.Tensor:
-    return torch.cat([mu[..., :2], mu[..., 2:].clamp_min(BACKGROUND_THICKNESS)], -1)
-
-
-class ObjectHead(nn.Module):
-    """Gaussian feature -> scale, rotation, opacity, colour, SH degree 1 (and a sketch position)."""
+class SketchHead(nn.Module):
+    """Gaussian feature -> position in [-1, 1]^3 (units of MU_RANGE r about c) and a Gaussian."""
 
     def __init__(self, d: int):
         super().__init__()
@@ -139,7 +148,6 @@ class ObjectHead(nn.Module):
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
     def forward(self, x: torch.Tensor, slot: dict) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """x (B*K, G, d) -> position in [-1, 1]^3 (units of MU_RANGE r about the centre), Gaussians."""
         raw = self.mlp(self.norm(x))
         return torch.tanh(raw[..., 0:3]), {
             "scale": SCALE_INIT * slot["r"][:, None, None] * torch.exp(raw[..., 3:6]),
@@ -147,6 +155,28 @@ class ObjectHead(nn.Module):
             "opacity": torch.sigmoid(raw[..., 10]),
             "rgb": shift_colour(slot["colour"][:, None], raw[..., 11:14]),
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
+        }
+
+
+class RefineHead(nn.Module):
+    """Gaussian feature, its sketch Gaussian -> the refined one (bounded residuals; zero at first)."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.mlp = mlp(d, d, 20)  # log scale (3), quaternion (4), opacity, rgb (3), sh1 (9)
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, x: torch.Tensor, sketch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        raw = self.mlp(self.norm(x))
+        opacity = sketch["opacity"].clamp(1e-4, 1 - 1e-4)
+        return {
+            "scale": sketch["scale"] * torch.exp(SCALE_RANGE * torch.tanh(raw[..., 0:3])),
+            "quat": F.normalize(sketch["quat"] + 0.5 * torch.tanh(raw[..., 3:7]), dim=-1),
+            "opacity": torch.sigmoid(torch.logit(opacity) + OPACITY_RANGE * torch.tanh(raw[..., 7])),
+            "rgb": shift_colour(sketch["rgb"], COLOUR_RANGE * torch.tanh(raw[..., 8:11])),
+            "sh1": sketch["sh1"] + raw[..., 11:20].unflatten(-1, (3, 3)),
         }
 
 
@@ -169,9 +199,10 @@ class ObjectDecoder(nn.Module):
 
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d))
         self.sketch_layers = nn.ModuleList(SketchLayer(d, z_dim) for _ in range(SKETCH_LAYERS))
+        self.sketch_head = SketchHead(d)
         self.pixel_encoder = UNetEncoder(z_dim)  # pixel features for the refine, s x s
         self.refine_layers = nn.ModuleList(RefineLayer(d, z_dim, channels) for _ in range(REFINE_LAYERS))
-        self.head = ObjectHead(d)
+        self.refine_head = RefineHead(d)
 
     def forward(
         self,
@@ -202,18 +233,30 @@ class ObjectDecoder(nn.Module):
         x = self.queries.expand(b * k, -1, -1)
         for layer in self.sketch_layers:
             x = layer(x, slot["z"])
-        t, sketch = self.head(x, slot)
-        mu = _above_floor(slot["centre"][:, None] + MU_RANGE * slot["r"][:, None, None] * t)
-        sketch = self._finish(sketch, mu, slot, presence)
+        t, sketch = self.sketch_head(x, slot)
+        sketch["mu"] = _above_floor(slot["centre"][:, None] + MU_RANGE * slot["r"][:, None, None] * t)
 
-        # Refine: read view 0 where the sketch Gaussians are.
+        # Refine: small corrections from view 0; nothing flows back into the sketch or the slots.
+        held = {name: value.detach() for name, value in sketch.items()}
+        fixed = {name: (value.detach() if torch.is_tensor(value) else value) for name, value in slot.items()}
+        fixed["size"] = held["scale"].mean(-1)  # (B*K, G)
         side = (self.input_size, self.input_size)
         pixel = self.pixel_encoder(F.interpolate(image, size=side, mode="bilinear", align_corners=False))
-        view = View(frame, self.image_size, torch.cat([features, pixel], 1), image, depth, attn.unflatten(-1, side))
+        maps = torch.cat([features.detach(), pixel], 1)
+        view = View(frame, self.image_size, maps, image, depth, attn.detach().unflatten(-1, side))
+        x, mu = x.detach(), held["mu"]
         for layer in self.refine_layers:
-            x, mu = layer(x, mu, slot, view)
-        refined = self._finish(self.head(x, slot)[1], mu, slot, presence)
-        return {"sketch": sketch, "refined": refined, "extent": self._extent(refined), "presence": presence.view(b, k)}
+            x, mu = layer(x, mu, fixed, view)
+        refined = self.refine_head(x, held)
+        refined["mu"] = mu
+
+        sketch = self._finish(sketch, slot, presence)
+        return {
+            "sketch": sketch,
+            "refined": self._finish(refined, slot, presence.detach()),
+            "extent": self._extent(sketch),
+            "presence": presence.view(b, k),
+        }
 
     def _place(
         self, attn: torch.Tensor, colours: torch.Tensor, depth: torch.Tensor, frame: SceneFrame
@@ -238,9 +281,8 @@ class ObjectDecoder(nn.Module):
         return centre, r, p @ colours
 
     @staticmethod
-    def _finish(gaussians: dict, mu: torch.Tensor, slot: dict, presence: torch.Tensor) -> dict:
-        """+ mu; each slot's brightest Gaussian at its presence -> (B, K, G, ...)."""
-        gaussians["mu"] = mu
+    def _finish(gaussians: dict, slot: dict, presence: torch.Tensor) -> dict:
+        """Each slot's brightest Gaussian at its presence -> (B, K, G, ...)."""
         opacity = gaussians["opacity"]
         gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * presence[:, None]
         return {name: value.unflatten(0, slot["shape"]) for name, value in gaussians.items()}

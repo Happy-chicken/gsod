@@ -2,7 +2,7 @@
 
     ImageRead   one decoder sub-layer: each Gaussian reads N_POINTS points around its view-0 pixel
                 (deformable sampling: offsets and weights from its feature; offsets in units of its
-                slot's size projected at its depth), with its slot's ownership as a bias, its depth
+                own size projected at its depth), with its slot's ownership as a bias, its depth
                 relative to the view-0 depth map, and a valid mask (in the image, in front of the camera).
 """
 
@@ -18,7 +18,7 @@ from torch import nn
 from gsod.utils.geometry import SceneFrame, project
 
 N_POINTS = 4  # points each Gaussian reads per layer
-OFFSET_INIT = 0.25  # initial ring radius, units of the slot size r projected at the Gaussian's depth
+OFFSET_INIT = 2.0  # initial ring radius, units of the Gaussian's size projected at its depth
 OWN_FLOOR = 1e-4  # log-ownership bias floor
 MIN_DEPTH = 1e-3  # in front of the camera (scene units)
 MASKED = -1e4  # logit of an invalid point
@@ -72,8 +72,8 @@ class View:
 
 
 class ImageRead(nn.Module):
-    """x (B*K, G, d), Gaussian centres (B, K, G, 3) (detached), slot sizes r (B, K) -> what each
-    Gaussian reads in view 0, (B*K, G, d)."""
+    """x (B*K, G, d), Gaussian centres (B, K, G, 3) and sizes (B, K, G) (detached), slot sizes r
+    (B, K) -> what each Gaussian reads in view 0, (B*K, G, d)."""
 
     def __init__(self, d: int, channels: int):
         super().__init__()
@@ -87,14 +87,14 @@ class ImageRead(nn.Module):
             self.to_weights.weight.zero_()
             self.to_weights.bias.zero_()
 
-    def forward(self, x: torch.Tensor, mu: torch.Tensor, r: torch.Tensor, view: View) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mu: torch.Tensor, size: torch.Tensor, r: torch.Tensor, view: View) -> torch.Tensor:
         b, k, g = mu.shape[:3]
         uv, z = view.project(mu.flatten(1, 2))  # (B, K*G, 2), (B, K*G)
         uv, z = uv.view(b, k, g, 2), z.view(b, k, g)
-        # Offsets in units of the slot size projected at the Gaussian's depth (pixels).
-        r_pix = view.frame.intrinsics[:, None, None, 0, 0] * r[..., None] / z.clamp_min(MIN_DEPTH)
+        # Offsets in units of the Gaussian's size projected at its depth (pixels).
+        size_pix = view.frame.intrinsics[:, None, None, 0, 0] * size / z.clamp_min(MIN_DEPTH)
         offsets = self.to_offsets(x).view(b, k, g, N_POINTS, 2)
-        points = uv[..., None, :] + offsets * r_pix[..., None, None]  # (B, K, G, M, 2)
+        points = uv[..., None, :] + offsets * size_pix[..., None, None]  # (B, K, G, M, 2)
         seen = view.read(points.flatten(2, 3))
         feat, depth = seen["feat"].unflatten(2, (g, N_POINTS)), seen["depth"].unflatten(2, (g, N_POINTS))
         valid = seen["inside"].unflatten(2, (g, N_POINTS)) & (z[..., None] > MIN_DEPTH)
