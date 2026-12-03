@@ -29,7 +29,7 @@ from gsod.utils.geometry import SceneFrame, camera_directions
 REPO_DIR = "Depth-Anything-V2"
 CHECKPOINT = "checkpoints/depth_anything_v2_vits.pth"
 VITS = {"encoder": "vits", "features": 64, "out_channels": [48, 96, 192, 384]}
-INPUT = 252  # a multiple of its patch (14); ~2x the 128 px images (it was trained at 518: slower, no sharper here)
+INPUT = 252  # a multiple of its patch (14), ~2x the 128 px images; it was trained at 518 (about 4x the cost)
 MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)  # ImageNet
 # Floor fit: IRLS iterations (Cauchy weights; walls and objects in the background are outliers).
 FIT_ITERS = 5
