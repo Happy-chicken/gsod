@@ -180,28 +180,39 @@ def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
 class DecoderLayer(nn.Module):
     """A DiT block conditioned on the slot (adaLN-Zero): self-attention among the Gaussians,
     cross-attention to view 0 (if given), FFN. Each sublayer: pre-norm, shifted and scaled by the
-    slot; its output gated by the slot (gate 0 at first, so the block starts as the identity)."""
+    slot; its output gated by the slot (gate 0 at first, so the block starts as the identity).
+    With the cross-attention, the self-attention's queries and keys also get an embedding of where
+    each Gaussian is (DAB-DETR's positional queries)."""
 
     def __init__(self, d_model: int, n_heads: int, z_dim: int, cross_attn: DeformableAttention | None = None):
         super().__init__()
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
         self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.cross_attn = cross_attn
+        if cross_attn is not None:  # box coordinates (3) and log scale / box half size (3) -> d
+            self.pos_embed = mlp(6, d_model, d_model)
         self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
         self.sublayers = 2 if cross_attn is None else 3
         self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(z_dim, self.sublayers * 3 * d_model))  # shift, scale, gate
         nn.init.zeros_(self.modulation[-1].weight)
         nn.init.zeros_(self.modulation[-1].bias)
 
-    def forward(self, q: torch.Tensor, slot: torch.Tensor, view: dict | None = None) -> torch.Tensor:
-        """q (K, G, d), slots (K, C), view: the cross-attention's inputs besides q -> (K, G, d)."""
+    def forward(
+        self, q: torch.Tensor, slot: torch.Tensor, view: dict | None = None, pos: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """q (K, G, d), slots (K, C); with the cross-attention, view: its inputs besides q, and pos
+        (K, G, 6): where each Gaussian is (see decode) -> (K, G, d)."""
         mod = self.modulation(slot)[:, None].chunk(3 * self.sublayers, -1)
 
         def sublayer(i: int, q: torch.Tensor, f) -> torch.Tensor:
             shift, scale, gate = mod[3 * i : 3 * i + 3]
             return q + gate * f(self.norm(q) * (1 + scale) + shift)
 
-        q = sublayer(0, q, lambda x: self.self_attn(x, x, x, need_weights=False)[0])
+        def self_attention(x: torch.Tensor) -> torch.Tensor:
+            qk = x if pos is None else x + self.pos_embed(pos)
+            return self.self_attn(qk, qk, x, need_weights=False)[0]
+
+        q = sublayer(0, q, self_attention)
         if self.cross_attn is not None:
             q = sublayer(1, q, lambda x: self.cross_attn(x, **view))
         return sublayer(self.sublayers - 1, q, self.mlp)
@@ -273,7 +284,11 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         """One block's layer and head (the parents' or the children's): q (B*K, G, d), p (B*K, G, 3),
         view: the cross-attention's inputs (DeformableAttention.forward) -> Gaussians (B, K, G, ...), q, p."""
-        q = layer(q, state["slot"], view)
+        # Where each Gaussian starts, no gradient (as Deformable DETR's reference points between layers).
+        p = p.detach()
+        scale = view["gaussians"]["scale"].flatten(0, 1).detach()
+        pos = torch.cat([torch.tanh(p), (scale / state["extent"].detach()[:, None]).log()], -1)
+        q = layer(q, state["slot"], view, pos)
         gaussians, p = head(q, state, view["frame"], view["image"], p)
         return gaussians, q, p
 
@@ -287,8 +302,7 @@ class ObjectDecoder(nn.Module):
         parent = {name: parents[name].flatten(0, 1).repeat_interleave(SPLIT, 1) for name in ("mu", "scale", "quat")}
         local = self.dirs.repeat(parents["mu"].shape[2], 1)
         mu = parent["mu"] + quat_rotate(parent["quat"], parent["scale"] * local)
-        # Where the children start, no gradient (as Deformable DETR's reference points between layers).
-        p = box_coordinates(mu, state).detach()
+        p = box_coordinates(mu, state)  # where the children start
         at = {
             "mu": self.child_head.position(torch.zeros_like(p), state, p)[0],
             "scale": parent["scale"] / math.sqrt(SPLIT),  # as their scale unit (box / sqrt(N))

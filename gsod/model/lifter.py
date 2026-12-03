@@ -52,8 +52,9 @@ def sample_own_pixels(
 
 class DeformableAttention(nn.Module):
     """Deformable DETR's attention: per head, the Gaussian's centre and N_POINTS learned points,
-    weights from q (softmax over the head's points); the value and output projections (both
-    linear) merged into one linear on the heads' weighted samples."""
+    weights from q plus log of its slot's ownership there (softmax over the head's points: it reads
+    its own slot's pixels); the value and output projections (both linear) merged into one linear
+    on the heads' weighted samples."""
 
     def __init__(self, z_dim: int, d: int, n_heads: int, image_size: tuple[int, int]):
         super().__init__()
@@ -85,8 +86,10 @@ class DeformableAttention(nn.Module):
         quat = g["quat"][..., None, :].expand(*local.shape[:-1], 4)
         points = g["mu"][..., None, :] + quat_rotate(quat, g["scale"][..., None, :] * local)
         samples = sample_own_pixels(points, attn, enc, image, frame, self.image_size).flatten(0, 1)
-        weights = self.to_weights(q).unflatten(-1, heads).softmax(-1)  # (B*K, G, heads, N_POINTS + 1)
-        per_head = (weights[..., None] * samples.unflatten(2, heads)).sum(-2)  # (B*K, G, heads, C + 4)
+        samples = samples.unflatten(2, heads)  # (B*K, G, heads, N_POINTS + 1, C + 4)
+        own = samples[..., -1].detach().clamp_min(1e-6).log()  # ownership 0 outside the image
+        weights = (self.to_weights(q).unflatten(-1, heads) + own).softmax(-1)
+        per_head = (weights[..., None] * samples).sum(-2)  # (B*K, G, heads, C + 4)
         return self.out(per_head.flatten(-2))
 
 
