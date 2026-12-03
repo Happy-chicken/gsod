@@ -1,4 +1,4 @@
-"""Decoders: ``ObjectDecoder`` (sketch + refine, refine.py) / ``BackgroundDecoder`` (Gaussians)."""
+"""Decoders: ``ObjectDecoder`` (sketch + refine) / ``BackgroundDecoder`` (Gaussians)."""
 
 from __future__ import annotations
 
