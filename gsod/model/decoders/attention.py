@@ -116,7 +116,7 @@ class DecoderLayer(nn.Module):
         self, q: torch.Tensor, slot: torch.Tensor, view: dict | None = None, pos: torch.Tensor | None = None
     ) -> torch.Tensor:
         """q (K, G, d), slots (K, C); with the cross-attention, view: its inputs besides q, and pos
-        (K, G, 6): where each Gaussian is (see decode) -> (K, G, d)."""
+        (K, G, 6): where each Gaussian is (see ObjectBlock) -> (K, G, d)."""
         mod = self.modulation(slot)[:, None].chunk(3 * self.sublayers, -1)
 
         def sublayer(i: int, q: torch.Tensor, f) -> torch.Tensor:
