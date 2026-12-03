@@ -7,10 +7,11 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Stages     ObjectBlock: decoder layers (attention.py) and an ObjectHead ->
-                Gaussians inside the box. The sketch: G of them from the slot
-                alone. The parents: the sketch's, reading view 0 around each,
-                moved by a residual on the box coordinates before tanh.
+3. Stages     ObjectBlock: [a PixelLifter read of view 0,] a decoder layer and
+                an ObjectHead -> Gaussians inside the box. The sketch: G of them
+                from the slot alone. The parents: the sketch's, reading view 0
+                around each, moved by a residual on the box coordinates before
+                tanh.
 4. Split      each parent -> SPLIT children, one parent sigma out along fixed
                 directions (q: the parent's + a child embedding); then the
                 children's stage, the same way; colour from view 0's pixels.
@@ -33,7 +34,7 @@ from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
-from gsod.model.decoders.attention import DecoderLayer, DeformableAttention, pixel_colours
+from gsod.model.decoders.lifter import PixelLifter, pixel_colours
 from gsod.utils.geometry import SceneFrame, camera_directions, pixel_size, quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -44,8 +45,8 @@ SPLIT = 4
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
 QUERY_STD = 2.0
-# Transformer: heads, the sketch's decoder layers; RegionHead MLP width.
-N_HEADS, N_LAYERS = 4, 2
+# Transformer: heads, slot tokens; RegionHead MLP width.
+N_HEADS, N_TOKENS = 4, 8
 REGION_HIDDEN = 64
 
 
@@ -177,8 +178,29 @@ def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
     return torch.atanh(torch.cat([t_xy, t_z], -1).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
 
 
+class DecoderLayer(nn.Module):
+    """Cross-attention to the slot tokens, self-attention among the Gaussians,
+    FFN; pre-norm."""
+
+    def __init__(self, d_model: int, n_heads: int):
+        super().__init__()
+        self.norm_self = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_cross = nn.LayerNorm(d_model)
+        self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_mlp = nn.LayerNorm(d_model)
+        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """q (K, G, d), slot tokens k, v (K, M, d) -> (K, G, d)."""
+        q = q + self.cross_attn(self.norm_cross(q), k, v, need_weights=False)[0]
+        x = self.norm_self(q)
+        q = q + self.self_attn(x, x, x, need_weights=False)[0]
+        return q + self.mlp(self.norm_mlp(q))
+
+
 class ObjectBlock(nn.Module):
-    """One stage: decoder layers (reading view 0 around each Gaussian if reads_view), then an
+    """One stage: [a PixelLifter read of view 0 around each Gaussian,] a decoder layer, an
     ObjectHead -> Gaussians."""
 
     def __init__(
@@ -186,16 +208,13 @@ class ObjectBlock(nn.Module):
         z_dim: int,
         d: int,
         image_size: tuple[int, int],
-        n_layers: int = 1,
         reads_view: bool = True,
         residual: bool = True,
         pixel_colour: bool = False,
     ):
         super().__init__()
-        self.layers = nn.ModuleList(
-            DecoderLayer(d, N_HEADS, z_dim, DeformableAttention(z_dim, d, N_HEADS, image_size) if reads_view else None)
-            for _ in range(n_layers)
-        )
+        self.lifter = PixelLifter(z_dim, d, image_size) if reads_view else None
+        self.layer = DecoderLayer(d, N_HEADS)
         self.head = ObjectHead(d, residual, pixel_colour)
 
     def forward(
@@ -204,14 +223,9 @@ class ObjectBlock(nn.Module):
         """q (B*K, G, d); where the Gaussians start, none for the sketch: p (B*K, G, 3), box
         coordinates before tanh, and at {"mu", "scale", "quat"} (B, K, G, ...); view 0's
         {"image", "features", "attn", "frame"} -> Gaussians (B, K, G, ...), q, p."""
-        pos = None
-        if at is not None:
-            p = p.detach()  # as Deformable DETR's reference points between layers
-            scale = at["scale"].flatten(0, 1).detach()
-            pos = torch.cat([torch.tanh(p), (scale / state["extent"].detach()[:, None]).log()], -1)
-            view = {**view, "gaussians": at}
-        for layer in self.layers:
-            q = layer(q, state["slot"], view, pos)
+        if self.lifter is not None:
+            q = self.lifter(q, at, **view)
+        q = self.layer(q, state["k"], state["v"])
         gaussians, p = self.head(q, state, view["frame"], view["image"], p)
         return gaussians, q, p
 
@@ -231,8 +245,11 @@ class ObjectDecoder(nn.Module):
         d = int(hidden_dim)
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
+        self.to_k = nn.Linear(z_dim, N_TOKENS * d)
+        self.to_v = nn.Linear(z_dim, N_TOKENS * d)
+        self.norm_kv = nn.LayerNorm(d)
         self.region = RegionHead(z_dim)
-        self.sketch = ObjectBlock(z_dim, d, image_size, n_layers=N_LAYERS, reads_view=False, residual=False)
+        self.sketch = ObjectBlock(z_dim, d, image_size, reads_view=False, residual=False)
         self.parent_block = ObjectBlock(z_dim, d, image_size)
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
         self.register_buffer("dirs", sphere_directions(SPLIT), persistent=False)
@@ -257,9 +274,11 @@ class ObjectDecoder(nn.Module):
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
+        K = slots.shape[0]
         anchor, extent = self.region(slots, anchor_init, ray)
         state = {
-            "slot": slots,  # the decoder layers' condition
+            "k": self.norm_kv(self.to_k(slots).view(K, N_TOKENS, self.d)),  # slot tokens
+            "v": self.norm_kv(self.to_v(slots).view(K, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
             "colour": colour,
@@ -271,7 +290,7 @@ class ObjectDecoder(nn.Module):
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
-        sketch, q, p = self.sketch(self.queries.expand(slots.shape[0], -1, -1), None, state, view)
+        sketch, q, p = self.sketch(self.queries.expand(K, -1, -1), None, state, view)
         parents, q, p = self.parent_block(q, p, state, view, sketch)
         q, p, at = self.split(q, parents, state)
         children, _, _ = self.child_block(q, p, state, view, at)
@@ -287,7 +306,8 @@ class ObjectDecoder(nn.Module):
         parent = {name: parents[name].flatten(0, 1).repeat_interleave(SPLIT, 1) for name in ("mu", "scale", "quat")}
         local = self.dirs.repeat(parents["mu"].shape[2], 1)
         mu = parent["mu"] + quat_rotate(parent["quat"], parent["scale"] * local)
-        p = box_coordinates(mu, state)  # where the children start
+        # Where the children start, no gradient (as Deformable DETR's reference points between layers).
+        p = box_coordinates(mu, state).detach()
         at = {
             "mu": self.child_block.head.position(torch.zeros_like(p), state, p)[0],
             "scale": parent["scale"] / math.sqrt(SPLIT),  # as their scale unit (box / sqrt(N))
