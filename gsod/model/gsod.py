@@ -4,10 +4,11 @@ batch of scenes at once.
     encode / slot attention   view 0 -> background slot + K-1 object slots
     depth                     view 0 -> Depth Anything V2 (frozen), aligned to
                               metric depth on the floor (encoders/depth.py)
-    decode_objects            object slot -> box on the floor at its anchor ->
-                              sketch Gaussians in it, fainter as its attention
-                              shrinks -> lifted from view 0 -> refined Gaussians
-                              (all in ObjectDecoder, decoders/objects.py)
+    decode_objects            object slot -> box on the floor, initialised from
+                              its pixels lifted with the depth map -> sketch
+                              Gaussians in it from the slot, fainter as its
+                              attention shrinks -> refined layer by layer from
+                              view 0, still in the box (decoders/objects.py)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending
@@ -58,18 +59,14 @@ class GSODModel(nn.Module):
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, input_size, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
 
-    def networks(self, legacy: bool = False) -> dict[str, nn.Module]:
-        """Named networks (checkpoint files). legacy=True (for loading) adds the files of older
-        checkpoints: the lifter, now inside ObjDecoder, had its own file there."""
-        nets = {
+    def networks(self) -> dict[str, nn.Module]:
+        """Named networks (checkpoint files)."""
+        return {
             "Encoder": self.encoder,
             "SlotAttention": self.slot_attention,
             "ObjDecoder": self.obj_decoder,
             "BgDecoder": self.bg_decoder,
         }
-        if legacy:
-            nets["PixelLifter"] = self.obj_decoder.lifter
-        return nets
 
     def encode(self, images: torch.Tensor) -> torch.Tensor:
         """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""

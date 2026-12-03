@@ -1,27 +1,28 @@
-"""Object decoder: slot -> a box standing on the floor -> G Gaussians in it,
-decoded twice: a sketch, then a refinement from what the sketch sees in view 0.
+"""Object decoder: slot -> a box standing on the floor -> G Gaussians in it: a sketch from the
+slot, then refined layer by layer from what view 0 shows.
 
-1. anchor_init  each view-0 token lifted with the aligned depth map (pretrained
-                monocular depth, encoders/depth.py) and dropped onto the floor
-                z = 0; their attention-weighted mean = anchor_init, the starting
-                point on the floor (the footprint of what the slot sees, not
-                where its rays meet the floor behind it).
-2. box          RegionHead: anchor = anchor_init + learned shift along /
-                across the ray (on the floor); half sizes (ex, ey, ez). The
-                box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
-                centre is at height ez.
-3. sketch       G learned queries through the decoder layers (cross-attention
-                to the slot's tokens, self-attention, FFN; each modulated by
-                the slot vector, adaLN-Zero) -> ObjectHead: G Gaussians in the box.
-4. lift         PixelLifter (lifter.py): each sketch Gaussian reads view 0
-                around its pixel, with its depth relative to the depth map
-                -> its q is updated.
-5. refine       the updated q through the same layers and head -> the final
-                Gaussians (the sketch is kept for an auxiliary loss).
+1. box init     the slot's view-0 tokens lifted with the aligned depth map (pretrained monocular
+                depth, encoders/depth.py), weighted by the attention (eroded) ** SHARPNESS:
+                anchor_init = their mean
+                dropped onto the floor; half sizes = BOX_SIGMAS std in x, y; height = their mean +
+                BOX_SIGMAS std above the floor. Gradients reach the attention, not the depth.
+2. box          RegionHead: anchor = anchor_init + learned shift along / across view 0's ray (on
+                the floor; mostly the back the image cannot show), half sizes = initial ones x a
+                learned factor; both zero at first. The box spans x, y: anchor +- (ex, ey),
+                z: [0, 2 ez]. It is the object's handle: Gaussians live in its coordinates.
+3. sketch       G learned queries through the decoder layers (cross-attention to the slot's
+                tokens, self-attention, FFN; each adaLN-Zero modulated by the slot vector) ->
+                ObjectHead: u, the pre-tanh position in the box, and the rest of each Gaussian.
+                Nothing is read per pixel.
+4. refine       REFINE_LAYERS x RefineLayer (refine.py): each Gaussian reads view 0 around its
+                pixel (features, rgb, ownership, depth relative to the depth map), self-attention
+                with PE of its box position, FFN, adaLN-Zero from the slot; u moves (at most STEP
+                per layer). Then ObjectHead on the refined features, position tanh(u): still in the
+                box. The identity at first: refined = sketch. The sketch keeps an auxiliary loss.
 
-Box sizes, shifts and Gaussian scales unbounded; BOX_INIT only sets where they start.
-Opacity = per-slot share of its brightest Gaussian x presence (attention area /
-AREA_FULL, at most 1): the attention decides whether a slot shows, never 0.
+Box sizes, shifts and Gaussian scales unbounded. Opacity = per-slot share of its brightest
+Gaussian x presence (attention area / AREA_FULL, at most 1): the attention decides whether a slot
+shows, never 0.
 """
 
 from __future__ import annotations
@@ -31,36 +32,40 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
-from gsod.model.decoders.lifter import PixelLifter
+from gsod.model.decoders.refine import RefineLayer
+from gsod.model.encoders import UNetEncoder
 from gsod.model.layers import mlp, shift_colour
 from gsod.utils.geometry import SceneFrame, camera_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.004
-# Initial box half side (units of R; an initial value, not a limit).
-BOX_INIT = 0.25
-# Initial Gaussian scale, as a fraction of the initial box (not the current one).
+# Initial box: half sizes BOX_SIGMAS std of the lifted points (sqrt 3: a uniform spread's half
+# width), at least BOX_MIN (units of R).
+BOX_SIGMAS = 3.0**0.5
+BOX_MIN = 0.05
+# Initial Gaussian scale, as a fraction of the initial box's mean half size.
 SCALE_FRACTION = 0.1
 # Spread of the learned queries (how far apart Gaussians start).
 QUERY_STD = 2.0
-# Transformer: heads, slot tokens, layers; RegionHead MLP width.
-N_HEADS, N_TOKENS, N_LAYERS = 4, 8, 2
+# Transformer: heads, slot tokens, sketch layers, refine layers; RegionHead MLP width.
+N_HEADS, N_TOKENS, N_LAYERS, REFINE_LAYERS = 4, 8, 2, 2
 REGION_HIDDEN = 64
 
 
-# anchor_init weights tokens by attn ** this (lean to the stronger core).
-_ANCHOR_SHARPNESS = 2.0
+# The box init weights tokens by attn ** this (lean to the stronger core).
+SHARPNESS = 2.0
 
 
-def init_attention_anchor(
+def init_box(
     attn: torch.Tensor,
     colours: torch.Tensor,
     depth: torch.Tensor,
     frame: SceneFrame,
     image_size: tuple[int, int],
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """attn (B, K, N), token colours (B, N, 3), view-0 aligned depth (B, 1, H, W), view 0's
-    SceneFrames -> anchor_init on the floor, colour there (B, K, 3); scene frame."""
+    SceneFrames -> anchor_init on the floor (B, K, 3), initial half sizes (B, K, 3), colour
+    (B, K, 3); scene frame."""
     # Pixel centre of each token (a side x side grid over the image).
     h, w = image_size
     side = int(round(attn.shape[-1] ** 0.5))
@@ -68,17 +73,26 @@ def init_attention_anchor(
     u = (idx + 0.5) * w / side - 0.5
     v = (idx + 0.5) * h / side - 0.5
     vv, uu = torch.meshgrid(v, u, indexing="ij")
-    # Back-project with the camera: each token's view-0 ray (B, N, 3), camera depth 1.
     uv = torch.stack([uu, vv], -1).reshape(-1, 2)
-    rays = camera_directions(uv, frame.intrinsics) @ frame.rot.mT
-    # Lift each token with the depth map, drop it onto the floor z = 0, keep it on the floor.
-    grid = ((uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1).expand(depth.shape[0], 1, -1, -1)
-    t = F.grid_sample(depth, grid, mode="nearest", align_corners=False)[:, 0, 0].detach()  # (B, N)
-    xy = (frame.origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
-    points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
-    # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
-    p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
-    return p @ points, p @ colours
+    with torch.no_grad():  # each token lifted with the depth map (B, N, 3), kept in the scene
+        rays = camera_directions(uv, frame.intrinsics) @ frame.rot.mT  # camera depth 1
+        grid = ((uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1).expand(depth.shape[0], 1, -1, -1)
+        t = F.grid_sample(depth, grid, mode="nearest", align_corners=False)[:, 0, 0]  # (B, N)
+        points = frame.origin[:, None] + t[..., None] * rays
+        xy = points[..., :2].clamp(-FLOOR_HALF, FLOOR_HALF)
+        height = points[..., 2:].clamp(0.0, 2.0 * FLOOR_HALF)
+        points = torch.cat([xy, height], -1)
+    # Away from the slot's edges (3x3 min of its attention), where depth mixes object and floor.
+    own = attn.unflatten(-1, (side, side))
+    eroded = -F.max_pool2d(-own, 3, stride=1, padding=1).flatten(2)
+    p = (SHARPNESS * eroded.clamp_min(1e-8).log()).softmax(dim=-1)
+    mean = p @ points
+    std = (p @ points.square() - mean.square()).clamp_min(0.0).sqrt()
+    half_xy = BOX_SIGMAS * std[..., :2]
+    half_z = 0.5 * (mean[..., 2:] + BOX_SIGMAS * std[..., 2:])  # the box spans [0, 2 ez]
+    extent = torch.cat([half_xy, half_z], -1).clamp_min(BOX_MIN)
+    anchor = torch.cat([mean[..., :2], torch.zeros_like(mean[..., 2:])], -1)
+    return anchor, extent, p @ colours
 
 
 def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
@@ -95,8 +109,8 @@ def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
 
 class RegionHead(nn.Module):
     """Slot -> the box: anchor = anchor_init + shift along / across view 0's
-    ray, half sizes; in units of BOX_INIT, zero at first (a box of half side
-    BOX_INIT at anchor_init)."""
+    ray (units of the initial box's mean half size), half sizes = initial ones x
+    exp(.); zero at first (the initial box)."""
 
     def __init__(self, z_dim: int):
         super().__init__()
@@ -106,20 +120,22 @@ class RegionHead(nn.Module):
             self.mlp[-1].bias.zero_()
 
     def forward(
-        self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
+        self, slots: torch.Tensor, anchor_init: torch.Tensor, extent_init: torch.Tensor, ray: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
+        """slots (K, C), anchor_init, initial half sizes, ray (K, 3) -> anchor on the floor (K, 2),
+        half sizes (K, 3)."""
         raw = self.mlp(slots)
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
-        shift = BOX_INIT * raw[:, :2]
+        shift = extent_init.mean(-1, keepdim=True) * raw[:, :2]
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        extent = BOX_INIT * torch.exp(raw[:, 2:])
+        extent = extent_init * torch.exp(raw[:, 2:])
         return anchor, extent
 
 
 class ObjectHead(nn.Module):
-    """Gaussian feature -> one Gaussian."""
+    """Gaussian feature -> one Gaussian in the box (its pre-tanh box position u from the feature,
+    or given)."""
 
     def __init__(self, d_model: int):
         super().__init__()
@@ -131,30 +147,38 @@ class ObjectHead(nn.Module):
             out.bias.zero_()
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
+    @staticmethod
+    def position(u: torch.Tensor, anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
+        """Pre-tanh box positions u (K, G, 3), box anchor (K, 2), half sizes (K, 3) -> centres (K, G, 3)."""
+        t = torch.tanh(u)  # position in the box, [-1, 1]^3
+        xy = anchor[:, None] + extent[:, None, :2] * t[..., :2]
+        # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
+        lo = BACKGROUND_THICKNESS
+        hi = (2.0 * extent[:, 2])[:, None, None]
+        return torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
+
     def forward(
         self,
         feat: torch.Tensor,
         anchor: torch.Tensor,
         extent: torch.Tensor,
+        scale_unit: torch.Tensor,
         colour: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """feat (K, G, d), box anchor (K, 2), half sizes / slot colour (K, 3) -> Gaussians (K, G, ...)."""
+        u: torch.Tensor | None = None,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """feat (K, G, d), box anchor (K, 2), half sizes (K, 3), Gaussian scale unit (K), slot colour
+        (K, 3)[, u (K, G, 3)] -> Gaussians (K, G, ...), u."""
         raw = self.mlp(feat)
-        t = torch.tanh(raw[..., 0:3])  # position in the box, [-1, 1]^3
-        xy = anchor[:, None] + extent[:, None, :2] * t[..., :2]
-        # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
-        lo = BACKGROUND_THICKNESS
-        hi = (2.0 * extent[:, 2])[:, None, None]
-        mu = torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
-
+        if u is None:
+            u = raw[..., 0:3]
         return {
-            "mu": mu,
-            "scale": SCALE_FRACTION * BOX_INIT * torch.exp(raw[..., 3:6]),
+            "mu": self.position(u, anchor, extent),
+            "scale": SCALE_FRACTION * scale_unit[:, None, None] * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(raw[..., 6:10], dim=-1),
             "opacity": torch.sigmoid(raw[..., 10]),
             "rgb": shift_colour(colour[:, None], raw[..., 11:14]),  # slot colour + a residual
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
-        }
+        }, u
 
 
 class DecoderLayer(nn.Module):
@@ -189,7 +213,7 @@ class DecoderLayer(nn.Module):
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> sketch and refined Gaussians, boxes; scene frame."""
+    """Object slots + view 0 -> sketch and refined Gaussians, boxes; scene frame."""
 
     def __init__(
         self,
@@ -201,6 +225,7 @@ class ObjectDecoder(nn.Module):
     ):
         super().__init__()
         self.image_size = tuple(image_size)
+        self.input_size = input_size
         d = int(hidden_dim)
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
@@ -210,7 +235,9 @@ class ObjectDecoder(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(d, N_HEADS, z_dim) for _ in range(N_LAYERS))
         self.region = RegionHead(z_dim)
         self.head = ObjectHead(d)
-        self.lifter = PixelLifter(z_dim, d, input_size, image_size)
+        self.pixel_encoder = UNetEncoder(z_dim)  # pixel features for the refine, s x s
+        channels = z_dim + 5  # pixel features, rgb, ownership, relative depth
+        self.refine_layers = nn.ModuleList(RefineLayer(d, N_HEADS, z_dim, channels) for _ in range(REFINE_LAYERS))
 
     def forward(
         self,
@@ -223,35 +250,53 @@ class ObjectDecoder(nn.Module):
     ) -> dict:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view-0
         image (B, 3, H, W) and its aligned depth (B, 1, H, W), view 0's SceneFrames -> {"sketch",
-        "refined": Gaussians (B, K, G, ...),
-        "box": {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)},
-        "presence" (B, K)}; scene frame."""
+        "refined": Gaussians (B, K, G, ...), "box": {"anchor_init" (B, K, 3), "anchor" (B, K, 2),
+        "extent" (B, K, 3)}, "presence" (B, K)}; scene frame."""
         ctx, box = self._context(slots, attn, colours, depth, frame)
-        n = ctx["k"].shape[0]
-        sketch, q = self._decode(self.queries.expand(n, -1, -1), ctx)
-        unit = box["extent"].mean(-1)  # box size, the unit of the lifter's sampling offsets
-        q = self.lifter(q, sketch["mu"], unit, image, depth, attn, frame)  # what each sketch Gaussian sees
-        refined, _ = self._decode(q, ctx)
+
+        # Sketch: the slot alone.
+        q = self.queries.expand(ctx["k"].shape[0], -1, -1)
+        for layer in self.layers:
+            q = layer(q, ctx["k"], ctx["v"], ctx["z"])
+        sketch, u = self._gaussians(q, ctx)
+
+        # Refine: each Gaussian reads view 0 around its pixel; it stays in its box.
+        side = (self.input_size, self.input_size)
+        view = {
+            "frame": frame,
+            "image_size": self.image_size,
+            "enc": self.pixel_encoder(F.interpolate(image, size=side, mode="bilinear", align_corners=False)),
+            "image": image,
+            "depth": depth,
+            "attn": attn.unflatten(-1, side),
+        }
+        unit = box["extent"].mean(-1)  # box size: the unit of the sampling offsets
+        mu = sketch["mu"]
+        for layer in self.refine_layers:
+            q, u = layer(q, u, mu, unit, ctx["z"], view)
+            mu = self.head.position(u, ctx["anchor"], ctx["extent"]).unflatten(0, ctx["shape"])
+        refined, _ = self._gaussians(q, ctx, u)
         return {"sketch": sketch, "refined": refined, "box": box, "presence": ctx["presence"].view(ctx["shape"])}
 
     def _context(
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, depth: torch.Tensor, frame: SceneFrame
     ) -> tuple[dict, dict[str, torch.Tensor]]:
-        """Per slot, shared by both decodes: its box, tokens, colour and presence (B*K, ...);
-        the box also as (B, K, ...)."""
+        """Per slot: its box, tokens, colour and presence (B*K, ...); the box also as (B, K, ...)."""
         b, n_slots = slots.shape[:2]
-        anchor_init, colour = init_attention_anchor(attn, colours, depth, frame, self.image_size)
+        anchor_init, extent_init, colour = init_box(attn, colours, depth, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
-        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
+        flat = (x.flatten(0, 1) for x in (slots, anchor_init, extent_init, ray, colour))
+        slots, anchor_init, extent_init, ray, colour = flat
         n = slots.shape[0]
-        anchor, extent = self.region(slots, anchor_init, ray)
+        anchor, extent = self.region(slots, anchor_init, extent_init, ray)
         ctx = {
             "z": slots,  # slot vectors, for the layers' adaLN
             "k": self.norm_kv(self.to_k(slots).view(n, N_TOKENS, self.d)),  # slot tokens
             "v": self.norm_kv(self.to_v(slots).view(n, N_TOKENS, self.d)),
             "anchor": anchor,
             "extent": extent,
+            "scale_unit": extent_init.mean(-1),
             "colour": colour,
             "presence": (attn.mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
@@ -260,14 +305,12 @@ class ObjectDecoder(nn.Module):
         box["extent"] = extent.unflatten(0, (b, n_slots))
         return ctx, box
 
-    def _decode(self, q: torch.Tensor, ctx: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """q (B*K, G, d) through the decoder layers (cross-attention to the slot tokens, self-attention,
-        FFN; adaLN-Zero from the slot) ->
-        Gaussians (B, K, G, ...) in the box, and q after the layers."""
-        for layer in self.layers:
-            q = layer(q, ctx["k"], ctx["v"], ctx["z"])
-        gaussians = self.head(q, ctx["anchor"], ctx["extent"], ctx["colour"])
+    def _gaussians(
+        self, q: torch.Tensor, ctx: dict, u: torch.Tensor | None = None
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Features q (B*K, G, d)[, box positions u] -> Gaussians (B, K, G, ...) in the box, u."""
+        gaussians, u = self.head(q, ctx["anchor"], ctx["extent"], ctx["scale_unit"], ctx["colour"], u)
         # Each slot's brightest Gaussian at its presence.
         opacity = gaussians["opacity"]
         gaussians["opacity"] = opacity / opacity.amax(dim=1, keepdim=True).clamp_min(1e-6) * ctx["presence"][:, None]
-        return {name: value.unflatten(0, ctx["shape"]) for name, value in gaussians.items()}, q
+        return {name: value.unflatten(0, ctx["shape"]) for name, value in gaussians.items()}, u
