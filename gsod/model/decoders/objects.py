@@ -1,9 +1,11 @@
 """Object decoder: slot -> a box standing on the floor -> G Gaussians in it,
 decoded twice: a sketch, then a refinement from what the sketch sees in view 0.
 
-1. anchor_init  each view-0 token's ray (pixel back-projected with the
-                camera) meets the floor z = 0; their attention-weighted mean
-                = anchor_init, the starting point on the floor.
+1. anchor_init  each view-0 token lifted with the aligned depth map (pretrained
+                monocular depth, encoders/depth.py) and dropped onto the floor
+                z = 0; their attention-weighted mean = anchor_init, the starting
+                point on the floor (the footprint of what the slot sees, not
+                where its rays meet the floor behind it).
 2. box          RegionHead: anchor = anchor_init + learned shift along /
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
@@ -11,7 +13,8 @@ decoded twice: a sketch, then a refinement from what the sketch sees in view 0.
 3. sketch       G learned queries through the decoder layers (cross-attention
                 to the slot's tokens) -> ObjectHead: G Gaussians in the box.
 4. lift         PixelLifter (lifter.py): each sketch Gaussian reads view 0
-                around its pixel -> its q is updated.
+                around its pixel, with its depth relative to the depth map
+                -> its q is updated.
 5. refine       the updated q through the same layers and head -> the final
                 Gaussians (the sketch is kept for an auxiliary loss).
 
@@ -51,11 +54,12 @@ _ANCHOR_SHARPNESS = 2.0
 def init_attention_anchor(
     attn: torch.Tensor,
     colours: torch.Tensor,
+    depth: torch.Tensor,
     frame: SceneFrame,
     image_size: tuple[int, int],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
-    anchor_init on the floor, colour there (B, K, 3); scene frame."""
+    """attn (B, K, N), token colours (B, N, 3), view-0 aligned depth (B, 1, H, W), view 0's
+    SceneFrames -> anchor_init on the floor, colour there (B, K, 3); scene frame."""
     # Pixel centre of each token (a side x side grid over the image).
     h, w = image_size
     side = int(round(attn.shape[-1] ** 0.5))
@@ -63,10 +67,12 @@ def init_attention_anchor(
     u = (idx + 0.5) * w / side - 0.5
     v = (idx + 0.5) * h / side - 0.5
     vv, uu = torch.meshgrid(v, u, indexing="ij")
-    # Back-project with the camera: each token's view-0 ray (B, N, 3).
-    rays = camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), frame.intrinsics) @ frame.rot.mT
-    # Where each ray meets the floor z = 0 (rays not going down stay at the camera), kept on the floor.
-    t = (-frame.origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
+    # Back-project with the camera: each token's view-0 ray (B, N, 3), camera depth 1.
+    uv = torch.stack([uu, vv], -1).reshape(-1, 2)
+    rays = camera_directions(uv, frame.intrinsics) @ frame.rot.mT
+    # Lift each token with the depth map, drop it onto the floor z = 0, keep it on the floor.
+    grid = ((uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1).expand(depth.shape[0], 1, -1, -1)
+    t = F.grid_sample(depth, grid, mode="nearest", align_corners=False)[:, 0, 0].detach()  # (B, N)
     xy = (frame.origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
     points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
     # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
@@ -201,26 +207,29 @@ class ObjectDecoder(nn.Module):
         attn: torch.Tensor,
         colours: torch.Tensor,
         image: torch.Tensor,
+        depth: torch.Tensor,
         frame: SceneFrame,
     ) -> dict:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view-0
-        image (B, 3, H, W), view 0's SceneFrames -> {"sketch", "refined": Gaussians (B, K, G, ...),
+        image (B, 3, H, W) and its aligned depth (B, 1, H, W), view 0's SceneFrames -> {"sketch",
+        "refined": Gaussians (B, K, G, ...),
         "box": {"anchor_init" (B, K, 3), "anchor" (B, K, 2), "extent" (B, K, 3)},
         "presence" (B, K)}; scene frame."""
-        ctx, box = self._context(slots, attn, colours, frame)
+        ctx, box = self._context(slots, attn, colours, depth, frame)
         n = ctx["k"].shape[0]
         sketch, q = self._decode(self.queries.expand(n, -1, -1), ctx)
-        q = self.lifter(q, sketch["mu"], image, attn, frame)  # what each sketch Gaussian sees
+        unit = box["extent"].mean(-1)  # box size, the unit of the lifter's sampling offsets
+        q = self.lifter(q, sketch["mu"], unit, image, depth, attn, frame)  # what each sketch Gaussian sees
         refined, _ = self._decode(q, ctx)
         return {"sketch": sketch, "refined": refined, "box": box, "presence": ctx["presence"].view(ctx["shape"])}
 
     def _context(
-        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
+        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, depth: torch.Tensor, frame: SceneFrame
     ) -> tuple[dict, dict[str, torch.Tensor]]:
         """Per slot, shared by both decodes: its box, tokens, colour and presence (B*K, ...);
         the box also as (B, K, ...)."""
         b, n_slots = slots.shape[:2]
-        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
+        anchor_init, colour = init_attention_anchor(attn, colours, depth, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
