@@ -16,12 +16,14 @@ background.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import box_corners
+from gsod.model.decoders.objects import SPLIT, box_corners
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
@@ -173,4 +175,17 @@ class GSODModel(nn.Module):
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
         out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
+        if not self.training:  # eval diagnostic: does a query land on the same part of every object?
+            out["rgb_query"] = self.by_query(objects, frame, cams)
         return out
+
+    @staticmethod
+    def by_query(objects: dict[str, torch.Tensor], frame: SceneFrame, cams: tuple) -> torch.Tensor:
+        """The final Gaussians (B, K-1, G*SPLIT, ...; child j of parent g at g*SPLIT + j) rendered alone,
+        each in its parent's query's colour (golden-ratio hue steps: neighbours far apart) -> (B, V, 3,
+        H, W)."""
+        query = torch.arange(objects["mu"].shape[2], device=objects["mu"].device) // SPLIT
+        hue = (query * (math.sqrt(5.0) - 1.0) / 2.0) % 1.0
+        palette = 0.5 + 0.5 * torch.cos(2.0 * math.pi * (hue[:, None] + hue.new_tensor([0.0, 1.0, 2.0]) / 3.0))
+        g = {**objects, "rgb": palette.expand_as(objects["rgb"]), "sh1": torch.zeros_like(objects["sh1"])}
+        return splat({name: value.flatten(1, 2) for name, value in to_world(g, frame).items()}, *cams)["rgb"]
