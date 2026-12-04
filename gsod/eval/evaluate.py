@@ -33,8 +33,11 @@ DIAGNOSTIC_KEYS = (
     "part_stretch",
     "part_offset",
     "part_gap",
+    "part_eps1",
+    "part_eps2",
+    "part_active",
 )
-PART_KEYS = ("part_stretch", "part_offset", "part_gap")  # GSODModel.part_diagnostics
+PART_KEYS = ("part_stretch", "part_offset", "part_gap", "part_eps1", "part_eps2", "part_active")  # GSODModel.part_diagnostics
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
 SLOT_COLUMNS = (

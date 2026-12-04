@@ -83,7 +83,7 @@ class GSODModel(nn.Module):
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
         {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
-        (B, K-1, 3) world, "presence" (B, K-1)}; the parts' "overlap" and "enter" (B, K-1)."""
+        (B, K-1, 3) world, "presence" (B, K-1)}; the parts' "overlap", "enter", "parsimony" (B, K-1) and "eps" (B, K-1, P, 2)."""
         stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         box = {
             "extent": box["extent"],
@@ -92,6 +92,8 @@ class GSODModel(nn.Module):
             "presence": box["presence"],
             "overlap": box["overlap"],
             "enter": box["enter"],
+            "parsimony": box["parsimony"],
+            "eps": box["eps"],
         }
         return stages, box
 
@@ -169,7 +171,7 @@ class GSODModel(nn.Module):
         *earlier, objects = stages  # the sketch's parts, the refined parts (as surfels); the Gaussians
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence, overlap, enter
+        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence, overlap, enter, parsimony, eps
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
@@ -177,19 +179,25 @@ class GSODModel(nn.Module):
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
         out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
         if not self.training:  # eval diagnostics: do the parts carry the shape?
-            out.update(self.part_diagnostics(earlier[-1], objects, frame, cams))
+            out.update(self.part_diagnostics(earlier[-1], objects, out["eps"], frame, cams))
         return out
 
     @staticmethod
     def part_diagnostics(
-        parts: dict[str, torch.Tensor], gaussians: dict[str, torch.Tensor], frame: SceneFrame, cams: tuple
+        parts: dict[str, torch.Tensor],
+        gaussians: dict[str, torch.Tensor],
+        eps: torch.Tensor,
+        frame: SceneFrame,
+        cams: tuple,
     ) -> dict[str, torch.Tensor]:
         """The refined parts as surfels and the final Gaussians (B, K, P*S, ...; surface point j of part i
         at i*S + j in both) -> "rgb_parts" (B, 2, V, 3, H, W): both rendered alone, each part its own
         colour; per scene (B,), opacity-weighted means: "part_stretch", a Gaussian's largest scale over
         its part's surfel half width (the half spacing there); "part_offset", its distance from its
         surface point, in spacings; "part_gap", the distance from a part's centre to the nearest other
-        part's, in its mean half axes (< 1: piled into each other)."""
+        part's, in its mean half axes (< 1: piled into each other); the parts' shape exponents eps
+        (B, K, P, 2) -> "part_eps1", "part_eps2", their opacity-weighted means (1 ellipsoid, -> 0.1 box);
+        "part_active", opaque parts (opacity > 0.5) per slot with any."""
         n = gaussians["mu"].shape[2]
         index = torch.arange(n, device=gaussians["mu"].device) // SURFACE_SAMPLES
         hue = (index * (math.sqrt(5.0) - 1.0) / 2.0) % 1.0  # golden-ratio steps: neighbours far apart
@@ -211,9 +219,15 @@ class GSODModel(nn.Module):
         dist = torch.cdist(centres.flatten(0, 1), centres.flatten(0, 1)).unflatten(0, centres.shape[:2])
         dist = dist + torch.diag(torch.full_like(dist[0, 0, :, 0], float("inf")))
         gap = dist.amin(-1) / size
+        part_opacity = parts["opacity"].unflatten(2, (-1, SURFACE_SAMPLES))[..., 0]  # (B, K, P)
+        active = (part_opacity > 0.5).sum(-1).float()  # (B, K)
+        shown = (active > 0).float()
         return {
             "rgb_parts": torch.stack([by_part(parts), by_part(gaussians)], 1),
             "part_stretch": mean(stretch, opacity),
             "part_offset": mean(offset, opacity),
-            "part_gap": mean(gap, parts["opacity"].unflatten(2, (-1, SURFACE_SAMPLES))[..., 0]),
+            "part_gap": mean(gap, part_opacity),
+            "part_eps1": mean(eps[..., 0], part_opacity),
+            "part_eps2": mean(eps[..., 1], part_opacity),
+            "part_active": mean(active, shown),
         }

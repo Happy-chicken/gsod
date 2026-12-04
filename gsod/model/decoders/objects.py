@@ -25,6 +25,7 @@ Block level: the parts render as surfels at their surface points, geometry all t
 losses); overlap: no point inside a part inside another part of its slot. Point level: no Gaussian
 inside another part of its slot (enter). Both how deep (-D, linear: a gradient however deep), the
 other part's opacity only weighting it (no gradient: turning parts transparent is no way out).
+Parsimony (PartGS): mean sqrt(part opacity), as few parts as the image needs.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -170,6 +171,12 @@ def superquadric_distance(points: torch.Tensor, part: dict[str, torch.Tensor]) -
     xy = torch.logsumexp(2.0 / e2[..., None] * log[..., :2], -1)
     log_psi = torch.logaddexp(e2 / e1 * xy, 2.0 / e1 * log[..., 2])
     return torch.expm1(log_psi.clamp(max=math.log(2.0)))
+
+
+def parsimony(parts: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Parts (B, K, P, ...) -> PartGS's parsimony (B, K): mean sqrt(opacity) (kept off 0: an absent
+    slot's parts have opacity 0, where sqrt's gradient is infinite)."""
+    return parts["opacity"].clamp_min(torch.finfo(parts["opacity"].dtype).eps).sqrt().mean(-1)
 
 
 def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
@@ -366,7 +373,8 @@ class ObjectDecoder(nn.Module):
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, N, ...):
         [the sketch's parts, the refined parts (both as surfels), the final Gaussians]; the box and the
-        block / point level penalties {"overlap", "enter" (B, K)} {"anchor_init" (B, K, 3),
+        block / point level penalties {"overlap", "enter", "parsimony" (B, K)}, the refined parts' "eps"
+        (B, K, P, 2) {"anchor_init" (B, K, 3),
         "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K)}; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
@@ -396,6 +404,8 @@ class ObjectDecoder(nn.Module):
         gaussians = self.gaussian_head(q, p, state, frame, image)
         box["overlap"] = self.overlap(sketch, state) + self.overlap(parts, state)
         box["enter"] = self.enter(gaussians, parts, state)
+        box["parsimony"] = parsimony(sketch) + parsimony(parts)
+        box["eps"] = parts["eps"]
         return [self.surfels(sketch, state, frame), self.surfels(parts, state, frame), gaussians], box
 
     def on_surface(self, parts: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], torch.Tensor]:

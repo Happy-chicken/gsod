@@ -4,7 +4,7 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_parents), each with the same weight as the final one (DETR's aux losses)
         + OVERLAP * the parts' overlap (block level) + ENTER * the Gaussians inside other parts
-          (point level), PartGS's
+          (point level) + PARSIMONY * mean sqrt(part opacity), PartGS's
         + box * mean object box half size + opacity * binary entropy of the object opacities,
           both from late_start of training on
 """
@@ -17,8 +17,9 @@ from torch import nn
 
 from gsod.configs.base import LossConfig
 
-# The block / point level penalties' weights (PartGS's overlap weight; enter, which it gives none, the same).
-OVERLAP, ENTER = 1.0, 1.0
+# The block / point level penalties' weights (PartGS's overlap and parsimony weights; enter, which it
+# gives none, as overlap).
+OVERLAP, ENTER, PARSIMONY = 1.0, 1.0, 0.002
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
@@ -84,6 +85,7 @@ class GSODLoss(nn.Module):
         if "overlap" in outputs:  # (B, K-1) each
             terms["overlap"], weights["overlap"] = outputs["overlap"].mean(), OVERLAP
             terms["enter"], weights["enter"] = outputs["enter"].mean(), ENTER
+            terms["parsimony"], weights["parsimony"] = outputs["parsimony"].mean(), PARSIMONY
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
