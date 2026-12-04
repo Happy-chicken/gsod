@@ -22,8 +22,9 @@ level) -> Gaussians starting on their surfaces (point level), as PartGS.
                 gradient: decoupled from the parts); colour from view 0's pixels.
 
 Block level: the parts render as surfels at their surface points, geometry all the part's (aux
-losses); overlap: no point inside more than OVERLAP_K parts of its slot. Point level: no Gaussian
-inside another part of its slot (enter).
+losses); overlap: no point inside a part inside another part of its slot. Point level: no Gaussian
+inside another part of its slot (enter). Both how deep (-D, linear: a gradient however deep), the
+other part's opacity only weighting it (no gradient: turning parts transparent is no way out).
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -56,9 +57,6 @@ SPACING = math.sqrt(4.0 * math.pi / SURFACE_SAMPLES)
 HALF_SPACING = SPACING / 2
 # Superquadric shape exponents' range (as in the superquadric literature): ~0.1 box, 1 ellipsoid.
 EPS_MIN, EPS_MAX = 0.1, 1.9
-# Overlap (PartGS): a point's soft occupancy of a part = opacity x sigmoid(-D / OVERLAP_TEMPERATURE),
-# D the part's inside-outside function - 1; penalised past OVERLAP_K parts.
-OVERLAP_TEMPERATURE, OVERLAP_K = 0.005, 1.95
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -426,35 +424,32 @@ class ObjectDecoder(nn.Module):
         return q, p, {name: value.unflatten(0, state["shape"]) for name, value in at.items()}
 
     @staticmethod
-    def pairs(points: torch.Tensor, parts: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Points (B*K, N, 3), parts (B, K, P, ...) -> D of every point to every part of its slot
-        (B*K, N, P) and the parts' opacities, broadcast alike."""
-        n = points.shape[1]
+    def inside_others(points: torch.Tensor, parts: dict[str, torch.Tensor], state: dict) -> torch.Tensor:
+        """Points of each part (B*K, P*S, 3; point j of part i at i*S + j), parts (B, K, P, ...) -> how
+        deep each is inside the other parts of its slot (-D, 0 outside), weighted by their opacity
+        (no gradient), summed, mean (B, K)."""
+        n, n_parts = points.shape[1], parts["mu"].shape[2]
         part = {name: value.flatten(0, 1)[:, None].expand(-1, n, *value.shape[2:]) for name, value in parts.items()}
-        d = superquadric_distance(points[:, :, None].expand_as(part["mu"]), part)
-        return {"d": d, "opacity": part["opacity"]}
+        d = superquadric_distance(points[:, :, None].expand_as(part["mu"]), part)  # (B*K, N, P)
+        own = torch.arange(n, device=d.device)[:, None] // SURFACE_SAMPLES
+        other = own != torch.arange(n_parts, device=d.device)  # (N, P)
+        inside = F.relu(-d) * part["opacity"].detach() * other
+        return inside.sum(-1).mean(-1).unflatten(0, state["shape"])
 
     def overlap(self, parts: dict[str, torch.Tensor], state: dict) -> torch.Tensor:
-        """Parts (B, K, P, ...) -> PartGS's overlap (B, K): points inside the parts (each surface point
-        pulled towards its centre by a random cube-root fraction: about uniform in the volume, no
-        gradient), the soft count of parts each is inside past OVERLAP_K, mean."""
+        """Parts (B, K, P, ...) -> the block level's overlap (B, K): points inside each part (its surface
+        points pulled towards its centre by a random cube-root fraction: about uniform in the volume,
+        no gradient) inside the others."""
         part, angles = self.on_surface(parts)
         surface, _ = superquadric(part, angles)
         r = torch.rand_like(surface[..., :1]) ** (1.0 / 3.0)
         points = (part["mu"] + r * (surface - part["mu"])).detach()
-        pair = self.pairs(points, parts)
-        occupancy = pair["opacity"] * torch.sigmoid(-pair["d"] / OVERLAP_TEMPERATURE)
-        return F.relu(occupancy.sum(-1) - OVERLAP_K).mean(-1).unflatten(0, state["shape"])
+        return self.inside_others(points, parts, state)
 
     def enter(self, gaussians: dict[str, torch.Tensor], parts: dict[str, torch.Tensor], state: dict) -> torch.Tensor:
-        """Final Gaussians (B, K, P*S, ...), parts (B, K, P, ...) -> PartGS's enter (B, K): how far each
-        Gaussian is inside the other parts of its slot (-D), weighted by their opacity, mean."""
-        pair = self.pairs(gaussians["mu"].flatten(0, 1), parts)
-        n, n_parts = pair["d"].shape[1:]
-        own = torch.arange(n, device=pair["d"].device)[:, None] // SURFACE_SAMPLES
-        other = own != torch.arange(n_parts, device=own.device)  # (N, P)
-        inside = F.relu(-pair["d"]) * pair["opacity"] * other
-        return inside.sum(-1).mean(-1).unflatten(0, state["shape"])
+        """Final Gaussians (B, K, P*S, ...), parts (B, K, P, ...) -> the point level's enter (B, K): the
+        Gaussians inside the other parts of their slot."""
+        return self.inside_others(gaussians["mu"].flatten(0, 1), parts, state)
 
     def surfels(self, parts: dict[str, torch.Tensor], state: dict, frame: SceneFrame) -> dict[str, torch.Tensor]:
         """Parts (B, K, P, ...) -> flat Gaussians (B, K, P*S, ...) at their surface points, facing

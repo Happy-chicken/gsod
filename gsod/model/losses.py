@@ -17,7 +17,7 @@ from torch import nn
 
 from gsod.configs.base import LossConfig
 
-# PartGS's block / point level penalties' weights (its overlap weight; enter, which it gives none, the same).
+# The block / point level penalties' weights (PartGS's overlap weight; enter, which it gives none, the same).
 OVERLAP, ENTER = 1.0, 1.0
 
 
