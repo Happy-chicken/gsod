@@ -18,7 +18,7 @@ def build_model(cfg: BaseConfig) -> GSODModel:
         z_dim=cfg.z_dim,
         num_slots=cfg.num_slots,
         attn_iter=cfg.attn_iter,
-        gaussians_per_slot=cfg.gaussians_per_slot,
+        parts_per_slot=cfg.parts_per_slot,
         decoder_hidden_dim=cfg.decoder_hidden_dim,
         focal_ratio=tuple(cfg.dataset_focal_ratio),
         near=cfg.near,

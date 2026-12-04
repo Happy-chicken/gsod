@@ -12,6 +12,7 @@ import math
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 
 # Cameras: K, pixels <-> rays.
 
@@ -126,6 +127,15 @@ def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     w, u = q[..., :1], q[..., 1:]
     t = 2.0 * torch.cross(u, v, dim=-1)
     return v + w * t + torch.cross(u, t, dim=-1)
+
+
+def quat_from_z(n: torch.Tensor) -> torch.Tensor:
+    """Unit vectors n (..., 3) -> wxyz quaternions (..., 4) turning +z onto them (the shortest turn;
+    about x for n = -z)."""
+    x, y, z = n.unbind(-1)
+    q = torch.stack([1.0 + z, -y, x, torch.zeros_like(z)], -1)
+    flip = (1.0 + z < torch.finfo(n.dtype).eps)[..., None]
+    return F.normalize(torch.where(flip, n.new_tensor([0.0, 1.0, 0.0, 0.0]), q), dim=-1)
 
 
 def sphere_directions(n: int) -> torch.Tensor:

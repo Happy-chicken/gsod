@@ -3,9 +3,9 @@ batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
     decode_objects            object slot -> box on the floor at its anchor -> Gaussians in
-                              it, fainter as its attention shrinks, in stages: the sketch
-                              (slot alone), the parents (reading view 0), the children
-                              (SPLIT per parent)
+                              it, fainter as its attention shrinks, in stages: the sketch's
+                              superquadric parts (slot alone), the parts refined (reading
+                              view 0), the Gaussians on their surfaces (reading it again)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
@@ -27,7 +27,7 @@ from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
-# Views the earlier stages' renders (the sketch, the parents) cover in training: view 0 and the next
+# Views the earlier stages' renders (the sketch's parts, the refined ones) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 
@@ -41,13 +41,13 @@ class GSODModel(nn.Module):
         z_dim: int,
         num_slots: int,
         attn_iter: int,
-        gaussians_per_slot: int,
+        parts_per_slot: int,
         decoder_hidden_dim: int,
         focal_ratio: tuple[float, float],
         near: float,
     ):
-        """num_slots: K, the background slot included; gaussians_per_slot: parents per slot
-        (SPLIT times as many Gaussians in the end)."""
+        """num_slots: K, the background slot included; parts_per_slot: superquadric parts per slot
+        (SURFACE_SAMPLES Gaussians on each in the end)."""
         super().__init__()
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
@@ -58,7 +58,7 @@ class GSODModel(nn.Module):
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
         self.pixel_encoder = UNetEncoder(z_dim)  # view 0's pixel features, for the object decoder's PixelLifter reads
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
-        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
+        self.obj_decoder = ObjectDecoder(z_dim, parts_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
 
     def networks(self) -> dict[str, nn.Module]:
@@ -162,7 +162,7 @@ class GSODModel(nn.Module):
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
-        *earlier, objects = stages  # the sketch, the parents; the children
+        *earlier, objects = stages  # the sketch's parts, the refined parts (as surfels); the Gaussians
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
