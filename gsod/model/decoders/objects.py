@@ -25,7 +25,8 @@ Block level: the parts render as surfels at their surface points, geometry all t
 losses); overlap: no point inside a part inside another part of its slot. Point level: no Gaussian
 inside another part of its slot (enter). Both how deep (-D, linear: a gradient however deep), the
 other part's opacity only weighting it (no gradient: turning parts transparent is no way out).
-Parsimony (PartGS): mean sqrt(part opacity), as few parts as the image needs.
+Parsimony (PartGS): mean sqrt(part opacity), as few parts as the image needs; the final Gaussians'
+opacity has their part's in it, so the render keeps the parts it needs.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -229,7 +230,9 @@ class PartHead(nn.Module):
 
 class ObjectHead(nn.Module):
     """Gaussian feature -> one free Gaussian (the point level): moved from where it starts by a
-    residual on the box coordinates before tanh; colour from view 0's pixel under it."""
+    residual on the box coordinates before tanh; colour from view 0's pixel under it; opacity its own
+    x its part's (PartGS: a block's Gaussians share its opacity), so the render keeps the parts it
+    needs opaque."""
 
     def __init__(self, d_model: int):
         super().__init__()
@@ -243,10 +246,17 @@ class ObjectHead(nn.Module):
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
     def forward(
-        self, feat: torch.Tensor, p: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor
+        self,
+        feat: torch.Tensor,
+        p: torch.Tensor,
+        part_opacity: torch.Tensor,
+        state: dict,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """feat (B*K, N, d), where the Gaussians start: p (B*K, N, 3), box coordinates before tanh;
-        view 0 (B, 3, H, W) -> Gaussians (B, K, N, ...)."""
+        their parts' opacity (B*K, N; the slot's presence in it); view 0 (B, 3, H, W) -> Gaussians
+        (B, K, N, ...)."""
         raw = self.mlp(feat)
         mu = box_position(p + raw[..., 0:3], state)
         flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*N, 3)
@@ -257,7 +267,7 @@ class ObjectHead(nn.Module):
             "mu": mu,
             "scale": pixel + unit * torch.exp(raw[..., 3:6]),
             "quat": F.normalize(raw[..., 6:10], dim=-1),
-            "opacity": torch.sigmoid(raw[..., 10]) * state["presence"][:, None],
+            "opacity": torch.sigmoid(raw[..., 10]) * part_opacity,
             "rgb": shift_colour(pixel_colours(flat, image, frame).reshape(mu.shape), raw[..., 11:14]),
             "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
         }
@@ -401,7 +411,8 @@ class ObjectDecoder(nn.Module):
         parts, p = self.part_head(q, state, frame, p)
         q, p, at = self.surface_samples(q, parts, state)
         q = self.gaussian_layer(q, p, at, state, view)
-        gaussians = self.gaussian_head(q, p, state, frame, image)
+        part_opacity = parts["opacity"].flatten(0, 1).repeat_interleave(SURFACE_SAMPLES, 1)  # with its gradient
+        gaussians = self.gaussian_head(q, p, part_opacity, state, frame, image)
         box["overlap"] = self.overlap(sketch, state) + self.overlap(parts, state)
         box["enter"] = self.enter(gaussians, parts, state)
         box["parsimony"] = parsimony(sketch) + parsimony(parts)
