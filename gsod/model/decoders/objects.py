@@ -4,9 +4,12 @@
                 camera) meets the floor z = 0; their attention-weighted mean
                 = anchor_init, the starting point on the floor.
 2. box          RegionHead: anchor = anchor_init + learned shift along /
-                across the ray (on the floor); half sizes (ex, ey, ez). The
-                box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
-                centre is at height ez.
+                across the ray (on the floor); half sizes (ex, ey, ez); a yaw
+                about +z (relative to the ray). The box spans, in its own
+                frame (turned by the yaw), x, y: anchor +- (ex, ey), z: [0,
+                2 ez], so its centre is at height ez. The Gaussians' positions,
+                orientations and SH are predicted in that frame (the object's
+                own: shared queries can learn what is where on an object).
 3. Stages     a layer and an ObjectHead -> Gaussians inside the box. The
                 sketch: G of them from the slot alone (a SketchLayer: learned
                 queries modulated by the slot, then self-attention, FFN). The
@@ -37,7 +40,17 @@ from torch import nn
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
 from gsod.model.decoders.lifter import PixelLifter, pixel_colours
-from gsod.utils.geometry import SceneFrame, camera_directions, pixel_size, quat_rotate, sphere_directions
+from gsod.utils.geometry import (
+    SceneFrame,
+    camera_directions,
+    pixel_size,
+    quat_mul,
+    quat_rotate,
+    rotate_sh1,
+    sphere_directions,
+    yaw_matrix,
+    yaw_quat,
+)
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
@@ -82,14 +95,16 @@ def init_attention_anchor(
     return p @ points, p @ colours
 
 
-def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
-    """Anchor on the floor (..., 2), half sizes (..., 3) -> 8 corners (..., 8, 3);
+def box_corners(anchor: torch.Tensor, extent: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
+    """Anchor on the floor (..., 2), half sizes (..., 3), yaw (...) -> 8 corners (..., 8, 3);
     0-3 bottom, 4-7 top, both counter-clockwise."""
     sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
     sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
     top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
-    x = anchor[..., None, 0] + sx * extent[..., None, 0]
-    y = anchor[..., None, 1] + sy * extent[..., None, 1]
+    dx, dy = sx * extent[..., None, 0], sy * extent[..., None, 1]  # in the box's frame
+    c, s = torch.cos(yaw)[..., None], torch.sin(yaw)[..., None]
+    x = anchor[..., None, 0] + c * dx - s * dy
+    y = anchor[..., None, 1] + s * dx + c * dy
     z = 2.0 * top * extent[..., None, 2]
     return torch.stack([x, y, z], -1)
 
@@ -97,26 +112,30 @@ def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
 class RegionHead(nn.Module):
     """Slot -> the box: anchor = anchor_init + shift along / across view 0's
     ray, half sizes; in units of BOX_INIT, zero at first (a box of half side
-    BOX_INIT at anchor_init)."""
+    BOX_INIT at anchor_init); yaw = the ray's + an angle (a (cos, sin) pair: no jump at +-pi), 0 at
+    first (the box faces along the ray)."""
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
+        self.mlp = mlp(z_dim, REGION_HIDDEN, 7)  # shift along, shift across, log (ex, ey, ez), yaw (cos, sin)
         with torch.no_grad():
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
+            self.mlp[-1].bias[5] = 1.0  # yaw: 0 relative to the ray
 
     def forward(
         self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3),
+        yaw (K,)."""
         raw = self.mlp(slots)
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
         shift = BOX_INIT * raw[:, :2]
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        extent = BOX_INIT * torch.exp(raw[:, 2:])
-        return anchor, extent
+        extent = BOX_INIT * torch.exp(raw[:, 2:5])
+        yaw = torch.atan2(along[:, 1], along[:, 0]) + torch.atan2(raw[:, 6], raw[:, 5])
+        return anchor, extent, yaw
 
 
 class ObjectHead(nn.Module):
@@ -147,22 +166,25 @@ class ObjectHead(nn.Module):
         base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else state["colour"][:, None]
         pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
         unit = state["extent"].mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
+        quat = F.normalize(raw[..., 6:10], dim=-1)  # in the box's frame
 
         gaussians = {
             "mu": mu,
             "scale": pixel + unit * torch.exp(raw[..., 3:6]),
-            "quat": F.normalize(raw[..., 6:10], dim=-1),
+            # Orientation and SH predicted in the box's frame, turned by its yaw.
+            "quat": quat_mul(yaw_quat(state["yaw"])[:, None].expand_as(quat), quat),
             "opacity": torch.sigmoid(raw[..., 10]) * state["presence"][:, None],
             "rgb": shift_colour(base, raw[..., 11:14]),  # slot (or pixel) colour + a residual
-            "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
+            "sh1": rotate_sh1(raw[..., 14:23].unflatten(-1, (3, 3)), yaw_matrix(state["yaw"])),
         }
         return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, p
 
     def position(self, raw: torch.Tensor, state: dict, prev: torch.Tensor | None):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
         p = raw if prev is None else prev + raw
-        t = torch.tanh(p)  # position in the box, [-1, 1]^3
-        xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
+        t = torch.tanh(p)  # position in the box, [-1, 1]^3, its own frame
+        local = state["extent"][:, None, :2] * t[..., :2]
+        xy = state["anchor"][:, None] + local @ box_rotation(state).mT
         # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
         lo = BACKGROUND_THICKNESS
         hi = (2.0 * state["extent"][:, 2])[:, None, None]
@@ -170,10 +192,15 @@ class ObjectHead(nn.Module):
         return mu, p
 
 
+def box_rotation(state: dict) -> torch.Tensor:
+    """The boxes' yaw -> its rotation of the floor (B*K, 2, 2): the box's frame -> the scene's."""
+    return yaw_matrix(state["yaw"])[..., :2, :2]
+
+
 def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
     """Centres (B*K, N, 3) -> their box coordinates before tanh (ObjectHead.position's inverse),
     kept just inside the box."""
-    t_xy = (mu[..., :2] - state["anchor"][:, None]) / state["extent"][:, None, :2]
+    t_xy = ((mu[..., :2] - state["anchor"][:, None]) @ box_rotation(state)) / state["extent"][:, None, :2]
     lo = BACKGROUND_THICKNESS
     hi = (2.0 * state["extent"][:, 2])[:, None, None]
     t_z = 2.0 * (mu[..., 2:] - lo) / (hi - lo) - 1.0
@@ -276,23 +303,25 @@ class ObjectDecoder(nn.Module):
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the parents, the children (the final ones)]; the box {"anchor_init" (B, K, 3),
-        "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K)}; scene frame."""
+        "anchor" (B, K, 2), "extent" (B, K, 3), "yaw" (B, K), "presence" (B, K)}; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, extent = self.region(slots, anchor_init, ray)
+        anchor, extent, yaw = self.region(slots, anchor_init, ray)
         state = {
             "anchor": anchor,
             "extent": extent,
+            "yaw": yaw,
             "colour": colour,
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
+        box["yaw"] = yaw.unflatten(0, (b, n_slots))
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 

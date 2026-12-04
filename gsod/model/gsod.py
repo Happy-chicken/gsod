@@ -80,12 +80,13 @@ class GSODModel(nn.Module):
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
-        {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
-        (B, K-1, 3) world, "presence" (B, K-1)}."""
+        {"extent" (B, K-1, 3, scene frame), "yaw" (B, K-1, scene frame), "box" (B, K-1, 8, 3) world
+        corners, "anchor_init" (B, K-1, 3) world, "presence" (B, K-1)}."""
         stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         box = {
             "extent": box["extent"],
-            "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),
+            "yaw": box["yaw"],
+            "box": points_to_world(box_corners(box["anchor"], box["extent"], box["yaw"]), frame),
             "anchor_init": points_to_world(box["anchor_init"], frame),
             "presence": box["presence"],
         }
@@ -165,7 +166,7 @@ class GSODModel(nn.Module):
         *earlier, objects = stages  # the sketch, the parents; the children
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
+        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, yaw, box, anchor_init, presence
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
