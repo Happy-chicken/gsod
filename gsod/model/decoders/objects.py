@@ -1,5 +1,5 @@
-"""Object decoder: slot -> a box standing on the floor -> P superquadric parts in it ->
-Gaussians on their surfaces.
+"""Object decoder: slot -> a box standing on the floor -> P superquadric parts in it (block
+level) -> Gaussians starting on their surfaces (point level), as PartGS.
 
 1. anchor_init  each view-0 token's ray (pixel back-projected with the
                 camera) meets the floor z = 0; their attention-weighted mean
@@ -17,10 +17,13 @@ Gaussians on their surfaces.
                 them by a residual on the box coordinates before tanh.
 4. Gaussians  SURFACE_SAMPLES points on each part's surface, at fixed angles (q: the
                 part's + a sample embedding); a RefineLayer, then an ObjectHead:
-                each Gaussian slides along the surface (at most half the
-                sample spacing) and off it along the normal (at most one
-                spacing), so it stays on its part and moves it; its other
-                attributes its own, colour from view 0's pixels.
+                each Gaussian free, moved from its surface point by a residual
+                on the box coordinates before tanh (where it starts, no
+                gradient: decoupled from the parts); colour from view 0's pixels.
+
+Block level: the parts render as surfels at their surface points, geometry all the part's (aux
+losses); overlap: no point inside more than OVERLAP_K parts of its slot. Point level: no Gaussian
+inside another part of its slot (enter).
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -53,6 +56,9 @@ SPACING = math.sqrt(4.0 * math.pi / SURFACE_SAMPLES)
 HALF_SPACING = SPACING / 2
 # Superquadric shape exponents' range (as in the superquadric literature): ~0.1 box, 1 ellipsoid.
 EPS_MIN, EPS_MAX = 0.1, 1.9
+# Overlap (PartGS): a point's soft occupancy of a part = opacity x sigmoid(-D / OVERLAP_TEMPERATURE),
+# D the part's inside-outside function - 1; penalised past OVERLAP_K parts.
+OVERLAP_TEMPERATURE, OVERLAP_K = 0.005, 1.95
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -155,6 +161,29 @@ def superquadric(part: dict[str, torch.Tensor], angles: torch.Tensor) -> tuple[t
     return part["mu"] + quat_rotate(part["quat"], local), quat_rotate(part["quat"], F.normalize(normal, dim=-1))
 
 
+def superquadric_distance(points: torch.Tensor, part: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Scene-frame points (..., 3), superquadrics (..., ·) -> D = the inside-outside function - 1
+    (..., ): < 0 inside, > 0 outside; in log space (its powers reach 2 / EPS_MIN), at most 1 (no
+    loss looks further out)."""
+    conj = part["quat"] * part["quat"].new_tensor([1.0, -1.0, -1.0, -1.0])
+    local = quat_rotate(conj, points - part["mu"]) / part["scale"]
+    log = local.abs().clamp_min(torch.finfo(local.dtype).eps).log()
+    e1, e2 = part["eps"].unbind(-1)
+    xy = torch.logsumexp(2.0 / e2[..., None] * log[..., :2], -1)
+    log_psi = torch.logaddexp(e2 / e1 * xy, 2.0 / e1 * log[..., 2])
+    return torch.expm1(log_psi.clamp(max=math.log(2.0)))
+
+
+def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
+    """Box coordinates before tanh (B*K, N, 3) -> centres (B*K, N, 3) in the box."""
+    t = torch.tanh(p)  # position in the box, [-1, 1]^3
+    xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
+    # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
+    lo = BACKGROUND_THICKNESS
+    hi = (2.0 * state["extent"][:, 2])[:, None, None]
+    return torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
+
+
 class PartHead(nn.Module):
     """Part feature -> one superquadric part."""
 
@@ -173,9 +202,11 @@ class PartHead(nn.Module):
     def forward(
         self, feat: torch.Tensor, state: dict, frame: SceneFrame, prev=None
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """feat (B*K, P, d), prev (see position) -> parts (B, K, P, ...), p."""
+        """feat (B*K, P, d), prev: the previous stage's box coordinates before tanh (refine) ->
+        parts (B, K, P, ...), their box coordinates p (B*K, P, 3)."""
         raw = self.mlp(feat)
-        mu, p = self.position(raw[..., 0:3], state, prev)
+        p = raw[..., 0:3] if prev is None else prev + raw[..., 0:3]
+        mu = box_position(p, state)
         flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*P, 3)
         pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]  # size floor: one view-0 pixel
         unit = state["extent"].mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # P parts tile the box
@@ -190,49 +221,29 @@ class PartHead(nn.Module):
         }
         return {name: value.unflatten(0, state["shape"]) for name, value in parts.items()}, p
 
-    def position(self, raw: torch.Tensor, state: dict, prev: torch.Tensor | None):
-        """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, P, 3), them."""
-        p = raw if prev is None else prev + raw
-        t = torch.tanh(p)  # position in the box, [-1, 1]^3
-        xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
-        # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
-        lo = BACKGROUND_THICKNESS
-        hi = (2.0 * state["extent"][:, 2])[:, None, None]
-        mu = torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
-        return mu, p
-
 
 class ObjectHead(nn.Module):
-    """Gaussian feature, its part and angles on it -> one Gaussian on that part's surface."""
+    """Gaussian feature -> one free Gaussian (the point level): moved from where it starts by a
+    residual on the box coordinates before tanh; colour from view 0's pixel under it."""
 
     def __init__(self, d_model: int):
         super().__init__()
         self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
             out = self.mlp[-1]
-            out.weight[:3].zero_()  # on the surface, at its angles, at first
+            out.weight[:3].zero_()  # where it starts, at first
             out.weight[3:].mul_(0.1)
             out.weight[14:].zero_()  # view-independent at first
             out.bias.zero_()
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
     def forward(
-        self,
-        feat: torch.Tensor,
-        part: dict[str, torch.Tensor],
-        angles: torch.Tensor,
-        state: dict,
-        frame: SceneFrame,
-        image: torch.Tensor,
+        self, feat: torch.Tensor, p: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor
     ) -> dict[str, torch.Tensor]:
-        """feat (B*K, N, d), each Gaussian's part (B*K, N, ...) and angles on it (B*K, N, 2), view 0
-        (B, 3, H, W) -> Gaussians (B, K, N, ...)."""
+        """feat (B*K, N, d), where the Gaussians start: p (B*K, N, 3), box coordinates before tanh;
+        view 0 (B, 3, H, W) -> Gaussians (B, K, N, ...)."""
         raw = self.mlp(feat)
-        # Slide along the surface (half the spacing at most: to its neighbours' midpoints), then off it
-        # along the normal (one spacing at most); both scale with the part.
-        surface, normal = superquadric(part, angles + HALF_SPACING * torch.tanh(raw[..., 0:2]))
-        off = SPACING * part["scale"].mean(-1, keepdim=True) * torch.tanh(raw[..., 2:3])
-        mu = surface + off * normal
+        mu = box_position(p + raw[..., 0:3], state)
         flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*N, 3)
         pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
         unit = state["extent"].mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # N Gaussians tile the box
@@ -249,7 +260,7 @@ class ObjectHead(nn.Module):
 
 
 def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
-    """Centres (B*K, N, 3) -> their box coordinates before tanh (PartHead.position's inverse),
+    """Centres (B*K, N, 3) -> their box coordinates before tanh (box_position's inverse),
     kept just inside the box."""
     t_xy = (mu[..., :2] - state["anchor"][:, None]) / state["extent"][:, None, :2]
     lo = BACKGROUND_THICKNESS
@@ -356,7 +367,8 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, N, ...):
-        [the sketch's parts, the refined parts (both as surfels), the final Gaussians]; the box {"anchor_init" (B, K, 3),
+        [the sketch's parts, the refined parts (both as surfels), the final Gaussians]; the box and the
+        block / point level penalties {"overlap", "enter" (B, K)} {"anchor_init" (B, K, 3),
         "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K)}; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
@@ -381,9 +393,11 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, state, frame)
         q = self.part_layer(q, p, sketch, state, view)
         parts, p = self.part_head(q, state, frame, p)
-        q, p, part, angles, at = self.surface_samples(q, parts, state)
+        q, p, at = self.surface_samples(q, parts, state)
         q = self.gaussian_layer(q, p, at, state, view)
-        gaussians = self.gaussian_head(q, part, angles, state, frame, image)
+        gaussians = self.gaussian_head(q, p, state, frame, image)
+        box["overlap"] = self.overlap(sketch, state) + self.overlap(parts, state)
+        box["enter"] = self.enter(gaussians, parts, state)
         return [self.surfels(sketch, state, frame), self.surfels(parts, state, frame), gaussians], box
 
     def on_surface(self, parts: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
@@ -395,20 +409,52 @@ class ObjectDecoder(nn.Module):
 
     def surface_samples(
         self, q: torch.Tensor, parts: dict[str, torch.Tensor], state: dict
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
-        """Parts' q (B*K, P, d), parts (B, K, P, ...) -> the Gaussians' q, p (B*K, P*S, ...), their
-        part and angles (on_surface), and where they first read {"mu", "scale", "quat"} (B, K, P*S, ...):
-        the surface points. The parts keep their gradient: the Gaussians on them move them."""
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Parts' q (B*K, P, d), parts (B, K, P, ...) -> the Gaussians' q, where they start p
+        (B*K, P*S, ...), box coordinates before tanh, and where they first read {"mu", "scale",
+        "quat"} (B, K, P*S, ...): the surface points. No gradient to the parts (PartGS's point level:
+        the Gaussians decoupled; the block level trains them)."""
         q = (q[:, :, None] + self.sample_embed).flatten(1, 2)
-        part, angles = self.on_surface(parts)
+        part, angles = self.on_surface({name: value.detach() for name, value in parts.items()})
         mu, _ = superquadric(part, angles)
         at = {
             "mu": mu,
             "scale": part["scale"] / math.sqrt(SURFACE_SAMPLES),  # S points share the part's surface
             "quat": part["quat"],
         }
-        p = box_coordinates(mu, state)  # for the RefineLayer's positional queries
-        return q, p, part, angles, {name: value.unflatten(0, state["shape"]) for name, value in at.items()}
+        p = box_coordinates(mu, state).detach()
+        return q, p, {name: value.unflatten(0, state["shape"]) for name, value in at.items()}
+
+    @staticmethod
+    def pairs(points: torch.Tensor, parts: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Points (B*K, N, 3), parts (B, K, P, ...) -> D of every point to every part of its slot
+        (B*K, N, P) and the parts' opacities, broadcast alike."""
+        n = points.shape[1]
+        part = {name: value.flatten(0, 1)[:, None].expand(-1, n, *value.shape[2:]) for name, value in parts.items()}
+        d = superquadric_distance(points[:, :, None].expand_as(part["mu"]), part)
+        return {"d": d, "opacity": part["opacity"]}
+
+    def overlap(self, parts: dict[str, torch.Tensor], state: dict) -> torch.Tensor:
+        """Parts (B, K, P, ...) -> PartGS's overlap (B, K): points inside the parts (each surface point
+        pulled towards its centre by a random cube-root fraction: about uniform in the volume, no
+        gradient), the soft count of parts each is inside past OVERLAP_K, mean."""
+        part, angles = self.on_surface(parts)
+        surface, _ = superquadric(part, angles)
+        r = torch.rand_like(surface[..., :1]) ** (1.0 / 3.0)
+        points = (part["mu"] + r * (surface - part["mu"])).detach()
+        pair = self.pairs(points, parts)
+        occupancy = pair["opacity"] * torch.sigmoid(-pair["d"] / OVERLAP_TEMPERATURE)
+        return F.relu(occupancy.sum(-1) - OVERLAP_K).mean(-1).unflatten(0, state["shape"])
+
+    def enter(self, gaussians: dict[str, torch.Tensor], parts: dict[str, torch.Tensor], state: dict) -> torch.Tensor:
+        """Final Gaussians (B, K, P*S, ...), parts (B, K, P, ...) -> PartGS's enter (B, K): how far each
+        Gaussian is inside the other parts of its slot (-D), weighted by their opacity, mean."""
+        pair = self.pairs(gaussians["mu"].flatten(0, 1), parts)
+        n, n_parts = pair["d"].shape[1:]
+        own = torch.arange(n, device=pair["d"].device)[:, None] // SURFACE_SAMPLES
+        other = own != torch.arange(n_parts, device=own.device)  # (N, P)
+        inside = F.relu(-pair["d"]) * pair["opacity"] * other
+        return inside.sum(-1).mean(-1).unflatten(0, state["shape"])
 
     def surfels(self, parts: dict[str, torch.Tensor], state: dict, frame: SceneFrame) -> dict[str, torch.Tensor]:
         """Parts (B, K, P, ...) -> flat Gaussians (B, K, P*S, ...) at their surface points, facing
