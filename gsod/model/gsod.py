@@ -16,12 +16,14 @@ background.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import box_corners
+from gsod.model.decoders.objects import HALF_SPACING, SURFACE_SAMPLES, box_corners
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
@@ -172,4 +174,44 @@ class GSODModel(nn.Module):
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
         out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
+        if not self.training:  # eval diagnostics: do the parts carry the shape?
+            out.update(self.part_diagnostics(earlier[-1], objects, frame, cams))
         return out
+
+    @staticmethod
+    def part_diagnostics(
+        parts: dict[str, torch.Tensor], gaussians: dict[str, torch.Tensor], frame: SceneFrame, cams: tuple
+    ) -> dict[str, torch.Tensor]:
+        """The refined parts as surfels and the final Gaussians (B, K, P*S, ...; surface point j of part i
+        at i*S + j in both) -> "rgb_parts" (B, 2, V, 3, H, W): both rendered alone, each part its own
+        colour; per scene (B,), opacity-weighted means: "part_stretch", a Gaussian's largest scale over
+        its part's surfel half width (the half spacing there); "part_offset", its distance from its
+        surface point, in spacings; "part_gap", the distance from a part's centre to the nearest other
+        part's, in its mean half axes (< 1: piled into each other)."""
+        n = gaussians["mu"].shape[2]
+        index = torch.arange(n, device=gaussians["mu"].device) // SURFACE_SAMPLES
+        hue = (index * (math.sqrt(5.0) - 1.0) / 2.0) % 1.0  # golden-ratio steps: neighbours far apart
+        palette = 0.5 + 0.5 * torch.cos(2.0 * math.pi * (hue[:, None] + hue.new_tensor([0.0, 1.0, 2.0]) / 3.0))
+
+        def by_part(g: dict[str, torch.Tensor]) -> torch.Tensor:
+            g = {**g, "rgb": palette.expand_as(g["rgb"]), "sh1": torch.zeros_like(g["sh1"])}
+            return splat({name: value.flatten(1, 2) for name, value in to_world(g, frame).items()}, *cams)["rgb"]
+
+        def mean(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:  # (B, ...) -> (B,), weighted by w
+            return (x * w).flatten(1).sum(-1) / w.flatten(1).sum(-1).clamp_min(torch.finfo(w.dtype).eps)
+
+        width = parts["scale"][..., 0]  # HALF_SPACING x mean half axis, at each surface point
+        opacity = gaussians["opacity"]
+        stretch = gaussians["scale"].amax(-1) / width
+        offset = (gaussians["mu"] - parts["mu"]).norm(dim=-1) / (2.0 * width)
+        centres = parts["mu"].unflatten(2, (-1, SURFACE_SAMPLES)).mean(3)  # (B, K, P, 3)
+        size = width.unflatten(2, (-1, SURFACE_SAMPLES))[..., 0] / HALF_SPACING  # mean half axis (B, K, P)
+        dist = torch.cdist(centres.flatten(0, 1), centres.flatten(0, 1)).unflatten(0, centres.shape[:2])
+        dist = dist + torch.diag(torch.full_like(dist[0, 0, :, 0], float("inf")))
+        gap = dist.amin(-1) / size
+        return {
+            "rgb_parts": torch.stack([by_part(parts), by_part(gaussians)], 1),
+            "part_stretch": mean(stretch, opacity),
+            "part_offset": mean(offset, opacity),
+            "part_gap": mean(gap, parts["opacity"].unflatten(2, (-1, SURFACE_SAMPLES))[..., 0]),
+        }

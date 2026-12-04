@@ -30,7 +30,11 @@ DIAGNOSTIC_KEYS = (
     "obj_recall",
     "n_duplicate",
     "fg_on_bg",
+    "part_stretch",
+    "part_offset",
+    "part_gap",
 )
+PART_KEYS = ("part_stretch", "part_offset", "part_gap")  # GSODModel.part_diagnostics
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
 SLOT_COLUMNS = (
@@ -117,6 +121,8 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "rgb": np_(rgb),
         "fg_rgb": np_(result["fg_rgb"].clamp(0, 1)),
         "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
+        "rgb_parts": np_(result["rgb_parts"].clamp(0, 1)) if "rgb_parts" in result else None,  # (2, V, 3, H, W)
+        **{key: float(result[key]) for key in PART_KEYS if key in result},
         "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
         "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
@@ -141,6 +147,7 @@ def scene_metrics(rec: dict, rows: list[dict]) -> dict[str, float]:
         out["psnr"] = psnr(float(np.mean((rec["rgb"][1:] - rec["target"][1:]) ** 2)))
         out["ssim"] = rec["ssim"]
         out["lpips"] = rec["lpips"]
+    out.update({key: rec[key] for key in PART_KEYS if key in rec})
     gt = rec["gt"]
     if gt is None:
         return out

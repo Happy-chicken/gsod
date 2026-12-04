@@ -109,6 +109,11 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
             (_rgb(rec["target"][v]), "input"),
             (_rgb(rec["rgb"][v]), "render"),
             *([(_rgb(rec["rgb_pre"][v]), "render before refine")] if rec.get("rgb_pre") is not None else []),
+            *(
+                [(_rgb(rec["rgb_parts"][0, v]), "parts by index"), (_rgb(rec["rgb_parts"][1, v]), "Gaussians by part")]
+                if rec.get("rgb_parts") is not None
+                else []
+            ),
             (foreground, "foreground"),
             (_rgb(rec["bg_rgb"][v]), "background"),
         ]
