@@ -4,7 +4,10 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_parents), each with the same weight as the final one (DETR's aux losses)
         + OVERLAP * the parts' overlap (block level) + ENTER * the Gaussians inside other parts
-          (point level) + PARSIMONY * mean sqrt(part opacity), PartGS's
+          (point level), PartGS's
+        + PARSIMONY * mean sqrt(part opacity) (PartGS's), from late_start of training on: until
+          the objects are drawn, nothing holds a part opaque, and near 0 sqrt pushes harder than
+          the render pulls
         + box * mean object box half size + opacity * binary entropy of the object opacities,
           both from late_start of training on
 """
@@ -85,8 +88,9 @@ class GSODLoss(nn.Module):
         if "overlap" in outputs:  # (B, K-1) each
             terms["overlap"], weights["overlap"] = outputs["overlap"].mean(), OVERLAP
             terms["enter"], weights["enter"] = outputs["enter"].mean(), ENTER
-            terms["parsimony"], weights["parsimony"] = outputs["parsimony"].mean(), PARSIMONY
         if progress >= cfg.late_start:  # late terms, once objects exist
+            if "parsimony" in outputs:  # as few parts as the render needs
+                terms["parsimony"], weights["parsimony"] = outputs["parsimony"].mean(), PARSIMONY
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
