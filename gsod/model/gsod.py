@@ -3,10 +3,10 @@ batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
     decode_objects            object slot -> box on the floor at its anchor -> a closed
-                              surface in it (a deformed sphere) -> a Gaussian per vertex,
+                              surface in it (a deformed sphere) -> a Gaussian per face,
                               fainter as its attention shrinks, in stages: the sketch (slot
-                              alone), the parents (reading view 0), the children (the mesh
-                              subdivided once, refined at point level)
+                              alone), the parents (reading view 0), the children (each face
+                              in 4, refined at point level)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses

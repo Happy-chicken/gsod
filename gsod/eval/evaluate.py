@@ -8,7 +8,7 @@ Metrics (nan without GT masks), averaged per scene:
             n_duplicate        objects split over slots
             fg_on_bg           GT background drawn by object slots
             surface_offset     the final Gaussians' distance from the surface along its normal
-                               (units of their sigma, at most 1; slots weighted by presence)
+                               (units of their face's size, at most 1; slots weighted by presence)
 
 Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 """
