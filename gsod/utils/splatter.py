@@ -45,6 +45,8 @@ def splat(
     viewmats = torch.linalg.inv(cam2world.double()).float().contiguous()
     Ks = intrinsics.to(device=device, dtype=torch.float32).expand(*viewmats.shape[:-2], 3, 3).clone()
     Ks[..., :2, 2] += 0.5  # gsplat's pixel centres at +0.5, the dataset's at integers
+    if sh_degree is None:  # rasterization_2dgs takes plain colours per view only: (..., V, N, D)
+        colors = colors[..., None, :, :].expand(*viewmats.shape[:-2], *colors.shape[-2:]).contiguous()
 
     rendered, alpha, normal, *_ = rasterization_2dgs(
         means=mu,
