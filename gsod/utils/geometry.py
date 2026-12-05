@@ -12,6 +12,7 @@ import math
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 
 # Cameras: K, pixels <-> rays.
 
@@ -34,6 +35,24 @@ def project(points: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
     """Camera-frame points (..., N, 3), K (..., 3, 3) -> pixels (..., N, 2)."""
     p = points @ intrinsics.to(points.dtype).mT
     return p[..., :2] / p[..., 2:].clamp_min(1e-4)
+
+
+def depth_normals(depth: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
+    """Depth maps along the optical axis (..., 1, H, W), cam2world (..., 4, 4), K (..., 3, 3) -> world
+    normals (..., 3, H, W) of the surface they trace, facing the camera: the cross product of the
+    back-projected pixels' central differences; 0 on the image border."""
+    h, w = depth.shape[-2:]
+    v, u = torch.meshgrid(
+        torch.arange(h, device=depth.device), torch.arange(w, device=depth.device), indexing="ij"
+    )
+    uv = torch.stack([u, v], -1).flatten(0, 1).to(depth)  # (H*W, 2)
+    points = camera_directions(uv, intrinsics) * depth.flatten(-3)[..., None]  # (..., H*W, 3) camera frame
+    points = points.unflatten(-2, (h, w))
+    dx = points[..., 1:-1, 2:, :] - points[..., 1:-1, :-2, :]
+    dy = points[..., 2:, 1:-1, :] - points[..., :-2, 1:-1, :]
+    normal = F.normalize(torch.cross(dy, dx, dim=-1), dim=-1)  # x right, y down: dy x dx is towards the camera
+    normal = normal @ cam2world[..., None, :3, :3].to(depth).mT
+    return F.pad(normal.movedim(-1, -3), (1, 1, 1, 1))
 
 
 def view0_pixels(points: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
