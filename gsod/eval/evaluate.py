@@ -7,8 +7,6 @@ Metrics (nan without GT masks), averaged per scene:
             obj_recall         GT objects with an owning slot
             n_duplicate        objects split over slots
             fg_on_bg           GT background drawn by object slots
-            patch_share_min    smallest patch's share of its object's surface (1 / P: even)
-            patch_folded       grid points whose normal turns against their patch's mean one
 
 Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 """
@@ -32,8 +30,6 @@ DIAGNOSTIC_KEYS = (
     "obj_recall",
     "n_duplicate",
     "fg_on_bg",
-    "patch_share_min",
-    "patch_folded",
 )
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
@@ -123,8 +119,6 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
         "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
         **{key: np_(result[key]) if key in result else None for key in ("depth", "normal", "depth_normal")},
-        "patch_idx": result["patch_idx"].cpu().numpy() if "patch_idx" in result else None,  # (V, H, W)
-        **{key: float(result[key]) if key in result else NAN for key in ("patch_share_min", "patch_folded")},
         "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
         "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
@@ -148,7 +142,6 @@ def scene_metrics(rec: dict, rows: list[dict]) -> dict[str, float]:
         out["psnr"] = psnr(float(np.mean((rec["rgb"][1:] - rec["target"][1:]) ** 2)))
         out["ssim"] = rec["ssim"]
         out["lpips"] = rec["lpips"]
-    out["patch_share_min"], out["patch_folded"] = rec["patch_share_min"], rec["patch_folded"]
     gt = rec["gt"]
     if gt is None:
         return out

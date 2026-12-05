@@ -138,8 +138,6 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
                 (_normal(rec["normal"][v]), "Gaussian normals"),
                 (_normal(rec["depth_normal"][v]), "depth normals"),
             ]
-        if rec.get("patch_idx") is not None:  # patch k the same colour in every object
-            out.setdefault("geometry", []).append((colorize(rec["patch_idx"][v]), "Gaussians by patch"))
         return out
 
     out = {"view0": view(0)}

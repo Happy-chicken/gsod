@@ -2,10 +2,11 @@
 batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
-    decode_objects            object slot -> box on the floor at its anchor -> surface
-                              patches in it -> Gaussians on them, fainter as its attention
-                              shrinks, in stages: the sketch (slot alone), the parents
-                              (reading view 0), the children (SPLIT times as dense a grid)
+    decode_objects            object slot -> box on the floor at its anchor -> a closed
+                              surface in it (a deformed sphere) -> a Gaussian per face,
+                              fainter as its attention shrinks, in stages: the sketch (slot
+                              alone), the parents (reading view 0), the children (each face
+                              in 4, refined at point level)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
@@ -15,8 +16,6 @@ background.
 """
 
 from __future__ import annotations
-
-import math
 
 import torch
 import torch.nn.functional as F
@@ -56,8 +55,8 @@ class GSODModel(nn.Module):
         focal_ratio: tuple[float, float],
         near: float,
     ):
-        """num_slots: K, the background slot included; gaussians_per_slot: parents per slot, on the
-        patches' grids (SPLIT times as many Gaussians in the end)."""
+        """num_slots: K, the background slot included; gaussians_per_slot: unused (the object
+        decoder's meshes set the counts), kept for older runs' configs."""
         super().__init__()
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
@@ -184,7 +183,6 @@ class GSODModel(nn.Module):
         out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
         if not self.training:
             out.update(self.geometry(self.merge(to_world(objects, frame), floor), cam2world, intrinsics))
-            out.update(self.patch_diagnostics(objects, floor, frame, cam2world, intrinsics, box["presence"]))
         return out
 
     @torch.no_grad()
@@ -212,40 +210,3 @@ class GSODModel(nn.Module):
             "depth_normal": depth_normals(depth, cam2world, intrinsics.to(depth)),
         }
 
-    @torch.no_grad()
-    def patch_diagnostics(
-        self,
-        objects: dict[str, torch.Tensor],
-        floor: dict[str, torch.Tensor],
-        frame: SceneFrame,
-        cam2world: torch.Tensor,
-        intrinsics: torch.Tensor,
-        presence: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """Eval only. The final object Gaussians (B, K-1, G, ...) on the patches' n x n grids, scene
-        frame; world floor -> "patch_idx" (B, V, H, W): the patch drawing each pixel, 1..P, the same
-        index in every object (0: the floor, nothing); per scene, object slots weighted by presence
-        (B, K-1): "patch_share_min", the smallest patch's share of its object's surface area, and
-        "patch_folded", the share of grid points whose normal turns against their patch's mean one."""
-        b, k, g = objects["mu"].shape[:3]
-        n_patches = self.obj_decoder.queries.shape[0]
-        n = math.isqrt(g // n_patches)
-        ids = torch.arange(g, device=objects["mu"].device) // (n * n)
-        onehot = F.one_hot(ids, n_patches).float().repeat(k, 1)
-        feats = torch.cat([onehot, onehot.new_zeros(floor["mu"].shape[1], n_patches)]).expand(b, -1, -1)
-        every = self.merge(to_world(objects, frame), floor)
-        drawn = splat(every, cam2world, self.image_size, intrinsics, self.near, features=feats)["features"]
-        patch_idx = torch.where(drawn.sum(2) > 0.5, drawn.argmax(2) + 1, 0)
-
-        mu = objects["mu"].view(b, k, n_patches, n, n, 3)
-        t_u, t_v = torch.gradient(mu, dim=(-4, -3))
-        cross = torch.cross(t_u, t_v, dim=-1)  # area-weighted normals
-        area = cross.norm(dim=-1).sum((-2, -1))  # (B, K-1, P)
-        share_min = (area / area.sum(-1, keepdim=True).clamp_min(1e-12)).amin(-1)
-        mean_normal = cross.sum((-3, -2), keepdim=True)
-        folded = ((cross * mean_normal).sum(-1) < 0).float().mean((-3, -2, -1))
-
-        def weighted(x: torch.Tensor) -> torch.Tensor:  # (B, K-1) -> (B,)
-            return (presence * x).sum(-1) / presence.sum(-1).clamp_min(1e-6)
-
-        return {"patch_idx": patch_idx, "patch_share_min": weighted(share_min), "patch_folded": weighted(folded)}

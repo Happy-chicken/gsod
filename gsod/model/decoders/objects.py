@@ -1,4 +1,4 @@
-"""Object decoder: slot -> a box standing on the floor -> patches in it -> Gaussians on them.
+"""Object decoder: slot -> a box standing on the floor -> a closed surface in it -> Gaussians on it.
 
 1. anchor_init  each view-0 token's ray (pixel back-projected with the
                 camera) meets the floor z = 0; their attention-weighted mean
@@ -7,26 +7,31 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. patches      each slot's P surface patches (AtlasNet's): a shared MLP (PatchHead) takes a patch
-                token and a point (u, v) of the patch to box coordinates p before tanh, inside the
-                box. They start on the sides and the top of a box within it (p = +-1).
-4. Gaussians    2DGS discs at an n x n grid of (u, v) on each patch: their centres the surface's
-                points; their axes along the grid, one spacing each (grid_gaussians): the geometry
-                is the patches' alone. Their opacity, colour and SH: an MLP (AppearanceHead) of each
-                Gaussian's own feature.
-5. Stages       the sketch: patch tokens from the slot alone (learned queries modulated by it).
-                The parents: a RefineLayer (each patch's points read their own slot's pixels in
-                view 0 around them, averaged into its token; then self-attention among the patches,
-                FFN); the patches' shape refined by a residual on p, each Gaussian's appearance from
-                its own read. The split: the same surface on a grid SPLIT times as dense. The
-                children: refined again; colour from view 0's pixels.
+3. surface      a sphere deformed inside the box (Unicorn's template): an icosphere's vertices in box
+                coordinates p before tanh, the unit sphere at first. Closed, and opaque until the
+                children (opacity = presence): it fills its silhouette in every view, no billboard.
+4. Gaussians    one per face (Mesh.frames): at its centre, its axes the face's (an edge, the normal),
+                its size sigma the face's (a pixel + half its mean edge) times exp(log-scales of its
+                appearance): not flat.
+5. Stages       each one a geometry decoder (the surface) and an appearance decoder (LookHead: the
+                Gaussians' log-scales, colour, SH), residuals on the previous stage's.
+                The sketch, from the slot alone: ShapeField (Unicorn's deformation field: slot and
+                sphere direction -> a 3D offset); one token per face (slot + its direction), colour the
+                slot's + a residual, no SH.
+                The parents, reading view 0: a RefineLayer on vertex tokens (PixelLifter around each
+                vertex, self-attention among them, FFN); each vertex moves along its normal, at most
+                its edge length; each face's appearance from its vertices' tokens.
+                The split: the same surface subdivided once (each face in 4): the sketch's field at the
+                new vertices, the parents' moves averaged from their two parents.
+                The children, one Gaussian per fine face, its token its parent face's + its direction:
+                a PointLayer (PixelLifter, FFN; no self-attention); off the surface by at most one
+                sigma and turned (PointHead), its opacity learned (holes), colour from view 0's pixel
+                under it. Only they may leave the surface.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
-Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussian scale: one grid
-spacing (in-plane) and one view-0 pixel (across; the renderer ignores it, the lifter reads within it).
-Opacity = sigmoid(raw) x presence (attention area / AREA_FULL, at most 1, no gradient):
-the attention decides whether a slot shows.
+Box sizes and shifts unbounded; BOX_INIT only sets where they start. Opacity x presence (attention
+area / AREA_FULL, at most 1, no gradient): the attention decides whether a slot shows.
 """
 
 from __future__ import annotations
@@ -40,21 +45,34 @@ from torch import nn
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
 from gsod.model.decoders.lifter import PixelLifter, pixel_colours
-from gsod.utils.geometry import SceneFrame, camera_directions, pixel_size, quat_from_matrix
+from gsod.utils.geometry import (
+    SceneFrame,
+    camera_directions,
+    icosphere,
+    mesh_edges,
+    pixel_size,
+    quat_from_matrix,
+    quat_mul,
+    quat_rotate,
+    subdivide,
+)
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Children per parent in the split: points per coarse grid cell (a square).
-SPLIT = 4
-# Each patch's grid of Gaussians: PATCH_GRID x PATCH_GRID (u, v) points (the parents').
-PATCH_GRID = 4
+# The sketch's and the parents' icosphere: 162 vertices, 320 faces. The children's: one level finer
+# (642, 1280), each face split in 4.
+COARSE_LEVEL = 2
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
-# Spread of the learned patch queries.
-QUERY_STD = 2.0
 # Transformer heads; RegionHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
+# A face's appearance (LookHead): log-scales (3), colour residual (3), SH degree 1 (9); the children's
+# opacity after them.
+LOOK = 15
+SH1 = slice(6, 15)
+# The identity rotation, wxyz.
+IDENTITY = (1.0, 0.0, 0.0, 0.0)
 
 
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
@@ -124,23 +142,6 @@ class RegionHead(nn.Module):
         return anchor, extent
 
 
-def uv_grid(n: int, device: torch.device) -> torch.Tensor:
-    """(n * n, 2) points (u, v) at the cell centres of an n x n grid on [0, 1]^2, u-major."""
-    c = (torch.arange(n, device=device, dtype=torch.float32) + 0.5) / n
-    u, v = torch.meshgrid(c, c, indexing="ij")
-    return torch.stack([u, v], -1).reshape(-1, 2)
-
-
-def patch_faces() -> torch.Tensor:
-    """Where the N_PATCHES patches start (N_PATCHES, 3, 3): each one's origin and its u, v spans,
-    box coordinates before tanh; point (u, v) at origin + u span_u + v span_v. The box p in
-    [-1, 1]^3: its 4 sides whole, its top in 2 x 2; not its bottom (on the floor, never seen)."""
-    x, y, z = torch.eye(3)
-    sides = [(s * x - y - z, 2 * y, 2 * z) for s in (-1, 1)] + [(s * y - x - z, 2 * x, 2 * z) for s in (-1, 1)]
-    top = [(z + (a - 1) * x + (b - 1) * y, x, y) for a in (0, 1) for b in (0, 1)]
-    return torch.stack([torch.stack(face) for face in sides + top])
-
-
 def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
     """Box coordinates before tanh (B*K, N, 3) -> centres (B*K, N, 3), inside the box."""
     t = torch.tanh(p)  # position in the box, [-1, 1]^3
@@ -156,64 +157,81 @@ def _length(x: torch.Tensor) -> torch.Tensor:
     return (x.square().sum(-1, keepdim=True) + 1e-12).sqrt()
 
 
-def grid_gaussians(mu: torch.Tensor, axes: torch.Tensor, pixel: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Patch grid points (B*K, P, n, n, 3) (u, v), each patch's start directions of u, v (P, 2, 3),
-    one view-0 pixel at each point (B*K, P, n, n, 1) -> a disc's "scale" (.., 3) and "quat" (.., 4) at
-    each point: in-plane axes along the grid, one spacing each (central differences, one-sided at
-    the edges); the third, across it, one pixel. The tangents get a pixel along the start directions,
-    so the frame never degenerates."""
-    t_u, t_v = torch.gradient(mu, dim=(-4, -3))
-    t_u = t_u + pixel * axes[:, None, None, 0]
-    t_v = t_v + pixel * axes[:, None, None, 1]
-    len_u, len_v = _length(t_u), _length(t_v)
-    e_u = t_u / len_u
-    normal = torch.cross(t_u, t_v, dim=-1)
-    normal = normal / _length(normal)
-    rot = torch.stack([e_u, torch.cross(normal, e_u, dim=-1), normal], -1)  # columns: the disc's axes
-    return torch.cat([len_u, len_v, pixel], -1), quat_from_matrix(rot)
 
 
-class PatchHead(nn.Module):
-    """Geometry: a patch token and points (u, v) of the patch -> where they are, box coordinates
-    before tanh (to add to the previous stage's, or to the patch's start; zero at first)."""
+def zero_last(net: nn.Sequential) -> nn.Sequential:
+    """net, its last layer zero: its output 0 at first."""
+    with torch.no_grad():
+        net[-1].weight.zero_()
+        net[-1].bias.zero_()
+    return net
 
-    def __init__(self, d_model: int):
+
+class Mesh(nn.Module):
+    """A closed triangle mesh (genus 0) of fixed connectivity, its vertices given by their
+    directions on the unit sphere (its template): buffers only."""
+
+    def __init__(self, dirs: torch.Tensor, faces: torch.Tensor):
         super().__init__()
-        self.mlp = mlp(d_model + 2, d_model, 3)
-        with torch.no_grad():
-            self.mlp[-1].weight.zero_()
-            self.mlp[-1].bias.zero_()
+        edges = mesh_edges(faces)
+        assert dirs.shape[0] - edges.shape[0] + faces.shape[0] == 2, "not a closed genus-0 mesh"
+        degree = torch.zeros(dirs.shape[0]).index_add(0, edges.flatten(), torch.ones(edges.numel()))
+        x = dirs[faces]
+        self.register_buffer("dirs", dirs, persistent=False)  # (V, 3)
+        self.register_buffer("faces", faces, persistent=False)  # (F, 3)
+        self.register_buffer("edges", edges, persistent=False)  # (E, 2)
+        self.register_buffer("degree", degree[:, None], persistent=False)  # (V, 1)
+        self.register_buffer("face_dirs", F.normalize(x.mean(1), dim=-1), persistent=False)  # (F, 3)
+        self.register_buffer("face_edge", F.normalize(x[:, 1] - x[:, 0], dim=-1), persistent=False)  # (F, 3)
 
-    def forward(self, token: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
-        """token (B*K, P, d), uv (M, 2) -> (B*K, P, M, 3)."""
-        lead = (*token.shape[:2], uv.shape[0])
-        return self.mlp(torch.cat([token[:, :, None].expand(*lead, -1), uv.expand(*lead, -1)], -1))
+    def vertex_normals(self, x: torch.Tensor) -> torch.Tensor:
+        """Vertices (B*K, V, 3) -> unit normals (B*K, V, 3), their faces' area-weighted."""
+        corners = x[:, self.faces]
+        cross = torch.cross(corners[:, :, 1] - corners[:, :, 0], corners[:, :, 2] - corners[:, :, 0], dim=-1)
+        summed = torch.zeros_like(x).index_add(1, self.faces.flatten(), cross.repeat_interleave(3, 1))
+        return summed / _length(summed)
+
+    def spacing(self, x: torch.Tensor) -> torch.Tensor:
+        """Vertices (B*K, V, 3) -> the mean length of the edges at each (B*K, V, 1)."""
+        length = _length(x[:, self.edges[:, 0]] - x[:, self.edges[:, 1]])  # (B*K, E, 1)
+        total = torch.zeros_like(x[..., :1]).index_add(1, self.edges.flatten(), length.repeat_interleave(2, 1))
+        return total / self.degree
+
+    def frames(self, verts: torch.Tensor, pixel: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Scene-frame vertices (B*K, V, 3), one view-0 pixel at each face's centre (B*K, F, 1) -> per
+        face (B*K, F, ...): "mu" its centre, "quat" its axes (its first edge, the normal last),
+        "sigma" (.., 1) a pixel + half its mean edge. A pixel along the template's normal and edge
+        keeps the axes finite when a face degenerates."""
+        x = verts[:, self.faces]  # (B*K, F, 3, 3)
+        e01, e12, e20 = x[:, :, 1] - x[:, :, 0], x[:, :, 2] - x[:, :, 1], x[:, :, 0] - x[:, :, 2]
+        normal = torch.cross(e01, -e20, dim=-1) + pixel * self.face_dirs
+        normal = normal / _length(normal)
+        tangent = e01 + pixel * self.face_edge
+        tangent = tangent - (tangent * normal).sum(-1, keepdim=True) * normal
+        tangent = tangent / _length(tangent)
+        rot = torch.stack([tangent, torch.cross(normal, tangent, dim=-1), normal], -1)  # columns: the axes
+        mean_edge = (_length(e01) + _length(e12) + _length(e20)) / 3.0
+        return {"mu": x.mean(2), "quat": quat_from_matrix(rot), "sigma": pixel + 0.5 * mean_edge}
 
 
-class AppearanceHead(nn.Module):
-    """Appearance: a Gaussian's feature -> its opacity, colour (a base + a residual) and SH."""
+class ShapeField(nn.Module):
+    """The sketch's geometry (Unicorn's deformation field): the slot and sphere directions -> 3D
+    offsets in box coordinates before tanh, zero at first (the sphere). Directions in raw, no Fourier
+    features: a smooth surface."""
 
-    def __init__(self, d_model: int):
+    def __init__(self, z_dim: int, d: int):
         super().__init__()
-        self.mlp = mlp(d_model, d_model, 13)
-        with torch.no_grad():
-            out = self.mlp[-1]
-            out.weight.mul_(0.1)
-            out.weight[4:].zero_()  # view-independent at first
-            out.bias.zero_()
+        self.from_dir = nn.Linear(3, d)
+        self.from_slot = nn.Linear(z_dim, d)
+        self.mlp = zero_last(mlp(d, d, 3))
 
-    def forward(self, h: torch.Tensor, base: torch.Tensor, presence: torch.Tensor) -> dict[str, torch.Tensor]:
-        """h (B*K, G, d), base colours (B*K, G or 1, 3), presence (B*K,) -> "opacity", "rgb", "sh1"."""
-        raw = self.mlp(h)
-        return {
-            "opacity": torch.sigmoid(raw[..., 0]) * presence[:, None],
-            "rgb": shift_colour(base, raw[..., 1:4]),
-            "sh1": raw[..., 4:13].unflatten(-1, (3, 3)),
-        }
+    def forward(self, slots: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
+        """slots (B*K, C), dirs (V, 3) -> (B*K, V, 3)."""
+        return self.mlp(torch.relu(self.from_dir(dirs) + self.from_slot(slots)[:, None]))
 
 
 class TransformerLayer(nn.Module):
-    """Self-attention among a slot's patches (pos, if given, added to its queries and keys:
+    """Self-attention among a slot's vertices (pos, if given, added to its queries and keys:
     DAB-DETR's positional queries), FFN; pre-norm."""
 
     def __init__(self, d_model: int, n_heads: int):
@@ -231,51 +249,54 @@ class TransformerLayer(nn.Module):
         return x + self.mlp(self.norm_mlp(x))
 
 
-class SketchLayer(nn.Module):
-    """The learned patch queries, modulated by the slot (adaLN, the slot's only way in: shift and
-    scale of the queries' norm, zero at first) -> the patch tokens."""
-
-    def __init__(self, z_dim: int, d: int):
-        super().__init__()
-        self.norm = nn.LayerNorm(d, elementwise_affine=False)
-        self.modulation = nn.Linear(z_dim, 2 * d)
-        nn.init.zeros_(self.modulation.weight)
-        nn.init.zeros_(self.modulation.bias)
-
-    def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
-        """Learned queries (P, d), slots (K, C) -> (K, P, d)."""
-        shift, scale = self.modulation(slot)[:, None].chunk(2, -1)
-        return self.norm(queries) * (1 + scale) + shift
-
-
 class RefineLayer(nn.Module):
-    """Patch tokens + what their points read of their own slot in view 0 (PixelLifter, averaged over
-    the patch) -> a TransformerLayer whose self-attention knows where each patch is (its points' mean
-    box coordinates, its size against the box); and each point's read, for its appearance."""
+    """Vertex tokens + what each reads of its own slot in view 0 (PixelLifter around the vertex, within
+    half its edges) -> a TransformerLayer among the vertices, its self-attention knowing where each is
+    (tanh(p), its edges against the box)."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # mean tanh(p) (3), log((std + pixel) / box half size) (3)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log((mean edge + pixel) / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
 
     def forward(
-        self, token: torch.Tensor, h: torch.Tensor, p: torch.Tensor, gaussians: dict, state: dict, view: dict
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Patch tokens (B*K, P, d); their points' features h (B*K, P, M, d), box coordinates before
-        tanh p (B*K, P, M, 3), and Gaussians "mu", "scale", "quat" (B, K, P*M, ...); view 0's
-        {"image", "features", "attn", "frame"} -> tokens (B*K, P, d), each point's read (B*K, P, M, d)."""
-        n_patches, m = p.shape[1:3]
-        read = self.lifter(h.flatten(1, 2), gaussians, **view).unflatten(1, (n_patches, m))
-        mu = gaussians["mu"].flatten(0, 1).unflatten(1, (n_patches, m)).detach()
-        pixel = gaussians["scale"].flatten(0, 1)[..., 2].unflatten(1, (n_patches, m)).mean(2, keepdim=True)
-        size = ((mu.std(2) + pixel.detach()) / state["extent"][:, None]).log()
-        pos = self.pos_embed(torch.cat([torch.tanh(p.detach()).mean(2), size], -1))
-        return self.layer(token + read.mean(2), pos), read
+        self, token: torch.Tensor, p: torch.Tensor, verts: torch.Tensor, mesh: Mesh, state: dict, view: dict
+    ) -> torch.Tensor:
+        """Vertex tokens (B*K, V, d), their box coordinates before tanh p and scene positions verts
+        (B*K, V, 3); view 0's {"image", "features", "attn", "frame"} -> (B*K, V, d)."""
+        verts = verts.detach()
+        pixel = pixel_size(verts.unflatten(0, state["shape"]).flatten(1, 2), view["frame"]).view_as(verts[..., :1])
+        spacing = mesh.spacing(verts)
+        around = {
+            "mu": verts,
+            "scale": (0.5 * spacing + pixel).expand_as(verts),
+            "quat": verts.new_tensor(IDENTITY).expand(*verts.shape[:-1], 4),
+        }
+        read = self.lifter(token, {name: x.unflatten(0, state["shape"]) for name, x in around.items()}, **view)
+        size = ((spacing + pixel) / state["extent"][:, None]).log()
+        pos = self.pos_embed(torch.cat([torch.tanh(p.detach()), size], -1))
+        return self.layer(token + read, pos)
+
+
+class PointLayer(nn.Module):
+    """Face tokens + what each reads of its own slot in view 0 around its Gaussian (PixelLifter) -> FFN;
+    no self-attention: the point-level refine is local (and there are many)."""
+
+    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
+        super().__init__()
+        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
+        self.norm = nn.LayerNorm(d)
+        self.mlp = mlp(d, 2 * d, d, act=nn.GELU)
+
+    def forward(self, token: torch.Tensor, gaussians: dict, view: dict) -> torch.Tensor:
+        """Face tokens (B*K, F, d), their Gaussians "mu", "scale", "quat" (B, K, F, ...) -> (B*K, F, d)."""
+        x = token + self.lifter(token, gaussians, **view)
+        return x + self.mlp(self.norm(x))
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> patches -> Gaussians on them, scene frame."""
+    """Object slots -> a closed surface in a box -> Gaussians on it, scene frame."""
 
     def __init__(
         self,
@@ -284,25 +305,26 @@ class ObjectDecoder(nn.Module):
         hidden_dim: int,
         image_size: tuple[int, int],
     ):
+        """gaussians_per_slot: unused, the meshes set the counts (kept for older runs' configs)."""
         super().__init__()
         self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
-        n_patches = int(gaussians_per_slot) // PATCH_GRID**2
-        assert n_patches * PATCH_GRID**2 == gaussians_per_slot, "gaussians_per_slot: patches x PATCH_GRID^2"
-        faces = patch_faces()
-        assert n_patches == faces.shape[0], f"the patch layout is for {faces.shape[0]} patches"
-        self.register_buffer("faces", faces, persistent=False)
-        self.register_buffer("axes", F.normalize(faces[:, 1:], dim=-1), persistent=False)
-        self.queries = nn.Parameter(torch.randn(n_patches, d) * QUERY_STD)
-        self.uv_embed = nn.Linear(2, d)
+        dirs, faces = icosphere(COARSE_LEVEL)
+        fine_dirs, fine_faces, split_verts = subdivide(dirs, faces)
+        self.coarse, self.fine = Mesh(dirs, faces), Mesh(fine_dirs, fine_faces)
+        # The split: each fine vertex's two coarse parents, each fine face's coarse one.
+        self.register_buffer("split_verts", split_verts, persistent=False)
+        self.register_buffer("split_faces", torch.arange(faces.shape[0]).repeat(4), persistent=False)
         self.region = RegionHead(z_dim)
-        self.sketch_layer = SketchLayer(z_dim, d)
-        self.sketch_shape, self.sketch_look = PatchHead(d), AppearanceHead(d)
+        self.slot_embed = nn.Linear(z_dim, d)
+        self.dir_embed = mlp(3, d, d)
+        self.sketch_shape, self.sketch_look = ShapeField(z_dim, d), zero_last(mlp(d, d, 6))  # no SH
         self.parent_layer = RefineLayer(z_dim, d, image_size)
-        self.parent_shape, self.parent_look = PatchHead(d), AppearanceHead(d)
-        self.child_layer = RefineLayer(z_dim, d, image_size)
-        self.child_shape, self.child_look = PatchHead(d), AppearanceHead(d)
+        self.parent_shape, self.parent_look = zero_last(mlp(d, d, 1)), zero_last(mlp(d, d, LOOK))
+        self.child_layer = PointLayer(z_dim, d, image_size)
+        # PointHead: offset from the face (3, units of sigma, its axes), a rotation residual (4).
+        self.child_point, self.child_look = zero_last(mlp(d, d, 7)), zero_last(mlp(d, d, LOOK + 1))
 
     def forward(
         self,
@@ -327,7 +349,7 @@ class ObjectDecoder(nn.Module):
         state = {
             "anchor": anchor,
             "extent": extent,
-            "colour": colour,
+            "colour": colour[:, None],
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
         }
@@ -335,69 +357,64 @@ class ObjectDecoder(nn.Module):
         box["extent"] = extent.unflatten(0, (b, n_slots))
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
-        coarse = uv_grid(PATCH_GRID, slots.device)
-        fine = uv_grid(PATCH_GRID * math.isqrt(SPLIT), slots.device)  # SPLIT points per coarse cell
+        z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
+        coarse, fine = self.coarse, self.fine
 
-        # The sketch: patches from the slot alone.
-        t0 = self.sketch_layer(self.queries, slots)  # (B*K, P, d)
+        # The sketch: the sphere deformed by the slot alone; its faces' appearance from the slot too.
+        p0 = coarse.dirs + self.sketch_shape(slots, coarse.dirs)  # (B*K, V, 3)
+        verts0, faces0 = self.surface(p0, coarse, state, frame)
+        h0 = z + self.dir_embed(coarse.face_dirs)  # (B*K, F, d)
+        look0 = F.pad(self.sketch_look(h0), (0, LOOK - 6))  # SH 0
+        sketch = self.dress(faces0, look0, state["colour"], state)
 
-        def sketch_surface(uv: torch.Tensor) -> torch.Tensor:  # the sketch's p at any (u, v)
-            return self.start(uv) + self.sketch_shape(t0, uv)
+        # The parents: the vertices read view 0 and move along their normals; the faces' appearance.
+        q = self.parent_layer(z + self.dir_embed(coarse.dirs), p0, verts0, coarse, state, view)
+        p = p0.detach()
+        step = torch.tanh(self.parent_shape(q)) * coarse.spacing(p) * coarse.vertex_normals(p)
+        _, faces1 = self.surface(p0 + step, coarse, state, frame)
+        h1 = h0 + q[:, coarse.faces].mean(2)
+        look1 = look0 + self.parent_look(h1)
+        parents = self.dress(faces1, look1, state["colour"], state)
 
-        p = sketch_surface(coarse)
-        h = t0[:, :, None] + self.uv_embed(coarse)
-        sketch = self.geometry(p, state, frame)
-        sketch.update(self.appearance(self.sketch_look, h, sketch, state, frame))
+        # The split: the same surface, each face in 4.
+        p2 = fine.dirs + self.sketch_shape(slots, fine.dirs) + step[:, self.split_verts].mean(2)
+        _, faces2 = self.surface(p2, fine, state, frame)
+        h2 = h1[:, self.split_faces] + self.dir_embed(fine.face_dirs)
+        look2 = look1[:, self.split_faces]
+        look2 = torch.cat([look2[..., :3], torch.zeros_like(look2[..., 3:6]), look2[..., 6:]], -1)  # colour: pixels'
 
-        # The parents: the patches' shape refined, reading view 0; their Gaussians' appearance.
-        t1, read = self.parent_layer(t0, h, p, sketch, state, view)
-        p = p + self.parent_shape(t1, coarse)
-        parents = self.geometry(p, state, frame)
-        h = t1[:, :, None] + self.uv_embed(coarse) + read
-        parents.update(self.appearance(self.parent_look, h, parents, state, frame))
+        # The children: each face's Gaussian refined at point level, reading view 0 around it.
+        at = {"mu": faces2["mu"], "scale": faces2["sigma"] * look2[..., :3].exp(), "quat": faces2["quat"]}
+        t = self.child_layer(h2, {name: x.unflatten(0, state["shape"]) for name, x in at.items()}, view)
+        point, look = self.child_point(t), self.child_look(t)
+        mu = faces2["mu"] + quat_rotate(faces2["quat"], faces2["sigma"] * torch.tanh(point[..., :3]))
+        turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
+        moved = {"mu": mu, "quat": quat_mul(faces2["quat"], turn), "sigma": faces2["sigma"]}
+        base = pixel_colours(mu.unflatten(0, state["shape"]).flatten(1, 2), image, frame).reshape(mu.shape)
+        children = self.dress(moved, look2 + look[..., :LOOK], base, state)
+        children["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
 
-        # The split: the same surface on the fine grid; the children: refined again.
-        p = sketch_surface(fine) + self.parent_shape(t1, fine)
-        at = self.geometry(p, state, frame)
-        h = t1[:, :, None] + self.uv_embed(fine)
-        t2, read = self.child_layer(t1, h, p, at, state, view)
-        p = p + self.child_shape(t2, fine)
-        children = self.geometry(p, state, frame)
-        h = t2[:, :, None] + self.uv_embed(fine) + read
-        children.update(self.appearance(self.child_look, h, children, state, frame, image))
-        return [sketch, parents, children], box
-
-    def start(self, uv: torch.Tensor) -> torch.Tensor:
-        """uv (M, 2) -> the patches' points on the start box (P, M, 3), box coordinates before tanh."""
-        f = self.faces[:, None]  # (P, 1, 3, 3)
-        return f[..., 0, :] + uv[:, :1] * f[..., 1, :] + uv[:, 1:] * f[..., 2, :]
-
-    def geometry(self, p: torch.Tensor, state: dict, frame: SceneFrame) -> dict[str, torch.Tensor]:
-        """Box coordinates before tanh of the patches' n x n grid points (B*K, P, n*n, 3) -> their
-        "mu", "scale", "quat" (B, K, P*n*n, ...), discs on the surface."""
-        bk, n_patches, m = p.shape[:3]
-        n = math.isqrt(m)
-        mu = box_position(p.flatten(1, 2), state)  # (B*K, G, 3)
-        pixel = pixel_size(mu.unflatten(0, state["shape"]).flatten(1, 2), frame).view(bk, n_patches, n, n, 1)
-        scale, quat = grid_gaussians(mu.view(bk, n_patches, n, n, 3), self.axes, pixel)
-        gaussians = {"mu": mu, "scale": scale.flatten(1, 3), "quat": quat.flatten(1, 3)}
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}
+        stages = [sketch, parents, children]
+        return [{name: x.unflatten(0, state["shape"]) for name, x in g.items()} for g in stages], box
 
     @staticmethod
-    def appearance(
-        head: AppearanceHead,
-        h: torch.Tensor,
-        gaussians: dict,
-        state: dict,
-        frame: SceneFrame,
-        image: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Features h (B*K, P, M, d) of the Gaussians (B, K, P*M, ...) -> their "opacity", "rgb",
-        "sh1" (B, K, P*M, ...); base colour the slot's, or with image view 0's pixel under each."""
-        if image is None:
-            base = state["colour"][:, None]
-        else:
-            mu = gaussians["mu"].flatten(1, 2)  # (B, K*G, 3)
-            base = pixel_colours(mu, image, frame).reshape(-1, gaussians["mu"].shape[2], 3)
-        look = head(h.flatten(1, 2), base, state["presence"])
-        return {name: value.unflatten(0, state["shape"]) for name, value in look.items()}
+    def surface(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
+        """Vertices in box coordinates before tanh (B*K, V, 3) -> in the scene (B*K, V, 3), inside the
+        box; their faces' Mesh.frames."""
+        verts = box_position(p, state)
+        centre = verts[:, mesh.faces].mean(2)
+        pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
+        return verts, mesh.frames(verts, pixel)
+
+    @staticmethod
+    def dress(faces: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
+        """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK), base colours
+        (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
+        return {
+            "mu": faces["mu"],
+            "scale": faces["sigma"] * look[..., :3].exp(),
+            "quat": faces["quat"],
+            "opacity": state["presence"][:, None].expand(look.shape[:2]),
+            "rgb": shift_colour(base, look[..., 3:6]),
+            "sh1": look[..., SH1].unflatten(-1, (3, 3)),
+        }
