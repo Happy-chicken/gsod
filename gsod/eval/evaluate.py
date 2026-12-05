@@ -117,7 +117,6 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "rgb": np_(rgb),
         "fg_rgb": np_(result["fg_rgb"].clamp(0, 1)),
         "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
-        "rgb_query": np_(result["rgb_query"].clamp(0, 1)) if "rgb_query" in result else None,  # (V, 3, H, W)
         "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
         "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
