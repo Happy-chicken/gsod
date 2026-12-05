@@ -2,10 +2,10 @@
 batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
-    decode_objects            object slot -> box on the floor at its anchor -> Gaussians in
-                              it, fainter as its attention shrinks, in stages: the sketch
-                              (slot alone), the parents (reading view 0), the children
-                              (SPLIT per parent)
+    decode_objects            object slot -> box on the floor at its anchor -> surface
+                              patches in it -> Gaussians on them, fainter as its attention
+                              shrinks, in stages: the sketch (slot alone), the parents
+                              (reading view 0), the children (SPLIT times as dense a grid)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
@@ -46,8 +46,8 @@ class GSODModel(nn.Module):
         focal_ratio: tuple[float, float],
         near: float,
     ):
-        """num_slots: K, the background slot included; gaussians_per_slot: parents per slot
-        (SPLIT times as many Gaussians in the end)."""
+        """num_slots: K, the background slot included; gaussians_per_slot: parents per slot, on the
+        patches' grids (SPLIT times as many Gaussians in the end)."""
         super().__init__()
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
