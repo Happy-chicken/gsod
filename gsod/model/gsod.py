@@ -90,7 +90,8 @@ class GSODModel(nn.Module):
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
         {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
-        (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1)}."""
+        (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1),
+        "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces: obj_decoder.mesh.faces)}."""
         stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         box = {
             "extent": box["extent"],
@@ -98,6 +99,8 @@ class GSODModel(nn.Module):
             "anchor_init": points_to_world(box["anchor_init"], frame),
             "presence": box["presence"],
             "surface_offset": box["surface_offset"],
+            "sketch_mesh": points_to_world(box["sketch_mesh"], frame),
+            "surface_mesh": points_to_world(box["surface_mesh"], frame),
         }
         return stages, box
 

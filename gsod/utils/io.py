@@ -1,7 +1,7 @@
 """Run directories, checkpoints (uORF layout: {suffix}_net_{name}.pth),
-PNG writer and 3DGS .ply export.
+PNG writer, 3DGS .ply and mesh .obj export.
 
-Export a checkpoint's Gaussians (SuperSplat etc.):
+Export a checkpoint's Gaussians (SuperSplat etc.) and each object's surface meshes (MeshLab, Blender):
     python -m gsod.utils.io --dataset room_diverse --checkpoint checkpoints/<run> --scenes 5
 """
 
@@ -183,8 +183,34 @@ def export_gaussians(
     return paths
 
 
+# -- OBJ ----------------------------------------------------------------------
+def write_obj(path: str | Path, verts: torch.Tensor, faces: torch.Tensor) -> Path:
+    """Vertices (V, 3), triangles (F, 3) (counter-clockwise seen from outside) -> a Wavefront .obj."""
+    v = verts.detach().float().cpu().numpy()
+    f = faces.cpu().numpy() + 1  # .obj counts from 1
+    lines = [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in v] + [f"f {a} {b} {c}" for a, b, c in f]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def export_meshes(
+    out_dir: str | Path, meshes: dict[str, torch.Tensor], faces: torch.Tensor, scene: int = 0
+) -> list[Path]:
+    """Named world vertices of each object slot (B, K-1, V, 3) (e.g. "sketch", "surface"), their
+    faces (F, 3), of one scene of the batch -> slot{k}_{name}.obj per object slot and name."""
+    out_dir = Path(out_dir)
+    return [
+        write_obj(out_dir / f"slot{k + 1}_{name}.obj", verts[scene, k], faces)
+        for name, verts in meshes.items()
+        for k in range(verts.shape[1])
+    ]
+
+
 def main() -> None:
-    """Gaussians of the first scenes of a split -> <checkpoint>/ply/<split>_<suffix>/sc####/*.ply."""
+    """Gaussians and the objects' surface meshes of the first scenes of a split ->
+    <checkpoint>/ply/<split>_<suffix>/sc####/*.ply, slot*_{sketch,surface}.obj."""
     import argparse
 
     from gsod.configs import DATASETS, config_for, run_config
@@ -220,12 +246,14 @@ def main() -> None:
     for i in range(min(args.scenes, len(dataset))):
         item = dataset[i]
         with torch.no_grad():
-            model(
+            outputs = model(
                 item["images"].to(device)[None], item["cam2world"].to(device)[None], item["intrinsics"].to(device)[None]
             )
         scene = int(item.get("scene", i))
         export_gaussians(out / f"sc{scene:04d}", caught["objects"], caught["background"], min_opacity=args.min_opacity)
-    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply")
+        meshes = {name: outputs[f"{name}_mesh"] for name in ("sketch", "surface")}
+        export_meshes(out / f"sc{scene:04d}", meshes, model.obj_decoder.mesh.faces)
+    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply, slot*_{{sketch,surface}}.obj")
 
 
 if __name__ == "__main__":

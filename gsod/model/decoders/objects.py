@@ -332,7 +332,8 @@ class ObjectDecoder(nn.Module):
         [the sketch, the surface, the points (the final ones)]; the box {"anchor_init" (B, K, 3),
         "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K), "surface_offset" (B, K): the
         points' mean distance from their faces along the normal, units of sigma (at most 1),
-        opacity-weighted, no gradient}; scene frame."""
+        opacity-weighted, no gradient; "sketch_mesh", "surface_mesh" (B, K, V, 3): those stages' vertices,
+        faces self.mesh.faces}; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -368,7 +369,7 @@ class ObjectDecoder(nn.Module):
         q = self.surface_layer(z + self.dir_embed(mesh.dirs), p0, verts0, mesh, state, view)
         p = p0.detach()
         step = torch.tanh(self.surface_shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
-        _, faces1 = self.place(p0 + step, mesh, state, frame)
+        verts1, faces1 = self.place(p0 + step, mesh, state, frame)
         h1 = h0 + q[:, mesh.faces].mean(2)
         look1 = look0 + self.surface_look(h1)
         surface = self.dress(faces1, look1, state["colour"], state)
@@ -387,6 +388,8 @@ class ObjectDecoder(nn.Module):
             off, weight = torch.tanh(point[..., 2]).abs(), points["opacity"]
             box["surface_offset"] = ((weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)).unflatten(0, (b, n_slots))
 
+        box["sketch_mesh"] = verts0.detach().unflatten(0, (b, n_slots))
+        box["surface_mesh"] = verts1.detach().unflatten(0, (b, n_slots))
         return [batched(g) for g in (sketch, surface, points)], box
 
     @staticmethod
