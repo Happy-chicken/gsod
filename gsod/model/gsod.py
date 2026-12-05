@@ -5,8 +5,8 @@ batch of scenes at once.
     decode_objects            object slot -> box on the floor at its anchor -> a closed
                               surface in it (a deformed sphere) -> a Gaussian per face,
                               fainter as its attention shrinks, in stages: the sketch (slot
-                              alone), the parents (reading view 0), the children (each face
-                              in 4, refined at point level)
+                              alone), the surface (its vertices moved, reading view 0), the
+                              points (each Gaussian refined, reading view 0 again)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
@@ -36,7 +36,7 @@ from gsod.utils.geometry import (
 )
 from gsod.utils.splatter import splat
 
-# Views the earlier stages' renders (the sketch, the parents) cover in training: view 0 and the next
+# Views the earlier stages' renders (the sketch, the surface) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 
@@ -172,7 +172,7 @@ class GSODModel(nn.Module):
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
-        *earlier, objects = stages  # the sketch, the parents; the children
+        *earlier, objects = stages  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence

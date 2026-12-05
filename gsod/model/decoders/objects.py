@@ -9,22 +9,20 @@
                 centre is at height ez.
 3. surface      a sphere deformed inside the box (Unicorn's template): an icosphere's vertices in box
                 coordinates p before tanh, the unit sphere at first. Closed, and opaque until the
-                children (opacity = presence): it fills its silhouette in every view, no billboard.
+                points stage (opacity = presence): it fills its silhouette in every view, no billboard.
 4. Gaussians    one per face (Mesh.frames): at its centre, its axes the face's (an edge, the normal),
                 its size sigma the face's (a pixel + half its mean edge) times exp(log-scales of its
-                appearance): not flat.
-5. Stages       each one a geometry decoder (the surface) and an appearance decoder (LookHead: the
-                Gaussians' log-scales, colour, SH), residuals on the previous stage's.
+                appearance): not flat. The same faces in every stage: no split.
+5. Stages       each one a geometry decoder and an appearance decoder (LookHead: the Gaussians'
+                log-scales, colour, SH), residuals on the previous stage's.
                 The sketch, from the slot alone: ShapeField (Unicorn's deformation field: slot and
                 sphere direction -> a 3D offset); one token per face (slot + its direction), colour the
                 slot's + a residual, no SH.
-                The parents, reading view 0: a RefineLayer on vertex tokens (PixelLifter around each
+                The surface, reading view 0: a RefineLayer on vertex tokens (PixelLifter around each
                 vertex, self-attention among them, FFN); each vertex moves along its normal, at most
                 its edge length; each face's appearance from its vertices' tokens.
-                The split: the same surface subdivided once (each face in 4): the sketch's field at the
-                new vertices, the parents' moves averaged from their two parents.
-                The children, one Gaussian per fine face, its token its parent face's + its direction:
-                a PointLayer (PixelLifter, FFN; no self-attention); off the surface by at most one
+                The points, reading view 0 again around the new surface: a PointLayer on the face
+                tokens (PixelLifter, FFN; no self-attention); each Gaussian off its face by at most one
                 sigma and turned (PointHead), its opacity learned (holes), colour from view 0's pixel
                 under it. Only they may leave the surface.
 
@@ -54,20 +52,19 @@ from gsod.utils.geometry import (
     quat_from_matrix,
     quat_mul,
     quat_rotate,
-    subdivide,
 )
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# The sketch's and the parents' icosphere: 42 vertices, 80 faces (Gaussians). The children's: one level
-# finer (162, 320), each face split in 4. Simple objects: Unicorn's 642 / 1280 would be more than needed.
-COARSE_LEVEL = 1
+# Every stage's icosphere: 162 vertices, 320 faces (Gaussians). Simple objects: Unicorn's level 3
+# (642 / 1280) would be more than needed.
+MESH_LEVEL = 2
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Transformer heads; RegionHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
-# A face's appearance (LookHead): log-scales (3), colour residual (3), SH degree 1 (9); the children's
+# A face's appearance (LookHead): log-scales (3), colour residual (3), SH degree 1 (9); the points'
 # opacity after them.
 LOOK = 15
 SH1 = slice(6, 15)
@@ -310,21 +307,16 @@ class ObjectDecoder(nn.Module):
         self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
-        dirs, faces = icosphere(COARSE_LEVEL)
-        fine_dirs, fine_faces, split_verts = subdivide(dirs, faces)
-        self.coarse, self.fine = Mesh(dirs, faces), Mesh(fine_dirs, fine_faces)
-        # The split: each fine vertex's two coarse parents, each fine face's coarse one.
-        self.register_buffer("split_verts", split_verts, persistent=False)
-        self.register_buffer("split_faces", torch.arange(faces.shape[0]).repeat(4), persistent=False)
+        self.mesh = Mesh(*icosphere(MESH_LEVEL))
         self.region = RegionHead(z_dim)
         self.slot_embed = nn.Linear(z_dim, d)
         self.dir_embed = mlp(3, d, d)
         self.sketch_shape, self.sketch_look = ShapeField(z_dim, d), zero_last(mlp(d, d, 6))  # no SH
-        self.parent_layer = RefineLayer(z_dim, d, image_size)
-        self.parent_shape, self.parent_look = zero_last(mlp(d, d, 1)), zero_last(mlp(d, d, LOOK))
-        self.child_layer = PointLayer(z_dim, d, image_size)
+        self.surface_layer = RefineLayer(z_dim, d, image_size)
+        self.surface_shape, self.surface_look = zero_last(mlp(d, d, 1)), zero_last(mlp(d, d, LOOK))
+        self.point_layer = PointLayer(z_dim, d, image_size)
         # PointHead: offset from the face (3, units of sigma, its axes), a rotation residual (4).
-        self.child_point, self.child_look = zero_last(mlp(d, d, 7)), zero_last(mlp(d, d, LOOK + 1))
+        self.point_shape, self.point_look = zero_last(mlp(d, d, 7)), zero_last(mlp(d, d, LOOK + 1))
 
     def forward(
         self,
@@ -337,9 +329,9 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the parents, the children (the final ones)]; the box {"anchor_init" (B, K, 3),
+        [the sketch, the surface, the points (the final ones)]; the box {"anchor_init" (B, K, 3),
         "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K), "surface_offset" (B, K): the
-        children's mean distance from their faces along the normal, units of sigma (at most 1),
+        points' mean distance from their faces along the normal, units of sigma (at most 1),
         opacity-weighted, no gradient}; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
@@ -360,50 +352,45 @@ class ObjectDecoder(nn.Module):
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
         z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        coarse, fine = self.coarse, self.fine
+        mesh = self.mesh
+
+        def batched(g: dict) -> dict:  # (B*K, ...) -> (B, K, ...)
+            return {name: x.unflatten(0, state["shape"]) for name, x in g.items()}
 
         # The sketch: the sphere deformed by the slot alone; its faces' appearance from the slot too.
-        p0 = coarse.dirs + self.sketch_shape(slots, coarse.dirs)  # (B*K, V, 3)
-        verts0, faces0 = self.surface(p0, coarse, state, frame)
-        h0 = z + self.dir_embed(coarse.face_dirs)  # (B*K, F, d)
+        p0 = mesh.dirs + self.sketch_shape(slots, mesh.dirs)  # (B*K, V, 3)
+        verts0, faces0 = self.place(p0, mesh, state, frame)
+        h0 = z + self.dir_embed(mesh.face_dirs)  # (B*K, F, d)
         look0 = F.pad(self.sketch_look(h0), (0, LOOK - 6))  # SH 0
         sketch = self.dress(faces0, look0, state["colour"], state)
 
-        # The parents: the vertices read view 0 and move along their normals; the faces' appearance.
-        q = self.parent_layer(z + self.dir_embed(coarse.dirs), p0, verts0, coarse, state, view)
+        # The surface: the vertices read view 0 and move along their normals; the faces' appearance.
+        q = self.surface_layer(z + self.dir_embed(mesh.dirs), p0, verts0, mesh, state, view)
         p = p0.detach()
-        step = torch.tanh(self.parent_shape(q)) * coarse.spacing(p) * coarse.vertex_normals(p)
-        _, faces1 = self.surface(p0 + step, coarse, state, frame)
-        h1 = h0 + q[:, coarse.faces].mean(2)
-        look1 = look0 + self.parent_look(h1)
-        parents = self.dress(faces1, look1, state["colour"], state)
+        step = torch.tanh(self.surface_shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
+        _, faces1 = self.place(p0 + step, mesh, state, frame)
+        h1 = h0 + q[:, mesh.faces].mean(2)
+        look1 = look0 + self.surface_look(h1)
+        surface = self.dress(faces1, look1, state["colour"], state)
 
-        # The split: the same surface, each face in 4.
-        p2 = fine.dirs + self.sketch_shape(slots, fine.dirs) + step[:, self.split_verts].mean(2)
-        _, faces2 = self.surface(p2, fine, state, frame)
-        h2 = h1[:, self.split_faces] + self.dir_embed(fine.face_dirs)
-        look2 = look1[:, self.split_faces]
-        look2 = torch.cat([look2[..., :3], torch.zeros_like(look2[..., 3:6]), look2[..., 6:]], -1)  # colour: pixels'
-
-        # The children: each face's Gaussian refined at point level, reading view 0 around it.
-        at = {"mu": faces2["mu"], "scale": faces2["sigma"] * look2[..., :3].exp(), "quat": faces2["quat"]}
-        t = self.child_layer(h2, {name: x.unflatten(0, state["shape"]) for name, x in at.items()}, view)
-        point, look = self.child_point(t), self.child_look(t)
-        mu = faces2["mu"] + quat_rotate(faces2["quat"], faces2["sigma"] * torch.tanh(point[..., :3]))
+        # The points: each face's Gaussian refined at point level, reading view 0 around it.
+        t = self.point_layer(h1, batched(surface), view)
+        point, look = self.point_shape(t), self.point_look(t)
+        mu = faces1["mu"] + quat_rotate(faces1["quat"], faces1["sigma"] * torch.tanh(point[..., :3]))
         turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
-        moved = {"mu": mu, "quat": quat_mul(faces2["quat"], turn), "sigma": faces2["sigma"]}
+        moved = {"mu": mu, "quat": quat_mul(faces1["quat"], turn), "sigma": faces1["sigma"]}
         base = pixel_colours(mu.unflatten(0, state["shape"]).flatten(1, 2), image, frame).reshape(mu.shape)
-        children = self.dress(moved, look2 + look[..., :LOOK], base, state)
-        children["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
+        look2 = torch.cat([look1[..., :3], torch.zeros_like(look1[..., 3:6]), look1[..., 6:]], -1)  # colour: pixels'
+        points = self.dress(moved, look2 + look[..., :LOOK], base, state)
+        points["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
         with torch.no_grad():
-            off, weight = torch.tanh(point[..., 2]).abs(), children["opacity"]
+            off, weight = torch.tanh(point[..., 2]).abs(), points["opacity"]
             box["surface_offset"] = ((weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)).unflatten(0, (b, n_slots))
 
-        stages = [sketch, parents, children]
-        return [{name: x.unflatten(0, state["shape"]) for name, x in g.items()} for g in stages], box
+        return [batched(g) for g in (sketch, surface, points)], box
 
     @staticmethod
-    def surface(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
+    def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
         """Vertices in box coordinates before tanh (B*K, V, 3) -> in the scene (B*K, V, 3), inside the
         box; their faces' Mesh.frames."""
         verts = box_position(p, state)
