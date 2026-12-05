@@ -338,7 +338,9 @@ class ObjectDecoder(nn.Module):
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the parents, the children (the final ones)]; the box {"anchor_init" (B, K, 3),
-        "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K)}; scene frame."""
+        "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K), "surface_offset" (B, K): the
+        children's mean distance from their faces along the normal, units of sigma (at most 1),
+        opacity-weighted, no gradient}; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -393,6 +395,9 @@ class ObjectDecoder(nn.Module):
         base = pixel_colours(mu.unflatten(0, state["shape"]).flatten(1, 2), image, frame).reshape(mu.shape)
         children = self.dress(moved, look2 + look[..., :LOOK], base, state)
         children["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
+        with torch.no_grad():
+            off, weight = torch.tanh(point[..., 2]).abs(), children["opacity"]
+            box["surface_offset"] = ((weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)).unflatten(0, (b, n_slots))
 
         stages = [sketch, parents, children]
         return [{name: x.unflatten(0, state["shape"]) for name, x in g.items()} for g in stages], box
