@@ -20,8 +20,10 @@
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
-Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussian scale =
-one view-0 pixel + box mean half size / sqrt(G) x exp(raw) (G Gaussians tile the box).
+Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussians are flat discs
+(2DGS): their two in-plane scales = one view-0 pixel + box mean half size / sqrt(G) x exp(raw)
+(G Gaussians tile the box); the third, along the normal, one view-0 pixel (the renderer ignores
+it; the split and the lifter sample within it).
 Opacity = sigmoid(raw) x presence (attention area / AREA_FULL, at most 1, no gradient):
 the attention decides whether a slot shows.
 """
@@ -127,15 +129,15 @@ class ObjectHead(nn.Module):
         view 0's pixel under each Gaussian (the children), else the slot's."""
         super().__init__()
         self.pixel_colour = pixel_colour
-        self.mlp = mlp(d_model, d_model, 23)
+        self.mlp = mlp(d_model, d_model, 22)
         with torch.no_grad():
             out = self.mlp[-1]
             if residual:
                 out.weight[:3].zero_()
             out.weight[3:].mul_(0.1)
-            out.weight[14:].zero_()  # view-independent at first
+            out.weight[13:].zero_()  # view-independent at first
             out.bias.zero_()
-            out.bias[6] = 1.0  # identity quaternion (wxyz)
+            out.bias[5] = 1.0  # identity quaternion (wxyz)
 
     def forward(
         self, feat: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor, prev=None
@@ -150,11 +152,11 @@ class ObjectHead(nn.Module):
 
         gaussians = {
             "mu": mu,
-            "scale": pixel + unit * torch.exp(raw[..., 3:6]),
-            "quat": F.normalize(raw[..., 6:10], dim=-1),
-            "opacity": torch.sigmoid(raw[..., 10]) * state["presence"][:, None],
-            "rgb": shift_colour(base, raw[..., 11:14]),  # slot (or pixel) colour + a residual
-            "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
+            "scale": torch.cat([pixel + unit * torch.exp(raw[..., 3:5]), pixel], -1),  # a disc
+            "quat": F.normalize(raw[..., 5:9], dim=-1),
+            "opacity": torch.sigmoid(raw[..., 9]) * state["presence"][:, None],
+            "rgb": shift_colour(base, raw[..., 10:13]),  # slot (or pixel) colour + a residual
+            "sh1": raw[..., 13:22].unflatten(-1, (3, 3)),
         }
         return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, p
 

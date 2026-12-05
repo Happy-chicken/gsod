@@ -24,15 +24,7 @@ from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.decoders.objects import box_corners
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
-from gsod.utils.geometry import (
-    SceneFrame,
-    default_intrinsics,
-    depth_normals,
-    points_to_world,
-    quat_rotate,
-    scene_frame,
-    to_world,
-)
+from gsod.utils.geometry import SceneFrame, default_intrinsics, depth_normals, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
 # Views the earlier stages' renders (the sketch, the parents) cover in training: view 0 and the next
@@ -151,6 +143,8 @@ class GSODModel(nn.Module):
 
         return {
             "rgb": image,  # (B, V, 3, H, W)
+            "depth": out["depth"],  # (B, V, 1, H, W), expected
+            "normal": out["normal"],  # (B, V, 3, H, W), world, length alpha
             "fg_rgb": slot_rgb.sum(2),
             "slot_rgb": slot_rgb,  # (B, V, K-1, 3, H, W)
             "bg_rgb": bg_rgb,  # the floor alone
@@ -180,31 +174,6 @@ class GSODModel(nn.Module):
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
         out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
-        if not self.training:
-            out.update(self.geometry(self.merge(to_world(objects, frame), floor), cam2world, intrinsics))
+        if not self.training:  # the rendered depth's normals, to compare with the discs'
+            out["depth_normal"] = depth_normals(out["depth"], cam2world, intrinsics.to(out["depth"]))
         return out
-
-    @torch.no_grad()
-    def geometry(self, every: dict[str, torch.Tensor], cam2world: torch.Tensor, intrinsics: torch.Tensor) -> dict:
-        """Eval only. Every world Gaussian (B, N, ...) seen from cam2world (B, V, 4, 4) -> "depth"
-        (B, V, 1, H, W), expected along each optical axis; world normal maps (B, V, 3, H, W): "normal",
-        the Gaussians' (each its shortest axis, turned towards the camera), and "depth_normal", the
-        rendered depth's (its finite differences)."""
-        axis = F.one_hot(every["scale"].argmin(-1), 3).to(every["mu"])
-        normal = quat_rotate(F.normalize(every["quat"], dim=-1), axis)  # (B, N, 3)
-        cam2world = cam2world.to(every["mu"])
-        depth, normals = [], []
-        for v in range(cam2world.shape[1]):
-            eye = every["mu"] - cam2world[:, v, None, :3, 3]  # camera -> Gaussian
-            z = (eye * cam2world[:, v, None, :3, 2]).sum(-1, keepdim=True)
-            facing = torch.where((eye * normal).sum(-1, keepdim=True) > 0, -normal, normal)
-            cams = (cam2world[:, v : v + 1], self.image_size, intrinsics[:, v : v + 1], self.near)
-            out = splat(every, *cams, features=torch.cat([facing, z], -1))
-            normals.append(F.normalize(out["features"][:, 0, :3], dim=1))  # 0 where nothing is drawn
-            depth.append(out["features"][:, 0, 3:] / out["alpha"][:, 0].clamp_min(1e-6))
-        depth = torch.stack(depth, 1)
-        return {
-            "depth": depth,
-            "normal": torch.stack(normals, 1),
-            "depth_normal": depth_normals(depth, cam2world, intrinsics.to(depth)),
-        }
