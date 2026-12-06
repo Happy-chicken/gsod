@@ -119,20 +119,22 @@ class GSODModel(nn.Module):
         intrinsics: torch.Tensor,
     ) -> torch.Tensor:
         """Each object's yaw hypothesis (B, K-1): the one whose sketch best renders its pixels (where any
-        hypothesis draws it), every view."""
+        hypothesis draws it), every view. Two splats: the floor once, every hypothesis's objects at once."""
         floor = {name: value.detach() for name, value in floor.items()}
-        errors, owned = [], []
-        for sketch in self.obj_decoder.candidates(slots, attn, tokens, colours, frame):
-            every = self.merge(to_world(sketch, frame), floor)
-            n_obj, n_gauss = sketch["mu"].shape[1:3]
-            ids = torch.arange(n_obj, device=images.device).repeat_interleave(n_gauss)
-            onehot = F.pad(F.one_hot(ids, n_obj).float(), (0, 0, 0, floor["mu"].shape[1]))  # floor: no object
-            features = torch.cat([every["rgb"], onehot.expand(images.shape[0], -1, -1)], -1)
-            out = splat(every, cam2world, self.image_size, intrinsics, self.near, features=features)["features"]
-            errors.append((out[:, :, :3] - images).square().mean(2))  # (B, V, H, W)
-            owned.append(out[:, :, 3:])  # (B, V, K-1, H, W)
-        score = torch.einsum("bvkhw,bvhwn->bkn", torch.stack(owned).amax(0), torch.stack(errors, -1))
-        return score.argmin(-1)
+        bg = splat(floor, cam2world, self.image_size, intrinsics, self.near)["rgb"]  # (B, V, 3, H, W)
+        sketches = self.obj_decoder.candidates(slots, attn, tokens, colours, frame)
+        worlds = [to_world(sketch, frame) for sketch in sketches]
+        every = {name: torch.stack([w[name].flatten(1, 2) for w in worlds]) for name in worlds[0]}  # (n, B, K*F, ...)
+        n_obj, n_gauss = worlds[0]["mu"].shape[1:3]
+        ids = torch.arange(n_obj, device=images.device).repeat_interleave(n_gauss)
+        features = torch.cat([every["rgb"], F.one_hot(ids, n_obj).float().expand(*every["rgb"].shape[:2], -1, -1)], -1)
+        cams = (cam2world.expand(len(worlds), *cam2world.shape), self.image_size, intrinsics, self.near)
+        out = splat(every, *cams, features=features)  # (n, B, V, 3 + K-1, H, W)
+        # Over the floor: it lies under every object, so never in front of one.
+        rgb = out["features"][:, :, :, :3] + (1.0 - out["alpha"]) * bg
+        error = (rgb - images).square().mean(3)  # (n, B, V, H, W)
+        owned = out["features"][:, :, :, 3:].amax(0)  # (B, V, K-1, H, W)
+        return torch.einsum("bvkhw,nbvhw->bkn", owned, error).argmin(-1)
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -159,12 +161,14 @@ class GSODModel(nn.Module):
         intrinsics: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """World object and floor Gaussians rendered into cam2world (B, V, 4, 4) with K (B, V, 3, 3):
-        all sorted and blended together; per-slot masks from the same blending."""
+        all sorted and blended together; out of training, per-slot masks from the same blending."""
         b, n_obj, n_gauss = objects["mu"].shape[:3]
         every = self.merge(objects, floor)
         cams = (cam2world, self.image_size, intrinsics, self.near)
         out = splat(every, *cams)
         image = out["rgb"]
+        if self.training:  # the losses need the image alone
+            return {"rgb": image}
 
         # Decomposition from the same blending (no gradient): per-slot weights
         # (0 = floor and uncovered) and per-object colour contributions.
@@ -215,9 +219,11 @@ class GSODModel(nn.Module):
         if choice is not None:
             out["yaw_choice"] = choice
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
-        cams = (cam2world, self.image_size, intrinsics, self.near)
-        if self.training:
-            cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
-        # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
-        out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
+        views = AUX_VIEWS if self.training else cam2world.shape[1]
+        # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses: one splat for them all.
+        worlds = [self.merge(to_world(g, frame), floor) for g in earlier]
+        every = {name: torch.stack([w[name] for w in worlds]) for name in worlds[0]}  # (stages, B, N, ...)
+        cams = cam2world[:, :views].expand(len(worlds), -1, -1, -1, -1)
+        rgb = splat(every, cams, self.image_size, intrinsics[:, :views], self.near)["rgb"]
+        out["rgb_aux"] = rgb.transpose(0, 1)
         return out
