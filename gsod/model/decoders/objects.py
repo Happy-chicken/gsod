@@ -1,22 +1,12 @@
-"""Object decoder (Unicorn's, on Gaussians): slot -> the object's own frame on the floor -> a closed
-surface in it -> a Gaussian per face.
+"""Object decoder (Unicorn's, on Gaussians): slot -> pose -> a closed surface in the object's own
+frame -> a Gaussian per face.
 
-1. anchor_init  each view-0 token's ray (pixel back-projected with the
-                camera) meets the floor z = 0; their attention-weighted mean
-                = anchor_init, the starting point on the floor.
-2. pose         PoseHead (the slot and its own DINO tokens, where they lie in view 0): anchor =
-                anchor_init + learned shift along / across the ray (on the floor); a yaw about +z
-                (relative to the ray); half sizes s (3). A canonical point p
-                sits at anchor + R(yaw) (s * p) on the floor plane, height s_z (p_z + 1): p_z = -1 on
-                the floor, the floor its only bound.
-3. surface      an icosphere deformed in canonical coordinates (Unicorn's template): an ellipsoid
-                (longer along x: no quarter-turn symmetry) + a template shared by every object (the
-                category's shape) + the object's own deformation; one Gaussian per face.
-4. stages       SketchLayer (slot alone) -> SurfaceLayer (moves the vertices) -> PointLayer (moves
-                each Gaussian a little, learns its opacity); each a geometry and an appearance MLP.
+1. pose     PoseHead: anchor (anchor_init + a shift), yaw, half sizes s. A canonical point p sits at
+            anchor + R(yaw) (s * p), height s_z (p_z + 1): p_z = -1 is the floor.
+2. surface  ellipsoid + shared template + the slot's own deformation, in canonical coordinates.
+3. stages   SketchLayer (slot) -> SurfaceLayer (vertices move) -> PointLayer (Gaussians move, opacity).
 
-Sizes and shifts unbounded; SCALE_INIT only sets where they start. Opacity x presence (attention
-area / AREA_FULL, at most 1, no gradient): the attention decides whether a slot shows.
+Opacity x presence (attention area / AREA_FULL, at most 1): the attention decides whether a slot shows.
 """
 
 from __future__ import annotations
@@ -47,12 +37,11 @@ from gsod.utils.geometry import (
 AREA_FULL = 0.006
 # Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
-# Initial half size of an object's frame (units of R; an initial value, not a limit).
+# Initial half size of an object's frame (units of R).
 SCALE_INIT = 0.25
-# The floor bound's softplus sharpness (1 / R): a point at the floor sits ln 2 / this above it.
+# Softplus sharpness of the floor bound (1 / R).
 FLOOR_SHARPNESS = 100.0
-# The ellipsoid the canonical surface starts from (half axes; x longest, Unicorn's slightly stretched
-# one: a quarter turn of the yaw is not undone by swapping the frame's sizes).
+# Half axes of the initial surface; x longest, so a quarter turn is not a swap of sizes.
 ELLIPSOID = (1.0, 0.75, 1.0)
 # Transformer heads; PoseHead MLP width.
 N_HEADS = 4
@@ -98,8 +87,7 @@ def init_attention_anchor(
 
 
 def box_corners(anchor: torch.Tensor, scale: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
-    """A frame's anchor on the floor (..., 2), half sizes (..., 3), yaw (...) -> the 8 corners of its
-    canonical box [-1, 1]^3 (..., 8, 3), for drawing; 0-3 bottom, 4-7 top, both counter-clockwise."""
+    """Anchor (..., 2), half sizes (..., 3), yaw (...) -> corners of the canonical box (..., 8, 3), for drawing."""
     sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
     sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
     top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
@@ -112,12 +100,8 @@ def box_corners(anchor: torch.Tensor, scale: torch.Tensor, yaw: torch.Tensor) ->
 
 
 class PoseHead(nn.Module):
-    """Slot and its own tokens -> the object's frame: anchor = anchor_init + shift along / across view
-    0's ray, half sizes; in units of SCALE_INIT, zero at first (half size SCALE_INIT at anchor_init);
-    yaw = the ray's + an angle (a (cos, sin) pair: no jump at +-pi), 0 at first (the frame's x along
-    the ray). The tokens are read as PointNet reads points: each token with its place in view 0
-    relative to the slot's centre, an MLP, then the slot's attention-weighted mean (a plain mean of
-    the tokens would lose where the object's parts lie, which its yaw needs)."""
+    """Slot + its tokens (PointNet-style: token and place relative to the slot's centre, then the
+    attention-weighted mean) -> anchor, half sizes, yaw relative to view 0's ray; 0 at first."""
 
     def __init__(self, z_dim: int):
         super().__init__()
@@ -137,8 +121,7 @@ class PoseHead(nn.Module):
         anchor_init: torch.Tensor,
         ray: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """slots (B, K, C), DINO tokens (B, N, C) on a side x side grid, attention (B, K, N); anchor_init,
-        ray (B*K, 3) -> anchor on the floor (B*K, 2), half sizes (B*K, 3), yaw (B*K,)."""
+        """slots (B, K, C), tokens (B, N, C), attn (B, K, N), anchor_init, ray (B*K, 3) -> anchor, scale, yaw."""
         side = math.isqrt(tokens.shape[1])
         lin = (torch.arange(side, device=tokens.device, dtype=tokens.dtype) + 0.5) / side * 2.0 - 1.0
         vv, uu = torch.meshgrid(lin, lin, indexing="ij")
@@ -158,8 +141,7 @@ class PoseHead(nn.Module):
 
 
 def frame_position(p: torch.Tensor, state: dict) -> torch.Tensor:
-    """Canonical points (B*K, N, 3) -> in the scene (B*K, N, 3), linearly; heights kept above the floor's
-    Gaussians by a softplus (identity well above it)."""
+    """Canonical points (B*K, N, 3) -> scene (B*K, N, 3); a softplus keeps them above the floor."""
     s = state["scale"][:, None]
     xy = state["anchor"][:, None] + (s[..., :2] * p[..., :2]) @ state["turn"][:, :2, :2].mT
     z = s[..., 2:] * (p[..., 2:] + 1.0)
@@ -269,8 +251,7 @@ def batched(g: dict, state: dict) -> dict:
 
 
 def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
-    """Vertices in canonical coordinates (B*K, V, 3) -> in the scene (B*K, V, 3); their faces'
-    Mesh.frames."""
+    """Canonical vertices (B*K, V, 3) -> scene vertices, their faces' Mesh.frames."""
     verts = frame_position(p, state)
     centre = verts[:, mesh.faces].mean(2)
     pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
@@ -278,8 +259,7 @@ def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[
 
 
 def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
-    """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK; SH in the object's
-    frame), base colours (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
+    """Face frames, appearance (B*K, F, LOOK; SH in the object's frame), base colour -> Gaussians."""
     return {
         "mu": at["mu"],
         "scale": at["sigma"] * look[..., :3].exp(),
@@ -291,8 +271,7 @@ def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict
 
 
 class SketchLayer(nn.Module):
-    """From the slot alone: the ellipsoid + the shared template + ShapeField; per-face log-scales and
-    colour (no SH)."""
+    """Slot -> ellipsoid + template + ShapeField; per-face log-scales and colour (no SH)."""
 
     def __init__(self, z_dim: int, d: int, dirs: torch.Tensor):
         super().__init__()
@@ -397,8 +376,7 @@ class PointLayer(nn.Module):
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> a closed surface in the object's frame -> Gaussians on it, scene frame: the pose,
-    then SketchLayer -> SurfaceLayer -> PointLayer on one mesh."""
+    """Object slots -> pose -> SketchLayer -> SurfaceLayer -> PointLayer, scene frame."""
 
     def __init__(
         self,
@@ -425,10 +403,8 @@ class ObjectDecoder(nn.Module):
         frame: SceneFrame,
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        """Slots (B, K, C), attention (B, K, N), DINO tokens (B, N, C), token colours (B, N, 3), view 0 ->
-        [sketch, surface, points] Gaussians (B, K, F, ...); pose {"anchor_init", "anchor", "scale", "yaw",
-        "presence", "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh",
-        "canonical_mesh" (the surface's canonical coordinates)}."""
+        """Slots, attention, DINO tokens, token colours, view 0 -> [sketch, surface, points] Gaussians
+        (B, K, F, ...); pose (anchor, scale, yaw, presence, surface_offset, the meshes)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -465,5 +441,5 @@ class ObjectDecoder(nn.Module):
         return [batched(g, state) for g in stages], pose
 
     def template(self) -> torch.Tensor:
-        """The shared template's vertices (V, 3), canonical coordinates (z up, -1 on the floor)."""
+        """The shared template (V, 3), canonical coordinates."""
         return (self.sketch_layer.ellipsoid + self.sketch_layer.template).detach()

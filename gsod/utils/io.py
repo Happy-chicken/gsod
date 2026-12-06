@@ -184,8 +184,7 @@ def export_gaussians(
 
 
 # -- OBJ ----------------------------------------------------------------------
-# The meshes exported per object slot: the sketch and the surface in the world; the surface in its
-# canonical coordinates (every object's own frame: they line up if the frames are consistent).
+# Meshes exported per object: sketch and surface in the world, the surface in canonical coordinates.
 MESH_NAMES = ("sketch", "surface", "canonical")
 
 
