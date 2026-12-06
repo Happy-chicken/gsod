@@ -13,18 +13,19 @@
 4. Gaussians    one per face (Mesh.frames): at its centre, its axes the face's (an edge, the normal),
                 its size sigma the face's (a pixel + half its mean edge) times exp(log-scales of its
                 appearance): not flat. The same faces in every stage: no split.
-5. Stages       each one a geometry decoder and an appearance decoder (LookHead: the Gaussians'
-                log-scales, colour, SH), residuals on the previous stage's.
+5. Stages       SketchLayer -> SurfaceLayer -> PointLayer, each one a geometry decoder and an
+                appearance decoder (the Gaussians' log-scales, colour, SH; residuals on the previous
+                stage's), all MLPs.
                 The sketch, from the slot alone: ShapeField (Unicorn's deformation field: slot and
                 sphere direction -> a 3D offset); one token per face (slot + its direction), colour the
                 slot's + a residual, no SH.
-                The surface, reading view 0: a RefineLayer on vertex tokens (PixelLifter around each
-                vertex, self-attention among them, FFN); each vertex moves along its normal, at most
-                its edge length; each face's appearance from its vertices' tokens.
-                The points, reading view 0 again around the new surface: a PointLayer on the face
+                The surface (surface-level refine), reading view 0: vertex tokens (PixelLifter around
+                each vertex, self-attention among them, FFN); each vertex moves along its normal, at
+                most its edge length; each face's appearance from its vertices' tokens.
+                The points (point-level refine), reading view 0 again around the new surface: face
                 tokens (PixelLifter, FFN; no self-attention); each Gaussian off its face by at most one
-                sigma and turned (PointHead), its opacity learned (holes), colour from view 0's pixel
-                under it. Only they may leave the surface.
+                sigma and turned, its opacity learned (holes), colour from view 0's pixel under it.
+                Only they may leave the surface.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -154,8 +155,6 @@ def _length(x: torch.Tensor) -> torch.Tensor:
     return (x.square().sum(-1, keepdim=True) + 1e-12).sqrt()
 
 
-
-
 def zero_last(net: nn.Sequential) -> nn.Sequential:
     """net, its last layer zero: its output 0 at first."""
     with torch.no_grad():
@@ -228,8 +227,8 @@ class ShapeField(nn.Module):
 
 
 class TransformerLayer(nn.Module):
-    """Self-attention among a slot's vertices (pos, if given, added to its queries and keys:
-    DAB-DETR's positional queries), FFN; pre-norm."""
+    """Self-attention among a slot's tokens (pos, if given, added to its queries and keys: DAB-DETR's
+    positional queries), FFN; pre-norm."""
 
     def __init__(self, d_model: int, n_heads: int):
         super().__init__()
@@ -246,23 +245,86 @@ class TransformerLayer(nn.Module):
         return x + self.mlp(self.norm_mlp(x))
 
 
-class RefineLayer(nn.Module):
-    """Vertex tokens + what each reads of its own slot in view 0 (PixelLifter around the vertex, within
-    half its edges) -> a TransformerLayer among the vertices, its self-attention knowing where each is
-    (tanh(p), its edges against the box)."""
+# Each stage's output, a plain dict (B*K, ...): "p" the vertices in box coordinates before tanh and
+# "verts" in the scene (V, 3); "at" each face's frame ("mu", "quat", "sigma"); "look" each face's
+# appearance (F, LOOK); tokens "vertex" (V, d) and "face" (F, d); "gaussians" one per face.
+
+
+def batched(g: dict, state: dict) -> dict:
+    """(B*K, ...) -> (B, K, ...)."""
+    return {name: x.unflatten(0, state["shape"]) for name, x in g.items()}
+
+
+def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
+    """Vertices in box coordinates before tanh (B*K, V, 3) -> in the scene (B*K, V, 3), inside the
+    box; their faces' Mesh.frames."""
+    verts = box_position(p, state)
+    centre = verts[:, mesh.faces].mean(2)
+    pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
+    return verts, mesh.frames(verts, pixel)
+
+
+def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
+    """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK), base colours
+    (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
+    return {
+        "mu": at["mu"],
+        "scale": at["sigma"] * look[..., :3].exp(),
+        "quat": at["quat"],
+        "opacity": state["presence"][:, None].expand(look.shape[:2]),
+        "rgb": shift_colour(base, look[..., 3:6]),
+        "sh1": look[..., SH1].unflatten(-1, (3, 3)),
+    }
+
+
+class SketchLayer(nn.Module):
+    """The sketch, from the slot alone. Geometry: ShapeField. Appearance: a token per face (slot + its
+    direction) -> log-scales and a colour residual on the slot's colour (no SH). Also each vertex's
+    token (slot + its direction), for the surface layer."""
+
+    def __init__(self, z_dim: int, d: int):
+        super().__init__()
+        self.slot_embed = nn.Linear(z_dim, d)
+        self.dir_embed = mlp(3, d, d)
+        self.shape = ShapeField(z_dim, d)
+        self.look = zero_last(mlp(d, d, 6))  # log-scales, colour; no SH
+
+    def forward(self, slots: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> dict:
+        """Object slots (B*K, C) -> the stage (see above)."""
+        z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
+        p = mesh.dirs + self.shape(slots, mesh.dirs)
+        verts, at = place(p, mesh, state, frame)
+        face = z + self.dir_embed(mesh.face_dirs)
+        look = F.pad(self.look(face), (0, LOOK - 6))  # SH 0
+        return {
+            "p": p,
+            "verts": verts,
+            "at": at,
+            "look": look,
+            "vertex": z + self.dir_embed(mesh.dirs),
+            "face": face,
+            "gaussians": dress(at, look, state["colour"], state),
+        }
+
+
+class SurfaceLayer(nn.Module):
+    """Surface-level refine: the vertex tokens + what each reads of its own slot in view 0 (PixelLifter
+    around the vertex, within half its edges) -> a TransformerLayer among the vertices (its
+    self-attention knowing where each is: tanh(p), its edges against the box). Geometry: each vertex
+    moves along its normal, at most its edge length (the surface stays closed). Appearance: each face's
+    token (+ its vertices' mean) -> a residual on the previous look."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
         self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log((mean edge + pixel) / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
+        self.shape = zero_last(mlp(d, d, 1))
+        self.look = zero_last(mlp(d, d, LOOK))
 
-    def forward(
-        self, token: torch.Tensor, p: torch.Tensor, verts: torch.Tensor, mesh: Mesh, state: dict, view: dict
-    ) -> torch.Tensor:
-        """Vertex tokens (B*K, V, d), their box coordinates before tanh p and scene positions verts
-        (B*K, V, 3); view 0's {"image", "features", "attn", "frame"} -> (B*K, V, d)."""
-        verts = verts.detach()
+    def forward(self, prev: dict, mesh: Mesh, state: dict, view: dict) -> dict:
+        """The previous stage; view 0's {"image", "features", "attn", "frame"} -> this stage."""
+        verts = prev["verts"].detach()
         pixel = pixel_size(verts.unflatten(0, state["shape"]).flatten(1, 2), view["frame"]).view_as(verts[..., :1])
         spacing = mesh.spacing(verts)
         around = {
@@ -270,30 +332,62 @@ class RefineLayer(nn.Module):
             "scale": (0.5 * spacing + pixel).expand_as(verts),
             "quat": verts.new_tensor(IDENTITY).expand(*verts.shape[:-1], 4),
         }
-        read = self.lifter(token, {name: x.unflatten(0, state["shape"]) for name, x in around.items()}, **view)
+        read = self.lifter(prev["vertex"], batched(around, state), **view)
         size = ((spacing + pixel) / state["extent"][:, None]).log()
-        pos = self.pos_embed(torch.cat([torch.tanh(p.detach()), size], -1))
-        return self.layer(token + read, pos)
+        q = self.layer(prev["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(prev["p"].detach()), size], -1)))
+
+        p = prev["p"].detach()
+        p = prev["p"] + torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
+        verts, at = place(p, mesh, state, view["frame"])
+        face = prev["face"] + q[:, mesh.faces].mean(2)
+        look = prev["look"] + self.look(face)
+        return {
+            "p": p,
+            "verts": verts,
+            "at": at,
+            "look": look,
+            "vertex": q,
+            "face": face,
+            "gaussians": dress(at, look, state["colour"], state),
+        }
 
 
 class PointLayer(nn.Module):
-    """Face tokens + what each reads of its own slot in view 0 around its Gaussian (PixelLifter) -> FFN;
-    no self-attention: the point-level refine is local (and there are many)."""
+    """Point-level refine: the face tokens + what each reads of its own slot in view 0 around its
+    Gaussian (PixelLifter) -> FFN; no self-attention. Geometry: each Gaussian off its face by at most
+    one sigma (the face's axes) and turned. Appearance: residuals on the previous look, colour from
+    view 0's pixel under it, its opacity learned (holes)."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
         self.norm = nn.LayerNorm(d)
         self.mlp = mlp(d, 2 * d, d, act=nn.GELU)
+        self.shape = zero_last(mlp(d, d, 7))  # offset (3, units of sigma, the face's axes), rotation residual (4)
+        self.look = zero_last(mlp(d, d, LOOK + 1))  # and the opacity
 
-    def forward(self, token: torch.Tensor, gaussians: dict, view: dict) -> torch.Tensor:
-        """Face tokens (B*K, F, d), their Gaussians "mu", "scale", "quat" (B, K, F, ...) -> (B*K, F, d)."""
-        x = token + self.lifter(token, gaussians, **view)
-        return x + self.mlp(self.norm(x))
+    def forward(self, prev: dict, state: dict, view: dict) -> tuple[dict, torch.Tensor]:
+        """The previous stage; view 0 -> the final Gaussians (B*K, F, ...), each one's offset along its
+        face's normal (B*K, F), units of sigma."""
+        at = prev["at"]
+        x = prev["face"] + self.lifter(prev["face"], batched(prev["gaussians"], state), **view)
+        t = x + self.mlp(self.norm(x))
+        point, look = self.shape(t), self.look(t)
+        offset = torch.tanh(point[..., :3])
+        mu = at["mu"] + quat_rotate(at["quat"], at["sigma"] * offset)
+        turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
+        moved = {"mu": mu, "quat": quat_mul(at["quat"], turn), "sigma": at["sigma"]}
+        base = pixel_colours(mu.unflatten(0, state["shape"]).flatten(1, 2), view["image"], view["frame"])
+        inherited = prev["look"]
+        inherited = torch.cat([inherited[..., :3], torch.zeros_like(inherited[..., 3:6]), inherited[..., 6:]], -1)
+        gaussians = dress(moved, inherited + look[..., :LOOK], base.reshape(mu.shape), state)
+        gaussians["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
+        return gaussians, offset[..., 2]
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> a closed surface in a box -> Gaussians on it, scene frame."""
+    """Object slots -> a closed surface in a box -> Gaussians on it, scene frame: the box, then
+    SketchLayer -> SurfaceLayer -> PointLayer on one mesh."""
 
     def __init__(
         self,
@@ -302,21 +396,16 @@ class ObjectDecoder(nn.Module):
         hidden_dim: int,
         image_size: tuple[int, int],
     ):
-        """gaussians_per_slot: unused, the meshes set the counts (kept for older runs' configs)."""
+        """gaussians_per_slot: unused, the mesh sets the count (kept for older runs' configs)."""
         super().__init__()
         self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
         self.mesh = Mesh(*icosphere(MESH_LEVEL))
         self.region = RegionHead(z_dim)
-        self.slot_embed = nn.Linear(z_dim, d)
-        self.dir_embed = mlp(3, d, d)
-        self.sketch_shape, self.sketch_look = ShapeField(z_dim, d), zero_last(mlp(d, d, 6))  # no SH
-        self.surface_layer = RefineLayer(z_dim, d, image_size)
-        self.surface_shape, self.surface_look = zero_last(mlp(d, d, 1)), zero_last(mlp(d, d, LOOK))
+        self.sketch_layer = SketchLayer(z_dim, d)
+        self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
-        # PointHead: offset from the face (3, units of sigma, its axes), a rotation residual (4).
-        self.point_shape, self.point_look = zero_last(mlp(d, d, 7)), zero_last(mlp(d, d, LOOK + 1))
 
     def forward(
         self,
@@ -352,64 +441,15 @@ class ObjectDecoder(nn.Module):
         box["extent"] = extent.unflatten(0, (b, n_slots))
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
-        z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        mesh = self.mesh
 
-        def batched(g: dict) -> dict:  # (B*K, ...) -> (B, K, ...)
-            return {name: x.unflatten(0, state["shape"]) for name, x in g.items()}
+        sketch = self.sketch_layer(slots, self.mesh, state, frame)
+        surface = self.surface_layer(sketch, self.mesh, state, view)
+        points, normal = self.point_layer(surface, state, view)
 
-        # The sketch: the sphere deformed by the slot alone; its faces' appearance from the slot too.
-        p0 = mesh.dirs + self.sketch_shape(slots, mesh.dirs)  # (B*K, V, 3)
-        verts0, faces0 = self.place(p0, mesh, state, frame)
-        h0 = z + self.dir_embed(mesh.face_dirs)  # (B*K, F, d)
-        look0 = F.pad(self.sketch_look(h0), (0, LOOK - 6))  # SH 0
-        sketch = self.dress(faces0, look0, state["colour"], state)
-
-        # The surface: the vertices read view 0 and move along their normals; the faces' appearance.
-        q = self.surface_layer(z + self.dir_embed(mesh.dirs), p0, verts0, mesh, state, view)
-        p = p0.detach()
-        step = torch.tanh(self.surface_shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
-        verts1, faces1 = self.place(p0 + step, mesh, state, frame)
-        h1 = h0 + q[:, mesh.faces].mean(2)
-        look1 = look0 + self.surface_look(h1)
-        surface = self.dress(faces1, look1, state["colour"], state)
-
-        # The points: each face's Gaussian refined at point level, reading view 0 around it.
-        t = self.point_layer(h1, batched(surface), view)
-        point, look = self.point_shape(t), self.point_look(t)
-        mu = faces1["mu"] + quat_rotate(faces1["quat"], faces1["sigma"] * torch.tanh(point[..., :3]))
-        turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
-        moved = {"mu": mu, "quat": quat_mul(faces1["quat"], turn), "sigma": faces1["sigma"]}
-        base = pixel_colours(mu.unflatten(0, state["shape"]).flatten(1, 2), image, frame).reshape(mu.shape)
-        look2 = torch.cat([look1[..., :3], torch.zeros_like(look1[..., 3:6]), look1[..., 6:]], -1)  # colour: pixels'
-        points = self.dress(moved, look2 + look[..., :LOOK], base, state)
-        points["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
         with torch.no_grad():
-            off, weight = torch.tanh(point[..., 2]).abs(), points["opacity"]
+            off, weight = normal.abs(), points["opacity"]
             box["surface_offset"] = ((weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)).unflatten(0, (b, n_slots))
-
-        box["sketch_mesh"] = verts0.detach().unflatten(0, (b, n_slots))
-        box["surface_mesh"] = verts1.detach().unflatten(0, (b, n_slots))
-        return [batched(g) for g in (sketch, surface, points)], box
-
-    @staticmethod
-    def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
-        """Vertices in box coordinates before tanh (B*K, V, 3) -> in the scene (B*K, V, 3), inside the
-        box; their faces' Mesh.frames."""
-        verts = box_position(p, state)
-        centre = verts[:, mesh.faces].mean(2)
-        pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
-        return verts, mesh.frames(verts, pixel)
-
-    @staticmethod
-    def dress(faces: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
-        """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK), base colours
-        (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
-        return {
-            "mu": faces["mu"],
-            "scale": faces["sigma"] * look[..., :3].exp(),
-            "quat": faces["quat"],
-            "opacity": state["presence"][:, None].expand(look.shape[:2]),
-            "rgb": shift_colour(base, look[..., 3:6]),
-            "sh1": look[..., SH1].unflatten(-1, (3, 3)),
-        }
+        box["sketch_mesh"] = sketch["verts"].detach().unflatten(0, (b, n_slots))
+        box["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
+        stages = [sketch["gaussians"], surface["gaussians"], points]
+        return [batched(g, state) for g in stages], box
