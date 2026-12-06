@@ -23,9 +23,9 @@
                 each vertex, self-attention among them, FFN); each vertex moves along its normal, at
                 most its edge length; each face's appearance from its vertices' tokens.
                 The points (point-level refine), reading view 0 again around the new surface: face
-                tokens (PixelLifter, FFN; no self-attention); each Gaussian off its face by at most one
-                sigma and turned, its opacity learned (holes), colour from view 0's pixel under it.
-                Only they may leave the surface.
+                tokens (PixelLifter, self-attention among them, FFN); each Gaussian off its face by at
+                most REACH sigma (two in-plane, one along the normal) and turned, its opacity learned
+                (holes), colour from view 0's pixel under it. Only they may leave the surface.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -69,6 +69,9 @@ REGION_HIDDEN = 64
 # opacity after them.
 LOOK = 15
 SH1 = slice(6, 15)
+# How far a point-level Gaussian may leave its face, units of its sigma, along the face's axes: in-plane
+# (about an edge: to its neighbours, to gather on thin parts), along the normal (staying on the surface).
+REACH = (2.0, 2.0, 1.0)
 # The identity rotation, wxyz.
 IDENTITY = (1.0, 0.0, 0.0, 0.0)
 
@@ -354,26 +357,31 @@ class SurfaceLayer(nn.Module):
 
 class PointLayer(nn.Module):
     """Point-level refine: the face tokens + what each reads of its own slot in view 0 around its
-    Gaussian (PixelLifter) -> FFN; no self-attention. Geometry: each Gaussian off its face by at most
-    one sigma (the face's axes) and turned. Appearance: residuals on the previous look, colour from
-    view 0's pixel under it, its opacity learned (holes)."""
+    Gaussian (PixelLifter) -> a TransformerLayer among the faces (its self-attention knowing where each
+    is: tanh(p) of its centre, its sigma against the box), so the Gaussians can share out the detail.
+    Geometry: each Gaussian off its face by at most REACH sigma (the face's axes) and turned.
+    Appearance: residuals on the previous look, colour from view 0's pixel under it, its opacity
+    learned (holes)."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.norm = nn.LayerNorm(d)
-        self.mlp = mlp(d, 2 * d, d, act=nn.GELU)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) of the face's centre (3), log(sigma / box half size) (3)
+        self.layer = TransformerLayer(d, N_HEADS)
         self.shape = zero_last(mlp(d, d, 7))  # offset (3, units of sigma, the face's axes), rotation residual (4)
         self.look = zero_last(mlp(d, d, LOOK + 1))  # and the opacity
+        self.register_buffer("reach", torch.tensor(REACH), persistent=False)
 
-    def forward(self, prev: dict, state: dict, view: dict) -> tuple[dict, torch.Tensor]:
+    def forward(self, prev: dict, mesh: Mesh, state: dict, view: dict) -> tuple[dict, torch.Tensor]:
         """The previous stage; view 0 -> the final Gaussians (B*K, F, ...), each one's offset along its
         face's normal (B*K, F), units of sigma."""
         at = prev["at"]
-        x = prev["face"] + self.lifter(prev["face"], batched(prev["gaussians"], state), **view)
-        t = x + self.mlp(self.norm(x))
+        read = self.lifter(prev["face"], batched(prev["gaussians"], state), **view)
+        centre = torch.tanh(prev["p"].detach()[:, mesh.faces].mean(2))
+        size = (at["sigma"].detach() / state["extent"][:, None]).log()
+        t = self.layer(prev["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
         point, look = self.shape(t), self.look(t)
-        offset = torch.tanh(point[..., :3])
+        offset = self.reach * torch.tanh(point[..., :3])
         mu = at["mu"] + quat_rotate(at["quat"], at["sigma"] * offset)
         turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
         moved = {"mu": mu, "quat": quat_mul(at["quat"], turn), "sigma": at["sigma"]}
@@ -420,7 +428,7 @@ class ObjectDecoder(nn.Module):
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the surface, the points (the final ones)]; the box {"anchor_init" (B, K, 3),
         "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K), "surface_offset" (B, K): the
-        points' mean distance from their faces along the normal, units of sigma (at most 1),
+        points' mean distance from their faces along the normal, units of sigma (at most REACH's last, 1),
         opacity-weighted, no gradient; "sketch_mesh", "surface_mesh" (B, K, V, 3): those stages' vertices,
         faces self.mesh.faces}; scene frame."""
         b, n_slots = slots.shape[:2]
@@ -444,7 +452,7 @@ class ObjectDecoder(nn.Module):
 
         sketch = self.sketch_layer(slots, self.mesh, state, frame)
         surface = self.surface_layer(sketch, self.mesh, state, view)
-        points, normal = self.point_layer(surface, state, view)
+        points, normal = self.point_layer(surface, self.mesh, state, view)
 
         with torch.no_grad():
             off, weight = normal.abs(), points["opacity"]
