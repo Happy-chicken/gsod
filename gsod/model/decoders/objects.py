@@ -1,7 +1,8 @@
-"""Object decoder: slot -> an initial ellipsoid on the floor -> a closed surface from it -> a Gaussian per face.
+"""Object decoder: slot -> a box standing on the floor -> a closed surface in it -> a Gaussian per face.
 
-1. ellipsoid  EllipsoidHead: centre above anchor_init + a shift, three half axes. Its box (axes /
-              ELLIPSOID_FILL; z from the floor) holds the surface: box coordinates p, through tanh.
+1. box        RegionHead: anchor = anchor_init + a shift along / across the ray, half sizes (ex, ey, ez);
+              x, y: anchor +- (ex, ey), z: [0, 2 ez]. Vertices in box coordinates p, through tanh;
+              the sketch starts as the ellipsoid ELLIPSOID_FILL of the box.
 2. stages     SketchLayer (slot) -> SurfaceLayer x SURFACE_STEPS (vertices move) -> PointLayer (Gaussians
               leave the surface, opacity). Sketch and surface Gaussians sit on the mesh.
 
@@ -30,11 +31,11 @@ AREA_FULL = 0.006
 # Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
 # Initial ellipsoid half axis (units of R); its share of its box's half sizes.
-AXES_INIT = 0.2
+BOX_INIT = 0.25
 ELLIPSOID_FILL = 0.75
 # SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge).
 SURFACE_STEPS = 3
-# Transformer heads; EllipsoidHead MLP width.
+# Transformer heads; RegionHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
 # Max offset of a point-level Gaussian from its face, units of sigma: in-plane (2), normal (1).
@@ -73,9 +74,9 @@ def init_attention_anchor(
     return p @ points, p @ colours
 
 
-class EllipsoidHead(nn.Module):
-    """Slot -> the initial ellipsoid: anchor (anchor_init + a shift along / across view 0's ray), half
-    axes; units of AXES_INIT, zero at first."""
+class RegionHead(nn.Module):
+    """Slot -> the box: anchor = anchor_init + shift along / across view 0's ray, half sizes; units of
+    BOX_INIT, zero at first (a box of half side BOX_INIT at anchor_init)."""
 
     def __init__(self, z_dim: int):
         super().__init__()
@@ -84,13 +85,13 @@ class EllipsoidHead(nn.Module):
     def forward(
         self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half axes (K, 3)."""
+        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
         raw = self.mlp(slots)
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
-        shift = AXES_INIT * raw[:, :2]
+        shift = BOX_INIT * raw[:, :2]
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        return anchor, AXES_INIT * torch.exp(raw[:, 2:])
+        return anchor, BOX_INIT * torch.exp(raw[:, 2:])
 
 
 def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
@@ -241,7 +242,7 @@ class ObjectDecoder(nn.Module):
         d = int(hidden_dim)
         self.d = d
         self.mesh = Mesh(*icosphere(MESH_LEVEL))
-        self.ellipsoid = EllipsoidHead(z_dim)
+        self.region = RegionHead(z_dim)
         self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs)
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
@@ -255,23 +256,23 @@ class ObjectDecoder(nn.Module):
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, each surface
-        step, points] Gaussians (B, K, F, ...); pose (anchor_init, anchor, axes, presence, surface_offset, meshes)."""
+        step, points] Gaussians (B, K, F, ...); pose (anchor_init, anchor, extent, presence, surface_offset, meshes)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         pose = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, axes = self.ellipsoid(slots, anchor_init, ray)
+        anchor, extent = self.region(slots, anchor_init, ray)
         state = {
             "anchor": anchor,
-            "extent": axes / ELLIPSOID_FILL,  # the box's half sizes
+            "extent": extent,
             "colour": colour[:, None],
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
         }
         pose["anchor"] = anchor.unflatten(0, (b, n_slots))
-        pose["axes"] = axes.unflatten(0, (b, n_slots))
+        pose["extent"] = extent.unflatten(0, (b, n_slots))
         pose["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
