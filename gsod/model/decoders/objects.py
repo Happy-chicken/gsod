@@ -1,7 +1,7 @@
 """Object decoder: slot -> an initial ellipsoid on the floor -> a closed surface from it -> a Gaussian per face.
 
-1. ellipsoid  EllipsoidHead: centre above anchor_init + a shift, three half axes; vertices p in its
-              coordinates (unit sphere at first), bottom on the floor.
+1. ellipsoid  EllipsoidHead: centre above anchor_init + a shift, three half axes. Its box (axes /
+              ELLIPSOID_FILL; z from the floor) holds the surface: box coordinates p, through tanh.
 2. stages     SketchLayer (slot) -> SurfaceLayer x SURFACE_STEPS (vertices move) -> PointLayer (Gaussians
               leave the surface, opacity). Sketch and surface Gaussians sit on the mesh.
 
@@ -33,10 +33,9 @@ from gsod.utils.geometry import (
 AREA_FULL = 0.006
 # Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
-# Initial ellipsoid half axis (units of R).
+# Initial ellipsoid half axis (units of R); its share of its box's half sizes.
 AXES_INIT = 0.2
-# Vertices stay above the floor's Gaussians through a softplus this sharp (1 / units of R).
-FLOOR_SHARPNESS = 100.0
+ELLIPSOID_FILL = 0.75
 # SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge).
 SURFACE_STEPS = 3
 # Transformer heads; EllipsoidHead MLP width.
@@ -102,16 +101,18 @@ class EllipsoidHead(nn.Module):
         return anchor, AXES_INIT * torch.exp(raw[:, 2:])
 
 
-def ellipsoid_position(p: torch.Tensor, state: dict) -> torch.Tensor:
-    """Ellipsoid coordinates (B*K, N, 3) -> scene (B*K, N, 3): linear, z from the floor, kept above it."""
-    axes = state["axes"][:, None]
-    xy = state["anchor"][:, None] + axes[..., :2] * p[..., :2]
-    z = axes[..., 2:] * (p[..., 2:] + 1.0) - BACKGROUND_THICKNESS
-    return torch.cat([xy, BACKGROUND_THICKNESS + F.softplus(z, beta=FLOOR_SHARPNESS)], -1)
+def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
+    """Box coordinates before tanh (B*K, N, 3) -> scene (B*K, N, 3), inside the box."""
+    t = torch.tanh(p)  # position in the box, [-1, 1]^3
+    xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
+    # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
+    lo = BACKGROUND_THICKNESS
+    hi = (2.0 * state["extent"][:, 2])[:, None, None]
+    return torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
 
 
 class ShapeField(nn.Module):
-    """Unicorn's deformation field: slot, sphere direction -> 3D offset (ellipsoid coordinates), 0 at first."""
+    """Unicorn's deformation field: slot, sphere direction -> 3D offset (box coordinates), 0 at first."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
@@ -126,7 +127,7 @@ class ShapeField(nn.Module):
 
 @dataclass
 class Geometry:
-    """A slot's shape (B*K, ...): mesh vertices p (V, 3, ellipsoid coordinates) and verts (V, 3, scene); a
+    """A slot's shape (B*K, ...): mesh vertices p (V, 3, box coordinates before tanh) and verts (V, 3, scene); a
     frame per Gaussian: mu (F, 3), quat (F, 4), sigma (F, 1)."""
 
     p: torch.Tensor
@@ -185,8 +186,8 @@ def unflatten_slots(g: dict, state: dict) -> dict:
 
 
 def mesh_to_scene(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> Geometry:
-    """Vertices in ellipsoid coordinates (B*K, V, 3) -> the geometry: them in the scene, their faces' frames."""
-    verts = ellipsoid_position(p, state)
+    """Vertices in box coordinates (B*K, V, 3) -> the geometry: them in the scene, their faces' frames."""
+    verts = box_position(p, state)
     centre = verts[:, mesh.faces].mean(2)
     pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
     return Geometry(p=p, verts=verts, **mesh.frames(verts, pixel))
@@ -195,8 +196,10 @@ def mesh_to_scene(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -
 class SketchLayer(nn.Module):
     """Slot -> the initial ellipsoid + ShapeField; per-face log-scales and colour (no SH)."""
 
-    def __init__(self, z_dim: int, d: int):
+    def __init__(self, z_dim: int, d: int, dirs: torch.Tensor):
         super().__init__()
+        # Box coordinates of the initial ellipsoid: through tanh, exactly ELLIPSOID_FILL of the box.
+        self.register_buffer("ellipsoid", torch.atanh(ELLIPSOID_FILL * dirs), persistent=False)
         self.slot_embed = nn.Linear(z_dim, d)
         self.dir_embed = mlp(3, d, d)
         self.shape = ShapeField(z_dim, d)
@@ -205,7 +208,7 @@ class SketchLayer(nn.Module):
     def forward(self, slots: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[Object, dict]:
         """Object slots (B*K, C) -> the sketch, its tokens."""
         z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        p = mesh.dirs + self.shape(slots, mesh.dirs)
+        p = self.ellipsoid + self.shape(slots, mesh.dirs)
         face = z + self.dir_embed(mesh.face_dirs)
         look = self.look(face)
         appearance = Appearance(
@@ -225,7 +228,7 @@ class SurfaceLayer(nn.Module):
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # p (3), log((mean edge + pixel) / half axes) (3)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log((mean edge + pixel) / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
         self.shape = zero_last(mlp(d, d, 1))
         self.look = zero_last(mlp(d, d, LOOK))
@@ -243,8 +246,8 @@ class SurfaceLayer(nn.Module):
         }
         surface = unflatten_slots(prev.gaussians(), state)  # the previous closed surface hides its far side
         read = self.lifter(tokens["vertex"], unflatten_slots(around, state), surface, **view)
-        size = ((spacing + pixel) / state["axes"][:, None]).log()
-        q = self.layer(tokens["vertex"] + read, self.pos_embed(torch.cat([geo.p.detach(), size], -1)))
+        size = ((spacing + pixel) / state["extent"][:, None]).log()
+        q = self.layer(tokens["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(geo.p.detach()), size], -1)))
 
         p = geo.p.detach()
         p = geo.p + torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
@@ -260,7 +263,7 @@ class PointLayer(nn.Module):
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # p of the face's centre (3), log(sigma / half axes) (3)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) of the face's centre (3), log(sigma / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
         self.shape = zero_last(mlp(d, d, 7))  # offset (3, units of sigma, the face's axes), rotation residual (4)
         self.look = zero_last(mlp(d, d, LOOK + 1))  # and the opacity
@@ -272,8 +275,8 @@ class PointLayer(nn.Module):
         geo = prev.geometry
         surface = unflatten_slots(prev.gaussians(), state)
         read = self.lifter(tokens["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
-        centre = geo.p.detach()[:, mesh.faces].mean(2)
-        size = (geo.sigma.detach() / state["axes"][:, None]).log()
+        centre = torch.tanh(geo.p.detach()[:, mesh.faces].mean(2))
+        size = (geo.sigma.detach() / state["extent"][:, None]).log()
         t = self.layer(tokens["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
         point, look = self.shape(t), self.look(t)
         offset = self.reach * torch.tanh(point[..., :3])
@@ -299,7 +302,7 @@ class ObjectDecoder(nn.Module):
         self.d = d
         self.mesh = Mesh(*icosphere(MESH_LEVEL))
         self.ellipsoid = EllipsoidHead(z_dim)
-        self.sketch_layer = SketchLayer(z_dim, d)
+        self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs)
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
 
@@ -322,7 +325,7 @@ class ObjectDecoder(nn.Module):
         anchor, axes = self.ellipsoid(slots, anchor_init, ray)
         state = {
             "anchor": anchor,
-            "axes": axes,
+            "extent": axes / ELLIPSOID_FILL,  # the box's half sizes
             "colour": colour[:, None],
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
