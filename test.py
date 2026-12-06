@@ -3,8 +3,8 @@
 
     python test.py --dataset clevr567 --split test --suffix best
 
-Writes metrics.json, scenes.csv, slots.csv, sc####/*.png to
-<checkpoint>/renders/<split>_<suffix>.
+Writes metrics.json, scenes.csv, slots.csv, sc####/*.png and each object's surface meshes
+sc####/slot*_{sketch,surface}.obj to <checkpoint>/renders/<split>_<suffix>.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from gsod.eval.evaluate import (
 )
 from gsod.eval.visualize import WANDB_PROJECT, panels, save_panels, scene_images, wandb_images, wandb_slot_table
 from gsod.model import load_model
-from gsod.utils.io import latest_run_dir
+from gsod.utils.io import export_meshes, latest_run_dir
 
 IMAGE_SCENES = 16
 WORST_SCENES = 8
@@ -46,7 +46,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--suffix", default="latest", help="checkpoint suffix")
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
     parser.add_argument("--out", default=None, help="output directory for PNGs")
-    parser.add_argument("--no-render", action="store_true", help="skip the PNG renders")
+    parser.add_argument("--no-render", action="store_true", help="skip the PNG renders and meshes")
     parser.add_argument("--scenes", type=int, default=None, help="first N scenes of the split")
     return parser.parse_args()
 
@@ -115,7 +115,9 @@ def main() -> None:
         for i in range(len(dataset)):
             rec = collect(model, dataset[i], device)
             save_panels(panels(rec, slot_table(rec)), out / f"sc{rec['scene']:04d}")
-        print(f"wrote the panels of {len(dataset)} scenes to {out}")
+            meshes = {name: torch.as_tensor(rec[f"{name}_mesh"])[None] for name in ("sketch", "surface")}
+            export_meshes(out / f"sc{rec['scene']:04d}", meshes, model.obj_decoder.mesh.faces)
+        print(f"wrote the panels and meshes of {len(dataset)} scenes to {out}")
 
 
 def _write_csv(path: Path, rows: list[dict], columns: list[str] | None = None) -> None:

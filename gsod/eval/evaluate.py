@@ -123,6 +123,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
         "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
         **{key: np_(result[key]) if key in result else None for key in ("depth", "normal", "depth_normal")},
+        **{key: np_(result[key]) if key in result else None for key in ("sketch_mesh", "surface_mesh")},  # (K-1, V, 3)
         "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
         "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
