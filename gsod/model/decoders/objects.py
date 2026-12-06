@@ -19,13 +19,11 @@ from torch import nn
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
 from gsod.model.decoders.lifter import PixelLifter
+from gsod.model.decoders.mesh import Mesh, icosphere
 from gsod.utils.geometry import (
     SceneFrame,
     camera_directions,
-    icosphere,
-    mesh_edges,
     pixel_size,
-    quat_from_matrix,
     quat_mul,
     quat_rotate,
 )
@@ -114,62 +112,12 @@ def ellipsoid_position(p: torch.Tensor, state: dict) -> torch.Tensor:
     return torch.cat([xy, BACKGROUND_THICKNESS + F.softplus(z, beta=FLOOR_SHARPNESS)], -1)
 
 
-def _length(x: torch.Tensor) -> torch.Tensor:
-    """|x| over the last dim, kept; its gradient finite at 0."""
-    return (x.square().sum(-1, keepdim=True) + 1e-12).sqrt()
-
-
 def zero_last(net: nn.Sequential) -> nn.Sequential:
     """net, its last layer zero: its output 0 at first."""
     with torch.no_grad():
         net[-1].weight.zero_()
         net[-1].bias.zero_()
     return net
-
-
-class Mesh(nn.Module):
-    """A closed triangle mesh (genus 0) of fixed connectivity, its vertices given by their
-    directions on the unit sphere (its template): buffers only."""
-
-    def __init__(self, dirs: torch.Tensor, faces: torch.Tensor):
-        super().__init__()
-        edges = mesh_edges(faces)
-        assert dirs.shape[0] - edges.shape[0] + faces.shape[0] == 2, "not a closed genus-0 mesh"
-        degree = torch.zeros(dirs.shape[0]).index_add(0, edges.flatten(), torch.ones(edges.numel()))
-        x = dirs[faces]
-        self.register_buffer("dirs", dirs, persistent=False)  # (V, 3)
-        self.register_buffer("faces", faces, persistent=False)  # (F, 3)
-        self.register_buffer("edges", edges, persistent=False)  # (E, 2)
-        self.register_buffer("degree", degree[:, None], persistent=False)  # (V, 1)
-        self.register_buffer("face_dirs", F.normalize(x.mean(1), dim=-1), persistent=False)  # (F, 3)
-        self.register_buffer("face_edge", F.normalize(x[:, 1] - x[:, 0], dim=-1), persistent=False)  # (F, 3)
-
-    def vertex_normals(self, x: torch.Tensor) -> torch.Tensor:
-        """Vertices (B*K, V, 3) -> unit normals (B*K, V, 3), their faces' area-weighted."""
-        corners = x[:, self.faces]
-        cross = torch.cross(corners[:, :, 1] - corners[:, :, 0], corners[:, :, 2] - corners[:, :, 0], dim=-1)
-        summed = torch.zeros_like(x).index_add(1, self.faces.flatten(), cross.repeat_interleave(3, 1))
-        return summed / _length(summed)
-
-    def spacing(self, x: torch.Tensor) -> torch.Tensor:
-        """Vertices (B*K, V, 3) -> the mean length of the edges at each (B*K, V, 1)."""
-        length = _length(x[:, self.edges[:, 0]] - x[:, self.edges[:, 1]])  # (B*K, E, 1)
-        total = torch.zeros_like(x[..., :1]).index_add(1, self.edges.flatten(), length.repeat_interleave(2, 1))
-        return total / self.degree
-
-    def frames(self, verts: torch.Tensor, pixel: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Vertices (B*K, V, 3), a view-0 pixel per face (B*K, F, 1) -> per face "mu" (centre), "quat"
-        (first edge, normal last), "sigma" (pixel + half the mean edge)."""
-        x = verts[:, self.faces]  # (B*K, F, 3, 3)
-        e01, e12, e20 = x[:, :, 1] - x[:, :, 0], x[:, :, 2] - x[:, :, 1], x[:, :, 0] - x[:, :, 2]
-        normal = torch.cross(e01, -e20, dim=-1) + pixel * self.face_dirs
-        normal = normal / _length(normal)
-        tangent = e01 + pixel * self.face_edge
-        tangent = tangent - (tangent * normal).sum(-1, keepdim=True) * normal
-        tangent = tangent / _length(tangent)
-        rot = torch.stack([tangent, torch.cross(normal, tangent, dim=-1), normal], -1)  # columns: the axes
-        mean_edge = (_length(e01) + _length(e12) + _length(e20)) / 3.0
-        return {"mu": x.mean(2), "quat": quat_from_matrix(rot), "sigma": pixel + 0.5 * mean_edge}
 
 
 class ShapeField(nn.Module):
@@ -210,12 +158,12 @@ class TransformerLayer(nn.Module):
 # appearance (F, LOOK); tokens "vertex" (V, d) and "face" (F, d); "gaussians" one per face.
 
 
-def batched(g: dict, state: dict) -> dict:
+def unflatten_slots(g: dict, state: dict) -> dict:
     """(B*K, ...) -> (B, K, ...)."""
     return {name: x.unflatten(0, state["shape"]) for name, x in g.items()}
 
 
-def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
+def mesh_to_scene(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
     """Vertices in ellipsoid coordinates (B*K, V, 3) -> in the scene (B*K, V, 3); their faces' Mesh.frames."""
     verts = ellipsoid_position(p, state)
     centre = verts[:, mesh.faces].mean(2)
@@ -223,7 +171,7 @@ def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[
     return verts, mesh.frames(verts, pixel)
 
 
-def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
+def face_gaussians(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
     """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK), base colours
     (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
     return {
@@ -250,7 +198,7 @@ class SketchLayer(nn.Module):
         """Object slots (B*K, C) -> the stage (see above)."""
         z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
         p = mesh.dirs + self.shape(slots, mesh.dirs)
-        verts, at = place(p, mesh, state, frame)
+        verts, at = mesh_to_scene(p, mesh, state, frame)
         face = z + self.dir_embed(mesh.face_dirs)
         look = F.pad(self.look(face), (0, LOOK - 6))  # SH 0
         return {
@@ -260,7 +208,7 @@ class SketchLayer(nn.Module):
             "look": look,
             "vertex": z + self.dir_embed(mesh.dirs),
             "face": face,
-            "gaussians": dress(at, look, state["colour"], state),
+            "gaussians": face_gaussians(at, look, state["colour"], state),
         }
 
 
@@ -286,14 +234,14 @@ class SurfaceLayer(nn.Module):
             "scale": (0.5 * spacing + pixel).expand_as(verts),
             "quat": verts.new_tensor(IDENTITY).expand(*verts.shape[:-1], 4),
         }
-        surface = batched(prev["gaussians"], state)  # the previous closed surface hides its far side
-        read = self.lifter(prev["vertex"], batched(around, state), surface, **view)
+        surface = unflatten_slots(prev["gaussians"], state)  # the previous closed surface hides its far side
+        read = self.lifter(prev["vertex"], unflatten_slots(around, state), surface, **view)
         size = ((spacing + pixel) / state["axes"][:, None]).log()
         q = self.layer(prev["vertex"] + read, self.pos_embed(torch.cat([prev["p"].detach(), size], -1)))
 
         p = prev["p"].detach()
         p = prev["p"] + torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
-        verts, at = place(p, mesh, state, view["frame"])
+        verts, at = mesh_to_scene(p, mesh, state, view["frame"])
         face = prev["face"] + q[:, mesh.faces].mean(2)
         look = prev["look"] + self.look(face)
         return {
@@ -303,7 +251,7 @@ class SurfaceLayer(nn.Module):
             "look": look,
             "vertex": q,
             "face": face,
-            "gaussians": dress(at, look, state["colour"], state),
+            "gaussians": face_gaussians(at, look, state["colour"], state),
         }
 
 
@@ -324,7 +272,7 @@ class PointLayer(nn.Module):
         """The previous stage; view 0 -> the final Gaussians (B*K, F, ...), each one's offset along its
         face's normal (B*K, F), units of sigma."""
         at = prev["at"]
-        surface = batched(prev["gaussians"], state)
+        surface = unflatten_slots(prev["gaussians"], state)
         read = self.lifter(prev["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
         centre = prev["p"].detach()[:, mesh.faces].mean(2)
         size = (at["sigma"].detach() / state["axes"][:, None]).log()
@@ -334,7 +282,7 @@ class PointLayer(nn.Module):
         mu = at["mu"] + quat_rotate(at["quat"], at["sigma"] * offset)
         turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
         moved = {"mu": mu, "quat": quat_mul(at["quat"], turn), "sigma": at["sigma"]}
-        gaussians = dress(moved, prev["look"] + look[..., :LOOK], state["colour"], state)
+        gaussians = face_gaussians(moved, prev["look"] + look[..., :LOOK], state["colour"], state)
         gaussians["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
         return gaussians, offset[..., 2]
 
@@ -401,4 +349,4 @@ class ObjectDecoder(nn.Module):
         pose["sketch_mesh"] = sketch["verts"].detach().unflatten(0, (b, n_slots))
         pose["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
         stages = [stage["gaussians"] for stage in surfaces] + [points]
-        return [batched(g, state) for g in stages], pose
+        return [unflatten_slots(g, state) for g in stages], pose
