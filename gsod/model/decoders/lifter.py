@@ -9,7 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.utils.geometry import SceneFrame, project, quat_rotate, sphere_directions
+from gsod.structures.frame import SceneFrame
+from gsod.utils.geometry import project, quat_rotate, sphere_directions
 from gsod.utils.splatter import EPS2D
 
 N_POINTS = 4  # learned points per head, besides the centre

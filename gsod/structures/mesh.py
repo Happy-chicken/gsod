@@ -11,6 +11,7 @@ from torch import nn
 
 from gsod.utils.geometry import quat_from_matrix
 
+
 def mesh_edges(faces: torch.Tensor) -> torch.Tensor:
     """Faces (F, 3) -> each edge once (E, 2), its two vertices in increasing order."""
     edges = torch.cat([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]).sort(-1).values

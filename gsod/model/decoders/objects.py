@@ -11,7 +11,7 @@ Opacity x presence (attention area / AREA_FULL, at most 1): the attention decide
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -20,14 +20,10 @@ from torch import nn
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import TransformerLayer, colour_logit, mlp, zero_last
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.decoders.mesh import Mesh, icosphere
-from gsod.utils.geometry import (
-    SceneFrame,
-    camera_directions,
-    pixel_size,
-    quat_mul,
-    quat_rotate,
-)
+from gsod.structures.frame import SceneFrame, pixel_size
+from gsod.structures.mesh import Mesh, icosphere
+from gsod.structures.object import LOOK, Appearance, Geometry, Object
+from gsod.utils.geometry import camera_directions, quat_mul, quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
@@ -41,10 +37,6 @@ SURFACE_STEPS = 3
 # Transformer heads; EllipsoidHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
-# A face's appearance (LookHead): log-scales (3), colour residual (3), SH degree 1 (9); the points'
-# opacity after them.
-LOOK = 15
-SH1 = slice(6, 15)
 # Max offset of a point-level Gaussian from its face, units of sigma: in-plane (2), normal (1).
 REACH = (2.0, 2.0, 1.0)
 # The identity rotation, wxyz.
@@ -123,58 +115,6 @@ class ShapeField(nn.Module):
     def forward(self, slots: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
         """slots (B*K, C), dirs (V, 3) -> (B*K, V, 3)."""
         return self.mlp(torch.relu(self.from_dir(dirs) + self.from_slot(slots)[:, None]))
-
-
-@dataclass
-class Geometry:
-    """A slot's shape (B*K, ...): mesh vertices p (V, 3, box coordinates before tanh) and verts (V, 3, scene); a
-    frame per Gaussian: mu (F, 3), quat (F, 4), sigma (F, 1)."""
-
-    p: torch.Tensor
-    verts: torch.Tensor
-    mu: torch.Tensor
-    quat: torch.Tensor
-    sigma: torch.Tensor
-
-
-@dataclass
-class Appearance:
-    """Per Gaussian (B*K, F, ...): log-scales (3, units of sigma), colour logit (3), SH degree 1 (3, 3),
-    opacity."""
-
-    log_scale: torch.Tensor
-    colour: torch.Tensor
-    sh1: torch.Tensor
-    opacity: torch.Tensor
-
-    def shifted(self, residual: torch.Tensor) -> Appearance:
-        """Residual (B*K, F, LOOK): log-scales, colour logit, SH -> this appearance moved by it."""
-        return replace(
-            self,
-            log_scale=self.log_scale + residual[..., :3],
-            colour=self.colour + residual[..., 3:6],
-            sh1=self.sh1 + residual[..., SH1].unflatten(-1, (3, 3)),
-        )
-
-
-@dataclass
-class Object:
-    """A slot's Gaussians as geometry and appearance (B*K, ...)."""
-
-    geometry: Geometry
-    appearance: Appearance
-
-    def gaussians(self) -> dict[str, torch.Tensor]:
-        """-> the splatter's Gaussians (B*K, F, ...)."""
-        geo, look = self.geometry, self.appearance
-        return {
-            "mu": geo.mu,
-            "scale": geo.sigma * look.log_scale.exp(),
-            "quat": geo.quat,
-            "opacity": look.opacity,
-            "rgb": torch.sigmoid(look.colour),
-            "sh1": look.sh1,
-        }
 
 
 # Each layer also passes on its tokens: "vertex" (B*K, V, d), "face" (B*K, F, d).

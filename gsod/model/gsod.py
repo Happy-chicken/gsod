@@ -11,7 +11,7 @@ batch of scenes at once.
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
 
-Decoders work in view 0's scene frame (utils/geometry.py). Slot 0 is the
+Decoders work in view 0's scene frame (structures/frame.py). Slot 0 is the
 background.
 """
 
@@ -24,7 +24,8 @@ from torch import nn
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
-from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
+from gsod.structures.frame import SceneFrame, points_to_world, scene_frame, to_world
+from gsod.utils.geometry import default_intrinsics
 from gsod.utils.splatter import splat
 
 # Views the earlier stages' renders (the sketch, each surface step) cover in training: view 0 and the next
