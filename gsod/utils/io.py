@@ -210,7 +210,7 @@ def export_meshes(
 
 def main() -> None:
     """Gaussians and the objects' surface meshes of the first scenes of a split ->
-    <checkpoint>/ply/<split>_<suffix>/sc####/*.ply, slot*_{sketch,surface}.obj."""
+    <checkpoint>/ply/<split>_<suffix>/sc####/*.ply, slot*_{sketch,surface}.obj; the shared template.obj."""
     import argparse
 
     from gsod.configs import DATASETS, config_for, run_config
@@ -253,7 +253,8 @@ def main() -> None:
         export_gaussians(out / f"sc{scene:04d}", caught["objects"], caught["background"], min_opacity=args.min_opacity)
         meshes = {name: outputs[f"{name}_mesh"] for name in ("sketch", "surface")}
         export_meshes(out / f"sc{scene:04d}", meshes, model.obj_decoder.mesh.faces)
-    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply, slot*_{{sketch,surface}}.obj")
+    write_obj(out / "template.obj", model.obj_decoder.template(), model.obj_decoder.mesh.faces)
+    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply, slot*_{{sketch,surface}}.obj; {out}/template.obj")
 
 
 if __name__ == "__main__":

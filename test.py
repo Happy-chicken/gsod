@@ -32,7 +32,7 @@ from gsod.eval.evaluate import (
 )
 from gsod.eval.visualize import WANDB_PROJECT, panels, save_panels, scene_images, wandb_images, wandb_slot_table
 from gsod.model import load_model
-from gsod.utils.io import export_meshes, latest_run_dir
+from gsod.utils.io import export_meshes, latest_run_dir, write_obj
 
 IMAGE_SCENES = 16
 WORST_SCENES = 8
@@ -117,7 +117,8 @@ def main() -> None:
             save_panels(panels(rec, slot_table(rec)), out / f"sc{rec['scene']:04d}")
             meshes = {name: torch.as_tensor(rec[f"{name}_mesh"])[None] for name in ("sketch", "surface")}
             export_meshes(out / f"sc{rec['scene']:04d}", meshes, model.obj_decoder.mesh.faces)
-        print(f"wrote the panels and meshes of {len(dataset)} scenes to {out}")
+        write_obj(out / "template.obj", model.obj_decoder.template(), model.obj_decoder.mesh.faces)
+        print(f"wrote the panels and meshes of {len(dataset)} scenes, and template.obj, to {out}")
 
 
 def _write_csv(path: Path, rows: list[dict], columns: list[str] | None = None) -> None:

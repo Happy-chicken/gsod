@@ -4,11 +4,14 @@
                 camera) meets the floor z = 0; their attention-weighted mean
                 = anchor_init, the starting point on the floor.
 2. box          RegionHead: anchor = anchor_init + learned shift along /
-                across the ray (on the floor); half sizes (ex, ey, ez). The
-                box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
-                centre is at height ez.
+                across the ray (on the floor); half sizes (ex, ey, ez); a yaw
+                about +z (relative to the ray). In its own frame (turned by the
+                yaw) the box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so
+                its centre is at height ez.
 3. surface      an icosphere deformed inside the box (Unicorn's template), vertices in box
-                coordinates p before tanh; one Gaussian per face.
+                coordinates p before tanh: the sphere + a template shared by every object (the
+                category's shape, in the box's frame) + the object's own deformation; one
+                Gaussian per face.
 4. stages       SketchLayer (slot alone) -> SurfaceLayer (moves the vertices) -> PointLayer (moves
                 each Gaussian a little, learns its opacity); each a geometry and an appearance MLP.
 
@@ -36,6 +39,8 @@ from gsod.utils.geometry import (
     quat_from_matrix,
     quat_mul,
     quat_rotate,
+    rotate_sh1,
+    yaw_matrix,
 )
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -87,14 +92,16 @@ def init_attention_anchor(
     return p @ points, p @ colours
 
 
-def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
-    """Anchor on the floor (..., 2), half sizes (..., 3) -> 8 corners (..., 8, 3);
+def box_corners(anchor: torch.Tensor, extent: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
+    """Anchor on the floor (..., 2), half sizes (..., 3), yaw (...) -> 8 corners (..., 8, 3);
     0-3 bottom, 4-7 top, both counter-clockwise."""
     sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
     sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
     top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
-    x = anchor[..., None, 0] + sx * extent[..., None, 0]
-    y = anchor[..., None, 1] + sy * extent[..., None, 1]
+    dx, dy = sx * extent[..., None, 0], sy * extent[..., None, 1]  # in the box's frame
+    c, s = torch.cos(yaw)[..., None], torch.sin(yaw)[..., None]
+    x = anchor[..., None, 0] + c * dx - s * dy
+    y = anchor[..., None, 1] + s * dx + c * dy
     z = 2.0 * top * extent[..., None, 2]
     return torch.stack([x, y, z], -1)
 
@@ -102,32 +109,37 @@ def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
 class RegionHead(nn.Module):
     """Slot -> the box: anchor = anchor_init + shift along / across view 0's
     ray, half sizes; in units of BOX_INIT, zero at first (a box of half side
-    BOX_INIT at anchor_init)."""
+    BOX_INIT at anchor_init); yaw = the ray's + an angle (a (cos, sin) pair: no jump at +-pi), 0 at
+    first (the box's x along the ray)."""
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
+        self.mlp = mlp(z_dim, REGION_HIDDEN, 7)  # shift along, shift across, log (ex, ey, ez), yaw (cos, sin)
         with torch.no_grad():
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
+            self.mlp[-1].bias[5] = 1.0  # yaw: 0 relative to the ray
 
     def forward(
         self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3),
+        yaw (K,)."""
         raw = self.mlp(slots)
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
         shift = BOX_INIT * raw[:, :2]
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        extent = BOX_INIT * torch.exp(raw[:, 2:])
-        return anchor, extent
+        extent = BOX_INIT * torch.exp(raw[:, 2:5])
+        yaw = torch.atan2(along[:, 1], along[:, 0]) + torch.atan2(raw[:, 6], raw[:, 5])
+        return anchor, extent, yaw
 
 
 def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
     """Box coordinates before tanh (B*K, N, 3) -> centres (B*K, N, 3), inside the box."""
-    t = torch.tanh(p)  # position in the box, [-1, 1]^3
-    xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
+    t = torch.tanh(p)  # position in the box, [-1, 1]^3, its own frame
+    local = state["extent"][:, None, :2] * t[..., :2]
+    xy = state["anchor"][:, None] + local @ state["turn"][:, :2, :2].mT
     # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
     lo = BACKGROUND_THICKNESS
     hi = (2.0 * state["extent"][:, 2])[:, None, None]
@@ -245,23 +257,24 @@ def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[
 
 
 def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
-    """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK), base colours
-    (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
+    """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK; SH in the box's
+    frame), base colours (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
     return {
         "mu": at["mu"],
         "scale": at["sigma"] * look[..., :3].exp(),
         "quat": at["quat"],
         "opacity": state["presence"][:, None].expand(look.shape[:2]),
         "rgb": shift_colour(base, look[..., 3:6]),
-        "sh1": look[..., SH1].unflatten(-1, (3, 3)),
+        "sh1": rotate_sh1(look[..., SH1].unflatten(-1, (3, 3)), state["turn"]),
     }
 
 
 class SketchLayer(nn.Module):
-    """From the slot alone: ShapeField; per-face log-scales and colour (no SH)."""
+    """From the slot alone: the shared template + ShapeField; per-face log-scales and colour (no SH)."""
 
-    def __init__(self, z_dim: int, d: int):
+    def __init__(self, z_dim: int, d: int, n_verts: int):
         super().__init__()
+        self.template = nn.Parameter(torch.zeros(n_verts, 3))  # shared by every object, box coordinates
         self.slot_embed = nn.Linear(z_dim, d)
         self.dir_embed = mlp(3, d, d)
         self.shape = ShapeField(z_dim, d)
@@ -270,7 +283,7 @@ class SketchLayer(nn.Module):
     def forward(self, slots: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> dict:
         """Object slots (B*K, C) -> the stage (see above)."""
         z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        p = mesh.dirs + self.shape(slots, mesh.dirs)
+        p = mesh.dirs + self.template + self.shape(slots, mesh.dirs)
         verts, at = place(p, mesh, state, frame)
         face = z + self.dir_embed(mesh.face_dirs)
         look = F.pad(self.look(face), (0, LOOK - 6))  # SH 0
@@ -376,7 +389,7 @@ class ObjectDecoder(nn.Module):
         self.d = d
         self.mesh = Mesh(*icosphere(MESH_LEVEL))
         self.region = RegionHead(z_dim)
-        self.sketch_layer = SketchLayer(z_dim, d)
+        self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs.shape[0])
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
 
@@ -389,7 +402,7 @@ class ObjectDecoder(nn.Module):
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, surface,
-        points] Gaussians (B, K, F, ...); box {"anchor_init", "anchor", "extent", "presence",
+        points] Gaussians (B, K, F, ...); box {"anchor_init", "anchor", "extent", "yaw", "presence",
         "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh"}."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
@@ -397,16 +410,18 @@ class ObjectDecoder(nn.Module):
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, extent = self.region(slots, anchor_init, ray)
+        anchor, extent, yaw = self.region(slots, anchor_init, ray)
         state = {
             "anchor": anchor,
             "extent": extent,
+            "turn": yaw_matrix(yaw),  # the box's frame -> the scene's
             "colour": colour[:, None],
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
+        box["yaw"] = yaw.unflatten(0, (b, n_slots))
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
@@ -421,3 +436,7 @@ class ObjectDecoder(nn.Module):
         box["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
         stages = [sketch["gaussians"], surface["gaussians"], points]
         return [batched(g, state) for g in stages], box
+
+    def template(self) -> torch.Tensor:
+        """The shared template's vertices (V, 3) in the box, its own frame: [-1, 1]^3, z up."""
+        return torch.tanh(self.mesh.dirs + self.sketch_layer.template).detach()
