@@ -107,8 +107,9 @@ class GSODTraining(L.LightningModule):
         # Batches seen. Noise annealed by scenes seen.
         step = (self.start_epoch + self.current_epoch) * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
-        outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
+        self.model.obj_decoder.set_progress(progress)
+        outputs = self.model(images, cams, ks)
         loss, terms = self.criterion(outputs, images, progress)
         for name, value in terms.items():
             self.log(f"train/{name}", value, prog_bar=name == "recon", batch_size=1)

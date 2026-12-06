@@ -43,6 +43,12 @@ SCALE_INIT = 0.25
 FLOOR_SHARPNESS = 100.0
 # Half axes of the initial surface; x longest, so a quarter turn is not a swap of sizes.
 ELLIPSOID = (1.0, 0.75, 1.0)
+# Unicorn's progressive conditioning (fractions of training): at first pose and template alone; the
+# shape code opens to CODE_DIMS[i] dims at CODE_STEPS[i], all at the last; appearance, then moves, after.
+CODE_STEPS = (0.0, 0.15, 0.25, 0.35)
+CODE_DIMS = (0, 2, 8)
+LOOK_START = 0.15  # appearance residuals (scale, colour, SH): before, an opaque mesh in the slot's colour
+MOVE_START = 0.35  # surface and point moves
 # Transformer heads; PoseHead MLP width.
 N_HEADS = 4
 POSE_HIDDEN = 64
@@ -254,6 +260,7 @@ def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[
 
 def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
     """Face frames, appearance (B*K, F, LOOK; SH in the object's frame), base colour -> Gaussians."""
+    look = state["look"] * look
     return {
         "mu": at["mu"],
         "scale": at["sigma"] * look[..., :3].exp(),
@@ -279,7 +286,7 @@ class SketchLayer(nn.Module):
     def forward(self, slots: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> dict:
         """Object slots (B*K, C) -> the stage (see above)."""
         z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        p = self.ellipsoid + self.template + self.shape(slots, mesh.dirs)
+        p = self.ellipsoid + self.template + self.shape(slots * state["code"], mesh.dirs)
         verts, at = place(p, mesh, state, frame)
         face = z + self.dir_embed(mesh.face_dirs)
         look = F.pad(self.look(face), (0, LOOK - 6))  # SH 0
@@ -322,7 +329,7 @@ class SurfaceLayer(nn.Module):
         q = self.layer(prev["vertex"] + read, self.pos_embed(torch.cat([prev["p"].detach(), size], -1)))
 
         p = prev["p"].detach()
-        p = prev["p"] + torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
+        p = prev["p"] + state["move"] * torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
         verts, at = place(p, mesh, state, view["frame"])
         face = prev["face"] + q[:, mesh.faces].mean(2)
         look = prev["look"] + self.look(face)
@@ -360,7 +367,7 @@ class PointLayer(nn.Module):
         size = (at["sigma"].detach() / state["scale"][:, None]).log()
         t = self.layer(prev["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
         point, look = self.shape(t), self.look(t)
-        offset = self.reach * torch.tanh(point[..., :3])
+        offset = state["move"] * self.reach * torch.tanh(point[..., :3])
         mu = at["mu"] + quat_rotate(at["quat"], at["sigma"] * offset)
         turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
         moved = {"mu": mu, "quat": quat_mul(at["quat"], turn), "sigma": at["sigma"]}
@@ -387,6 +394,18 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs)
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
+        # The schedule's gates; fully open unless training sets them (set_progress).
+        self.register_buffer("code", torch.ones(z_dim), persistent=False)
+        self.register_buffer("look", torch.ones(()), persistent=False)
+        self.register_buffer("move", torch.ones(()), persistent=False)
+
+    def set_progress(self, progress: float) -> None:
+        """Fraction of training done -> the gates: shape-code dims, appearance residuals, moves."""
+        opened = sum(progress >= start for start in CODE_STEPS)
+        dims = (*CODE_DIMS, self.code.numel())[opened - 1]
+        self.code.copy_(torch.arange(self.code.numel(), device=self.code.device) < dims)
+        self.look.fill_(float(progress >= LOOK_START))
+        self.move.fill_(float(progress >= MOVE_START))
 
     def forward(
         self,
@@ -410,6 +429,9 @@ class ObjectDecoder(nn.Module):
             "anchor": anchor,
             "scale": scale,
             "turn": yaw_matrix(yaw),  # the object's frame -> the scene's
+            "code": self.code,
+            "look": self.look,
+            "move": self.move,
             "colour": colour[:, None],
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
