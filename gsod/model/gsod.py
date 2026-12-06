@@ -28,7 +28,7 @@ from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
-# Views the earlier stages' renders (the sketch, the surface) cover in training: view 0 and the next
+# Views the earlier stages' renders (the sketch, each surface step) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 
@@ -208,7 +208,7 @@ class GSODModel(nn.Module):
         if self.training:  # Unicorn: train on each object's best yaw hypothesis
             choice = self.choose_yaws(slots, attn[:, 1:], tokens, colours, frame, floor, images, cam2world, intrinsics)
         stages, pose = self.decode_objects(slots, attn[:, 1:], tokens, colours, frame, images[:, 0], choice)
-        *earlier, objects = stages  # the sketch, the surface; the points
+        *earlier, objects = stages  # the sketch, each surface step; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **pose)  # attn (B, K, s*s); scale, arrow, anchor_init, presence, yaw_logits

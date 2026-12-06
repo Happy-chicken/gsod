@@ -4,7 +4,8 @@ frame -> a Gaussian per face.
 1. pose     PoseHead: anchor (anchor_init + a shift), yaw (+ a quarter-turn hypothesis), half sizes s.
             A canonical point p sits at anchor + R(yaw) (s * p), height s_z (p_z + 1): p_z = -1 is the floor.
 2. surface  ellipsoid + shared template + the slot's own deformation, in canonical coordinates.
-3. stages   SketchLayer (slot) -> SurfaceLayer (vertices move) -> PointLayer (Gaussians move, opacity).
+3. stages   SketchLayer (slot) -> SurfaceLayer x SURFACE_STEPS (vertices move) -> PointLayer (Gaussians
+            move, opacity).
 
 Opacity x presence (attention area / AREA_FULL, at most 1): the attention decides whether a slot shows.
 """
@@ -52,6 +53,8 @@ MOVE_START = 0.35  # surface and point moves
 # Yaw hypotheses, quarter turns apart (Unicorn's pose candidates): training takes each object's best.
 N_YAWS = 4
 QUARTER = math.pi / 2
+# SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge).
+SURFACE_STEPS = 3
 # Transformer heads; PoseHead MLP width.
 N_HEADS = 4
 POSE_HIDDEN = 64
@@ -382,7 +385,7 @@ class PointLayer(nn.Module):
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> pose -> SketchLayer -> SurfaceLayer -> PointLayer, scene frame."""
+    """Object slots -> pose -> SketchLayer -> SurfaceLayer x SURFACE_STEPS -> PointLayer, scene frame."""
 
     def __init__(
         self,
@@ -461,7 +464,7 @@ class ObjectDecoder(nn.Module):
         choice: torch.Tensor | None = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots, attention, DINO tokens, token colours, view 0, each object's yaw hypothesis (B, K; None:
-        the likeliest) -> [sketch, surface, points] Gaussians (B, K, F, ...); pose (anchor, scale, yaw, ...)."""
+        the likeliest) -> [sketch, each surface step, points] Gaussians (B, K, F, ...); pose."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         slots, state, pose = self.place_frames(slots, attn, tokens, colours, frame)
@@ -473,7 +476,10 @@ class ObjectDecoder(nn.Module):
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch = self.sketch_layer(slots, self.mesh, state, frame)
-        surface = self.surface_layer(sketch, self.mesh, state, view)
+        surfaces = [sketch]
+        for _ in range(SURFACE_STEPS):
+            surfaces.append(self.surface_layer(surfaces[-1], self.mesh, state, view))
+        surface = surfaces[-1]
         points, normal = self.point_layer(surface, self.mesh, state, view)
 
         with torch.no_grad():
@@ -483,7 +489,7 @@ class ObjectDecoder(nn.Module):
         pose["sketch_mesh"] = sketch["verts"].detach().unflatten(0, (b, n_slots))
         pose["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
         pose["canonical_mesh"] = surface["p"].detach().unflatten(0, (b, n_slots))
-        stages = [sketch["gaussians"], surface["gaussians"], points]
+        stages = [stage["gaussians"] for stage in surfaces] + [points]
         return [batched(g, state) for g in stages], pose
 
     def template(self) -> torch.Tensor:
