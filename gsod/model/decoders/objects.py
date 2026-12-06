@@ -7,27 +7,10 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. surface      a sphere deformed inside the box (Unicorn's template): an icosphere's vertices in box
-                coordinates p before tanh, the unit sphere at first. Closed, and opaque until the
-                points stage (opacity = presence): it fills its silhouette in every view, no billboard.
-4. Gaussians    one per face (Mesh.frames): at its centre, its axes the face's (an edge, the normal),
-                its size sigma the face's (a pixel + half its mean edge) times exp(log-scales of its
-                appearance): not flat. The same faces in every stage: no split.
-5. Stages       SketchLayer -> SurfaceLayer -> PointLayer, each one a geometry decoder and an
-                appearance decoder (the Gaussians' log-scales, colour, SH; residuals on the previous
-                stage's), all MLPs.
-                The sketch, from the slot alone: ShapeField (Unicorn's deformation field: slot and
-                sphere direction -> a 3D offset); one token per face (slot + its direction), colour the
-                slot's + a residual, no SH.
-                The surface (surface-level refine), reading view 0: vertex tokens (PixelLifter around
-                each vertex, self-attention among them, FFN); each vertex moves along its normal, at
-                most its edge length; each face's appearance from its vertices' tokens.
-                The points (point-level refine), reading view 0 again around the new surface: face
-                tokens (PixelLifter, self-attention among them, FFN); each Gaussian off its face by at
-                most REACH sigma (two in-plane, one along the normal) and turned, its opacity learned
-                (holes), colour from view 0's pixel under it. Only they may leave the surface.
-
-Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
+3. surface      an icosphere deformed inside the box (Unicorn's template), vertices in box
+                coordinates p before tanh; one Gaussian per face.
+4. stages       SketchLayer (slot alone) -> SurfaceLayer (moves the vertices) -> PointLayer (moves
+                each Gaussian a little, learns its opacity); each a geometry and an appearance MLP.
 
 Box sizes and shifts unbounded; BOX_INIT only sets where they start. Opacity x presence (attention
 area / AREA_FULL, at most 1, no gradient): the attention decides whether a slot shows.
@@ -57,8 +40,7 @@ from gsod.utils.geometry import (
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Every stage's icosphere: 162 vertices, 320 faces (Gaussians). Simple objects: Unicorn's level 3
-# (642 / 1280) would be more than needed.
+# Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
@@ -69,8 +51,7 @@ REGION_HIDDEN = 64
 # opacity after them.
 LOOK = 15
 SH1 = slice(6, 15)
-# How far a point-level Gaussian may leave its face, units of its sigma, along the face's axes: in-plane
-# (about an edge: to its neighbours, to gather on thin parts), along the normal (staying on the surface).
+# Max offset of a point-level Gaussian from its face, units of sigma: in-plane (2), normal (1).
 REACH = (2.0, 2.0, 1.0)
 # The identity rotation, wxyz.
 IDENTITY = (1.0, 0.0, 0.0, 0.0)
@@ -197,10 +178,8 @@ class Mesh(nn.Module):
         return total / self.degree
 
     def frames(self, verts: torch.Tensor, pixel: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Scene-frame vertices (B*K, V, 3), one view-0 pixel at each face's centre (B*K, F, 1) -> per
-        face (B*K, F, ...): "mu" its centre, "quat" its axes (its first edge, the normal last),
-        "sigma" (.., 1) a pixel + half its mean edge. A pixel along the template's normal and edge
-        keeps the axes finite when a face degenerates."""
+        """Vertices (B*K, V, 3), a view-0 pixel per face (B*K, F, 1) -> per face "mu" (centre), "quat"
+        (first edge, normal last), "sigma" (pixel + half the mean edge)."""
         x = verts[:, self.faces]  # (B*K, F, 3, 3)
         e01, e12, e20 = x[:, :, 1] - x[:, :, 0], x[:, :, 2] - x[:, :, 1], x[:, :, 0] - x[:, :, 2]
         normal = torch.cross(e01, -e20, dim=-1) + pixel * self.face_dirs
@@ -214,9 +193,7 @@ class Mesh(nn.Module):
 
 
 class ShapeField(nn.Module):
-    """The sketch's geometry (Unicorn's deformation field): the slot and sphere directions -> 3D
-    offsets in box coordinates before tanh, zero at first (the sphere). Directions in raw, no Fourier
-    features: a smooth surface."""
+    """Unicorn's deformation field: slot, sphere direction -> 3D offset (box coordinates), 0 at first."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
@@ -281,9 +258,7 @@ def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict
 
 
 class SketchLayer(nn.Module):
-    """The sketch, from the slot alone. Geometry: ShapeField. Appearance: a token per face (slot + its
-    direction) -> log-scales and a colour residual on the slot's colour (no SH). Also each vertex's
-    token (slot + its direction), for the surface layer."""
+    """From the slot alone: ShapeField; per-face log-scales and colour (no SH)."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
@@ -311,11 +286,8 @@ class SketchLayer(nn.Module):
 
 
 class SurfaceLayer(nn.Module):
-    """Surface-level refine: the vertex tokens + what each reads of its own slot in view 0 (PixelLifter
-    around the vertex, within half its edges) -> a TransformerLayer among the vertices (its
-    self-attention knowing where each is: tanh(p), its edges against the box). Geometry: each vertex
-    moves along its normal, at most its edge length (the surface stays closed). Appearance: each face's
-    token (+ its vertices' mean) -> a residual on the previous look."""
+    """Vertex tokens: PixelLifter, self-attention, FFN. Each vertex moves along its normal (at most an
+    edge); appearance residuals per face."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
@@ -357,12 +329,8 @@ class SurfaceLayer(nn.Module):
 
 
 class PointLayer(nn.Module):
-    """Point-level refine: the face tokens + what each reads of its own slot in view 0 around its
-    Gaussian (PixelLifter) -> a TransformerLayer among the faces (its self-attention knowing where each
-    is: tanh(p) of its centre, its sigma against the box), so the Gaussians can share out the detail.
-    Geometry: each Gaussian off its face by at most REACH sigma (the face's axes) and turned.
-    Appearance: residuals on the previous look, colour from view 0's pixel under it, its opacity
-    learned (holes)."""
+    """Face tokens: PixelLifter, self-attention, FFN. Each Gaussian moves off its face (at most REACH sigma)
+    and turns; appearance residuals, colour from view 0's pixel, learned opacity."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
@@ -424,13 +392,9 @@ class ObjectDecoder(nn.Module):
         image: torch.Tensor,
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
-        SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the surface, the points (the final ones)]; the box {"anchor_init" (B, K, 3),
-        "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K), "surface_offset" (B, K): the
-        points' mean distance from their faces along the normal, units of sigma (at most REACH's last, 1),
-        opacity-weighted, no gradient; "sketch_mesh", "surface_mesh" (B, K, V, 3): those stages' vertices,
-        faces self.mesh.faces}; scene frame."""
+        """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, surface,
+        points] Gaussians (B, K, F, ...); box {"anchor_init", "anchor", "extent", "presence",
+        "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh"}."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)

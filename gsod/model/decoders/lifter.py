@@ -1,9 +1,7 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) and
-rgb, gated by its slot's ownership (it reads only its own slot's pixels) and by its visibility in view 0
-through its own object's Gaussians (self-occlusion: a point on the far side does not read the near
-side's pixels; other objects in front already own those pixels)."""
+rgb, gated by its slot's ownership and by self-occlusion (its own object's surface in front)."""
 
 from __future__ import annotations
 
@@ -53,10 +51,8 @@ def sample_own_pixels(
 
 @torch.no_grad()
 def self_visibility(points: torch.Tensor, near: torch.Tensor, occluders: dict, frame: SceneFrame) -> torch.Tensor:
-    """Scene-frame points (B, K, N, 3), how far in front of each an occluder must be (B, K, N), each
-    object's opaque Gaussians "mu", "scale", "quat" (B, K, O, ...) -> each point's transmittance in view 0
-    through its own object's Gaussians in front of it (B, K, N): 1 seen, 0 hidden. As the renderer
-    blends them: each one's 2D footprint (its covariance projected, + EPS2D), alpha at most 0.99."""
+    """Points (B, K, N, 3), depth margin (B, K, N), each object's Gaussians (B, K, O, ...) -> transmittance
+    in view 0 through the same object's Gaussians in front (B, K, N), as the renderer blends."""
     rot, k = frame.rot[:, None], frame.intrinsics[:, None]  # (B, 1, 3, 3)
 
     def camera(x: torch.Tensor) -> torch.Tensor:  # scene (B, K, N, 3) -> view 0's camera frame
@@ -99,9 +95,7 @@ class PixelLifter(nn.Module):
         # those and the centre.
         self.to_offsets = nn.Linear(d, n_heads * N_POINTS * 3)
         self.to_weights = nn.Linear(d, n_heads * (N_POINTS + 1))
-        # Each point's [read x (features, rgb), read, visibility, offset] -> its value, d / n_heads per head,
-        # read = ownership x visibility (the offset's embedding, linear too, merged in: which side of the
-        # Gaussian it was read on; the visibility: why nothing was read).
+        # [read x (features, rgb), read, visibility, offset] -> value; read = ownership x visibility.
         self.value = nn.Linear(z_dim + 8, d)
         self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
         with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
@@ -122,9 +116,7 @@ class PixelLifter(nn.Module):
         attn: torch.Tensor,
         frame: SceneFrame,
     ) -> torch.Tensor:
-        """q (B*K, G, d), the Gaussians' "mu", "scale", "quat" (B, K, G, ...), each object's opaque
-        Gaussians that may hide them (B, K, O, ...), view 0 (B, 3, H, W), its pixel features (B, C, H, W),
-        the object slots' attention (B, K, s, s) -> (B*K, G, d)."""
+        """q (B*K, G, d), Gaussians (B, K, G, ...), occluders (B, K, O, ...), view 0 -> (B*K, G, d)."""
         g = {name: gaussians[name].detach().flatten(0, 1) for name in ("mu", "scale", "quat")}  # no gradient to them
         h, shape, per_head = self.n_heads, gaussians["mu"].shape[:2], N_POINTS + 1
         local = self.to_offsets(q).unflatten(-1, (h, N_POINTS, 3))
