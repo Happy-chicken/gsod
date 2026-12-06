@@ -82,7 +82,7 @@ class GSODModel(nn.Module):
         {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
         (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1),
         "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces: obj_decoder.mesh.faces)}."""
-        stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
+        stages, box = self.obj_decoder(slots, attn, colours, frame, self.pixel_encoder(image))
         box = {
             "extent": box["extent"],
             "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),

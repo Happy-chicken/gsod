@@ -26,7 +26,7 @@ from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import mlp, shift_colour
-from gsod.model.decoders.lifter import PixelLifter, pixel_colours
+from gsod.model.decoders.lifter import PixelLifter
 from gsod.utils.geometry import (
     SceneFrame,
     camera_directions,
@@ -298,7 +298,7 @@ class SurfaceLayer(nn.Module):
         self.look = zero_last(mlp(d, d, LOOK))
 
     def forward(self, prev: dict, mesh: Mesh, state: dict, view: dict) -> dict:
-        """The previous stage; view 0's {"image", "features", "attn", "frame"} -> this stage."""
+        """The previous stage; view 0's {"features", "attn", "frame"} -> this stage."""
         verts = prev["verts"].detach()
         pixel = pixel_size(verts.unflatten(0, state["shape"]).flatten(1, 2), view["frame"]).view_as(verts[..., :1])
         spacing = mesh.spacing(verts)
@@ -330,7 +330,7 @@ class SurfaceLayer(nn.Module):
 
 class PointLayer(nn.Module):
     """Face tokens: PixelLifter, self-attention, FFN. Each Gaussian moves off its face (at most REACH sigma)
-    and turns; appearance residuals, colour from view 0's pixel, learned opacity."""
+    and turns; appearance residuals on the surface's, learned opacity."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
@@ -355,10 +355,7 @@ class PointLayer(nn.Module):
         mu = at["mu"] + quat_rotate(at["quat"], at["sigma"] * offset)
         turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
         moved = {"mu": mu, "quat": quat_mul(at["quat"], turn), "sigma": at["sigma"]}
-        base = pixel_colours(mu.unflatten(0, state["shape"]).flatten(1, 2), view["image"], view["frame"])
-        inherited = prev["look"]
-        inherited = torch.cat([inherited[..., :3], torch.zeros_like(inherited[..., 3:6]), inherited[..., 6:]], -1)
-        gaussians = dress(moved, inherited + look[..., :LOOK], base.reshape(mu.shape), state)
+        gaussians = dress(moved, prev["look"] + look[..., :LOOK], state["colour"], state)
         gaussians["opacity"] = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
         return gaussians, offset[..., 2]
 
@@ -389,7 +386,6 @@ class ObjectDecoder(nn.Module):
         attn: torch.Tensor,
         colours: torch.Tensor,
         frame: SceneFrame,
-        image: torch.Tensor,
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, surface,
@@ -412,7 +408,7 @@ class ObjectDecoder(nn.Module):
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
         box["presence"] = state["presence"].unflatten(0, (b, n_slots))
-        view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
+        view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch = self.sketch_layer(slots, self.mesh, state, frame)
         surface = self.surface_layer(sketch, self.mesh, state, view)

@@ -1,7 +1,7 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
-turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) and
-rgb, gated by its slot's ownership and by self-occlusion (its own object's surface in front)."""
+turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) x its
+slot's ownership x self-visibility (0 behind its own object's surface)."""
 
 from __future__ import annotations
 
@@ -9,31 +9,23 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.utils.geometry import SceneFrame, project, quat_rotate, sphere_directions, view0_pixels
+from gsod.utils.geometry import SceneFrame, project, quat_rotate, sphere_directions
 from gsod.utils.splatter import EPS2D
 
 N_POINTS = 4  # learned points per head, besides the centre
-
-
-def pixel_colours(mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
-    """Scene-frame points (B, N, 3), view-0 image (B, 3, H, W) -> its colour at each point's
-    view-0 pixel (B, N, 3), bilinear; the border colour outside the image."""
-    h, w = image.shape[-2:]
-    grid = ((view0_pixels(mu, frame) + 0.5) / image.new_tensor([w, h]) * 2 - 1)[:, :, None]  # (B, N, 1, 2)
-    return F.grid_sample(image, grid, align_corners=False, padding_mode="border")[..., 0].transpose(1, 2)
+VISIBLE = 0.5  # a point is seen if its transmittance through its own object's surface is above this
 
 
 def sample_own_pixels(
     points: torch.Tensor,
     attn: torch.Tensor,
     enc: torch.Tensor,
-    image: torch.Tensor,
     frame: SceneFrame,
     image_size: tuple[int, int],
 ) -> torch.Tensor:
     """Each Gaussian's scene-frame points (B, K, G, M, 3), slot attention maps (B, K, s, s), encoder
-    map (B, C, H, W), view-0 image (B, 3, H, W) -> at each point's view-0 pixel: [features, rgb,
-    its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
+    map (B, C, H, W) -> at each point's view-0 pixel: [features, its slot's ownership]
+    (B, K, G, M, C + 1); 0 outside the image."""
     b, k, g, m = points.shape[:4]
     h, w = image_size
     size = points.new_tensor([w, h])
@@ -46,7 +38,7 @@ def sample_own_pixels(
 
     own_slot = torch.arange(k, device=points.device).repeat_interleave(g)  # slot of each Gaussian
     ownership = sample(attn).gather(-1, own_slot.view(1, -1, 1, 1).expand(b, -1, m, 1))
-    return torch.cat([sample(enc), sample(image), ownership], -1).unflatten(1, (k, g))
+    return torch.cat([sample(enc), ownership], -1).unflatten(1, (k, g))
 
 
 @torch.no_grad()
@@ -95,8 +87,8 @@ class PixelLifter(nn.Module):
         # those and the centre.
         self.to_offsets = nn.Linear(d, n_heads * N_POINTS * 3)
         self.to_weights = nn.Linear(d, n_heads * (N_POINTS + 1))
-        # [read x (features, rgb), read, visibility, offset] -> value; read = ownership x visibility.
-        self.value = nn.Linear(z_dim + 8, d)
+        # ownership x visibility x features -> value.
+        self.value = nn.Linear(z_dim, d)
         self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
         with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
             self.to_offsets.weight.zero_()
@@ -111,7 +103,6 @@ class PixelLifter(nn.Module):
         q: torch.Tensor,
         gaussians: dict[str, torch.Tensor],
         occluders: dict[str, torch.Tensor],
-        image: torch.Tensor,
         features: torch.Tensor,
         attn: torch.Tensor,
         frame: SceneFrame,
@@ -124,15 +115,14 @@ class PixelLifter(nn.Module):
         quat = g["quat"][:, :, None, None].expand(*local.shape[:-1], 4)
         points = g["mu"][:, :, None, None] + quat_rotate(quat, g["scale"][:, :, None, None] * local)
         points = points.flatten(2, 3).unflatten(0, shape)  # (B, K, G, h*per_head, 3)
-        samples = sample_own_pixels(points, attn, features, image, frame, self.image_size)
-        samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 4)
+        samples = sample_own_pixels(points, attn, features, frame, self.image_size)
+        samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 1)
         # Hidden behind its own object if an occluder is in front by more than its Gaussian's largest scale.
         near = g["scale"].amax(-1)[:, :, None].expand(-1, -1, points.shape[3]).unflatten(0, shape)
         hide = {name: occluders[name].detach() for name in ("mu", "scale", "quat")}
         seen = self_visibility(points.detach().flatten(2, 3), near.flatten(2, 3), hide, frame)  # (B, K, G*h*per_head)
-        seen = seen.flatten(0, 1).view(*samples.shape[:-1], 1)
-        read = samples[..., -1:] * seen
-        x = torch.cat([read * samples[..., :-1], read, seen, local], -1)
+        seen = (seen > VISIBLE).to(samples.dtype).flatten(0, 1).view(*samples.shape[:-1], 1)
+        x = samples[..., -1:] * seen * samples[..., :-1]
         w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection
         values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)
         weights = self.to_weights(q).unflatten(-1, (h, per_head)).softmax(-1)  # (B*K, G, h, per_head)

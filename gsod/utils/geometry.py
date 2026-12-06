@@ -37,11 +37,6 @@ def project(points: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
     return p[..., :2] / p[..., 2:].clamp_min(1e-4)
 
 
-def view0_pixels(points: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
-    """Scene-frame points (B, N, 3) -> view-0 pixels (B, N, 2); no gradient to the points."""
-    return project((points.detach() - frame.origin[:, None]) @ frame.rot, frame.intrinsics)
-
-
 def pixel_size(points: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
     """Scene-frame points (B, N, 3) -> one view-0 pixel at their depth (B, N), scene units; no gradient."""
     depth = ((points.detach() - frame.origin[:, None]) @ frame.rot)[..., 2].clamp_min(1e-4)
