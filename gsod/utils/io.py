@@ -184,6 +184,11 @@ def export_gaussians(
 
 
 # -- OBJ ----------------------------------------------------------------------
+# The meshes exported per object slot: the sketch and the surface in the world; the surface in its
+# canonical coordinates (every object's own frame: they line up if the frames are consistent).
+MESH_NAMES = ("sketch", "surface", "canonical")
+
+
 def write_obj(path: str | Path, verts: torch.Tensor, faces: torch.Tensor) -> Path:
     """Vertices (V, 3), triangles (F, 3) (counter-clockwise seen from outside) -> a Wavefront .obj."""
     v = verts.detach().float().cpu().numpy()
@@ -198,7 +203,7 @@ def write_obj(path: str | Path, verts: torch.Tensor, faces: torch.Tensor) -> Pat
 def export_meshes(
     out_dir: str | Path, meshes: dict[str, torch.Tensor], faces: torch.Tensor, scene: int = 0
 ) -> list[Path]:
-    """Named world vertices of each object slot (B, K-1, V, 3) (e.g. "sketch", "surface"), their
+    """Named vertices of each object slot (B, K-1, V, 3) (MESH_NAMES), their
     faces (F, 3), of one scene of the batch -> slot{k}_{name}.obj per object slot and name."""
     out_dir = Path(out_dir)
     return [
@@ -210,7 +215,8 @@ def export_meshes(
 
 def main() -> None:
     """Gaussians and the objects' surface meshes of the first scenes of a split ->
-    <checkpoint>/ply/<split>_<suffix>/sc####/*.ply, slot*_{sketch,surface}.obj; the shared template.obj."""
+    <checkpoint>/ply/<split>_<suffix>/sc####/*.ply, slot*_{sketch,surface,canonical}.obj; the shared
+    template.obj (canonical)."""
     import argparse
 
     from gsod.configs import DATASETS, config_for, run_config
@@ -251,10 +257,10 @@ def main() -> None:
             )
         scene = int(item.get("scene", i))
         export_gaussians(out / f"sc{scene:04d}", caught["objects"], caught["background"], min_opacity=args.min_opacity)
-        meshes = {name: outputs[f"{name}_mesh"] for name in ("sketch", "surface")}
+        meshes = {name: outputs[f"{name}_mesh"] for name in MESH_NAMES}
         export_meshes(out / f"sc{scene:04d}", meshes, model.obj_decoder.mesh.faces)
     write_obj(out / "template.obj", model.obj_decoder.template(), model.obj_decoder.mesh.faces)
-    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply, slot*_{{sketch,surface}}.obj; {out}/template.obj")
+    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply, slot*_{{{','.join(MESH_NAMES)}}}.obj; template.obj")
 
 
 if __name__ == "__main__":

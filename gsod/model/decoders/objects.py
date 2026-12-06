@@ -427,7 +427,8 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots (B, K, C), attention (B, K, N), DINO tokens (B, N, C), token colours (B, N, 3), view 0 ->
         [sketch, surface, points] Gaussians (B, K, F, ...); pose {"anchor_init", "anchor", "scale", "yaw",
-        "presence", "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh"}."""
+        "presence", "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh",
+        "canonical_mesh" (the surface's canonical coordinates)}."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -459,6 +460,7 @@ class ObjectDecoder(nn.Module):
             pose["surface_offset"] = offset.unflatten(0, (b, n_slots))
         pose["sketch_mesh"] = sketch["verts"].detach().unflatten(0, (b, n_slots))
         pose["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
+        pose["canonical_mesh"] = surface["p"].detach().unflatten(0, (b, n_slots))
         stages = [sketch["gaussians"], surface["gaussians"], points]
         return [batched(g, state) for g in stages], pose
 

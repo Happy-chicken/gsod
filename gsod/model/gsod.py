@@ -88,7 +88,8 @@ class GSODModel(nn.Module):
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the pose
         {"scale" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners of the canonical box, "anchor_init"
         (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1),
-        "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces: obj_decoder.mesh.faces)}."""
+        "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices, "canonical_mesh" the surface's
+        canonical coordinates (faces: obj_decoder.mesh.faces)}."""
         stages, pose = self.obj_decoder(slots, attn, tokens, colours, frame, self.pixel_encoder(image))
         pose = {
             "scale": pose["scale"],
@@ -98,6 +99,7 @@ class GSODModel(nn.Module):
             "surface_offset": pose["surface_offset"],
             "sketch_mesh": points_to_world(pose["sketch_mesh"], frame),
             "surface_mesh": points_to_world(pose["surface_mesh"], frame),
+            "canonical_mesh": pose["canonical_mesh"],
         }
         return stages, pose
 
