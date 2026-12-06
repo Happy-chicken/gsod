@@ -13,8 +13,7 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
-    late_start: float = 0.3  # box and opacity from this fraction of training on
-    box: float = 0.005  # mean box half size (keeps boxes tight)
+    late_start: float = 0.3  # opacity from this fraction of training on
     opacity: float = 0.01  # binary entropy of the object opacities (opaque or gone, no haze)
 
 
