@@ -43,9 +43,9 @@ SLOT_COLUMNS = (
     "gt_object",
     "iou",
     "occupancy",
-    "extent_x",
-    "extent_y",
-    "extent_z",
+    "scale_x",
+    "scale_y",
+    "scale_z",
 )
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
@@ -128,7 +128,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
-        "extent": np_(result["extent"]),  # (K-1, 3)
+        "scale": np_(result["scale"]),  # (K-1, 3)
         "box": np_(result["box"]),  # (K-1, 8, 3) world
         "anchor_init": np_(result["anchor_init"]),  # (K-1, 3) world
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
@@ -185,9 +185,9 @@ def slot_table(rec: dict) -> list[dict]:
             "gt_object": -1,
             "iou": NAN,
             "occupancy": float(rec["occupancy"][k - 1]),
-            "extent_x": float(rec["extent"][k - 1, 0]),
-            "extent_y": float(rec["extent"][k - 1, 1]),
-            "extent_z": float(rec["extent"][k - 1, 2]),
+            "scale_x": float(rec["scale"][k - 1, 0]),
+            "scale_y": float(rec["scale"][k - 1, 1]),
+            "scale_z": float(rec["scale"][k - 1, 2]),
         }
         if pixels.sum() >= MIN_SLOT_PIXELS:
             row["role"] = "draws"

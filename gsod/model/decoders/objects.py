@@ -1,21 +1,20 @@
-"""Object decoder: slot -> a box standing on the floor -> a closed surface in it -> Gaussians on it.
+"""Object decoder (Unicorn's, on Gaussians): slot -> the object's own frame on the floor -> a closed
+surface in it -> a Gaussian per face.
 
 1. anchor_init  each view-0 token's ray (pixel back-projected with the
                 camera) meets the floor z = 0; their attention-weighted mean
                 = anchor_init, the starting point on the floor.
-2. box          RegionHead: anchor = anchor_init + learned shift along /
-                across the ray (on the floor); half sizes (ex, ey, ez); a yaw
-                about +z (relative to the ray). In its own frame (turned by the
-                yaw) the box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so
-                its centre is at height ez.
-3. surface      an icosphere deformed inside the box (Unicorn's template), vertices in box
-                coordinates p before tanh: the sphere + a template shared by every object (the
-                category's shape, in the box's frame) + the object's own deformation; one
-                Gaussian per face.
+2. pose         PoseHead: anchor = anchor_init + learned shift along / across the ray (on the
+                floor); a yaw about +z (relative to the ray); half sizes s (3). A canonical point p
+                sits at anchor + R(yaw) (s * p) on the floor plane, height s_z (p_z + 1): p_z = -1 on
+                the floor, the floor its only bound.
+3. surface      an icosphere deformed in canonical coordinates (Unicorn's template): the sphere + a
+                template shared by every object (the category's shape) + the object's own
+                deformation; one Gaussian per face.
 4. stages       SketchLayer (slot alone) -> SurfaceLayer (moves the vertices) -> PointLayer (moves
                 each Gaussian a little, learns its opacity); each a geometry and an appearance MLP.
 
-Box sizes and shifts unbounded; BOX_INIT only sets where they start. Opacity x presence (attention
+Sizes and shifts unbounded; SCALE_INIT only sets where they start. Opacity x presence (attention
 area / AREA_FULL, at most 1, no gradient): the attention decides whether a slot shows.
 """
 
@@ -47,11 +46,13 @@ from gsod.utils.geometry import (
 AREA_FULL = 0.006
 # Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
-# Initial box half side (units of R; an initial value, not a limit).
-BOX_INIT = 0.25
-# Transformer heads; RegionHead MLP width.
+# Initial half size of an object's frame (units of R; an initial value, not a limit).
+SCALE_INIT = 0.25
+# The floor bound's softplus sharpness (1 / R): a point at the floor sits ln 2 / this above it.
+FLOOR_SHARPNESS = 100.0
+# Transformer heads; PoseHead MLP width.
 N_HEADS = 4
-REGION_HIDDEN = 64
+POSE_HIDDEN = 64
 # A face's appearance (LookHead): log-scales (3), colour residual (3), SH degree 1 (9); the points'
 # opacity after them.
 LOOK = 15
@@ -92,29 +93,28 @@ def init_attention_anchor(
     return p @ points, p @ colours
 
 
-def box_corners(anchor: torch.Tensor, extent: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
-    """Anchor on the floor (..., 2), half sizes (..., 3), yaw (...) -> 8 corners (..., 8, 3);
-    0-3 bottom, 4-7 top, both counter-clockwise."""
+def box_corners(anchor: torch.Tensor, scale: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
+    """A frame's anchor on the floor (..., 2), half sizes (..., 3), yaw (...) -> the 8 corners of its
+    canonical box [-1, 1]^3 (..., 8, 3), for drawing; 0-3 bottom, 4-7 top, both counter-clockwise."""
     sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
     sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
     top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
-    dx, dy = sx * extent[..., None, 0], sy * extent[..., None, 1]  # in the box's frame
+    dx, dy = sx * scale[..., None, 0], sy * scale[..., None, 1]  # in the object's frame
     c, s = torch.cos(yaw)[..., None], torch.sin(yaw)[..., None]
     x = anchor[..., None, 0] + c * dx - s * dy
     y = anchor[..., None, 1] + s * dx + c * dy
-    z = 2.0 * top * extent[..., None, 2]
+    z = 2.0 * top * scale[..., None, 2]
     return torch.stack([x, y, z], -1)
 
 
-class RegionHead(nn.Module):
-    """Slot -> the box: anchor = anchor_init + shift along / across view 0's
-    ray, half sizes; in units of BOX_INIT, zero at first (a box of half side
-    BOX_INIT at anchor_init); yaw = the ray's + an angle (a (cos, sin) pair: no jump at +-pi), 0 at
-    first (the box's x along the ray)."""
+class PoseHead(nn.Module):
+    """Slot -> the object's frame: anchor = anchor_init + shift along / across view 0's ray, half
+    sizes; in units of SCALE_INIT, zero at first (half size SCALE_INIT at anchor_init); yaw = the ray's
+    + an angle (a (cos, sin) pair: no jump at +-pi), 0 at first (the frame's x along the ray)."""
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.mlp = mlp(z_dim, REGION_HIDDEN, 7)  # shift along, shift across, log (ex, ey, ez), yaw (cos, sin)
+        self.mlp = mlp(z_dim, POSE_HIDDEN, 7)  # shift along, shift across, log half sizes (3), yaw (cos, sin)
         with torch.no_grad():
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
@@ -128,22 +128,21 @@ class RegionHead(nn.Module):
         raw = self.mlp(slots)
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
-        shift = BOX_INIT * raw[:, :2]
+        shift = SCALE_INIT * raw[:, :2]
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        extent = BOX_INIT * torch.exp(raw[:, 2:5])
+        scale = SCALE_INIT * torch.exp(raw[:, 2:5])
         yaw = torch.atan2(along[:, 1], along[:, 0]) + torch.atan2(raw[:, 6], raw[:, 5])
-        return anchor, extent, yaw
+        return anchor, scale, yaw
 
 
-def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
-    """Box coordinates before tanh (B*K, N, 3) -> centres (B*K, N, 3), inside the box."""
-    t = torch.tanh(p)  # position in the box, [-1, 1]^3, its own frame
-    local = state["extent"][:, None, :2] * t[..., :2]
-    xy = state["anchor"][:, None] + local @ state["turn"][:, :2, :2].mT
-    # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
-    lo = BACKGROUND_THICKNESS
-    hi = (2.0 * state["extent"][:, 2])[:, None, None]
-    return torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
+def frame_position(p: torch.Tensor, state: dict) -> torch.Tensor:
+    """Canonical points (B*K, N, 3) -> in the scene (B*K, N, 3), linearly; heights kept above the floor's
+    Gaussians by a softplus (identity well above it)."""
+    s = state["scale"][:, None]
+    xy = state["anchor"][:, None] + (s[..., :2] * p[..., :2]) @ state["turn"][:, :2, :2].mT
+    z = s[..., 2:] * (p[..., 2:] + 1.0)
+    z = BACKGROUND_THICKNESS + F.softplus(z - BACKGROUND_THICKNESS, beta=FLOOR_SHARPNESS)
+    return torch.cat([xy, z], -1)
 
 
 def _length(x: torch.Tensor) -> torch.Tensor:
@@ -237,7 +236,7 @@ class TransformerLayer(nn.Module):
         return x + self.mlp(self.norm_mlp(x))
 
 
-# Each stage's output, a plain dict (B*K, ...): "p" the vertices in box coordinates before tanh and
+# Each stage's output, a plain dict (B*K, ...): "p" the vertices in canonical coordinates and
 # "verts" in the scene (V, 3); "at" each face's frame ("mu", "quat", "sigma"); "look" each face's
 # appearance (F, LOOK); tokens "vertex" (V, d) and "face" (F, d); "gaussians" one per face.
 
@@ -248,16 +247,16 @@ def batched(g: dict, state: dict) -> dict:
 
 
 def place(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[torch.Tensor, dict]:
-    """Vertices in box coordinates before tanh (B*K, V, 3) -> in the scene (B*K, V, 3), inside the
-    box; their faces' Mesh.frames."""
-    verts = box_position(p, state)
+    """Vertices in canonical coordinates (B*K, V, 3) -> in the scene (B*K, V, 3); their faces'
+    Mesh.frames."""
+    verts = frame_position(p, state)
     centre = verts[:, mesh.faces].mean(2)
     pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
     return verts, mesh.frames(verts, pixel)
 
 
 def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict[str, torch.Tensor]:
-    """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK; SH in the box's
+    """Faces' "mu", "quat", "sigma" (B*K, F, ...), their appearance (B*K, F, LOOK; SH in the object's
     frame), base colours (B*K, F or 1, 3) -> Gaussians (B*K, F, ...), opacity the slot's presence."""
     return {
         "mu": at["mu"],
@@ -274,7 +273,7 @@ class SketchLayer(nn.Module):
 
     def __init__(self, z_dim: int, d: int, n_verts: int):
         super().__init__()
-        self.template = nn.Parameter(torch.zeros(n_verts, 3))  # shared by every object, box coordinates
+        self.template = nn.Parameter(torch.zeros(n_verts, 3))  # shared by every object, canonical
         self.slot_embed = nn.Linear(z_dim, d)
         self.dir_embed = mlp(3, d, d)
         self.shape = ShapeField(z_dim, d)
@@ -305,7 +304,7 @@ class SurfaceLayer(nn.Module):
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log((mean edge + pixel) / box half size) (3)
+        self.pos_embed = mlp(6, d, d)  # p (3), log((mean edge + pixel) / the frame's half sizes) (3)
         self.layer = TransformerLayer(d, N_HEADS)
         self.shape = zero_last(mlp(d, d, 1))
         self.look = zero_last(mlp(d, d, LOOK))
@@ -322,8 +321,8 @@ class SurfaceLayer(nn.Module):
         }
         surface = batched(prev["gaussians"], state)  # the previous closed surface hides its far side
         read = self.lifter(prev["vertex"], batched(around, state), surface, **view)
-        size = ((spacing + pixel) / state["extent"][:, None]).log()
-        q = self.layer(prev["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(prev["p"].detach()), size], -1)))
+        size = ((spacing + pixel) / state["scale"][:, None]).log()
+        q = self.layer(prev["vertex"] + read, self.pos_embed(torch.cat([prev["p"].detach(), size], -1)))
 
         p = prev["p"].detach()
         p = prev["p"] + torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
@@ -348,7 +347,7 @@ class PointLayer(nn.Module):
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # tanh(p) of the face's centre (3), log(sigma / box half size) (3)
+        self.pos_embed = mlp(6, d, d)  # p of the face's centre (3), log(sigma / the frame's half sizes) (3)
         self.layer = TransformerLayer(d, N_HEADS)
         self.shape = zero_last(mlp(d, d, 7))  # offset (3, units of sigma, the face's axes), rotation residual (4)
         self.look = zero_last(mlp(d, d, LOOK + 1))  # and the opacity
@@ -360,8 +359,8 @@ class PointLayer(nn.Module):
         at = prev["at"]
         surface = batched(prev["gaussians"], state)
         read = self.lifter(prev["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
-        centre = torch.tanh(prev["p"].detach()[:, mesh.faces].mean(2))
-        size = (at["sigma"].detach() / state["extent"][:, None]).log()
+        centre = prev["p"].detach()[:, mesh.faces].mean(2)
+        size = (at["sigma"].detach() / state["scale"][:, None]).log()
         t = self.layer(prev["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
         point, look = self.shape(t), self.look(t)
         offset = self.reach * torch.tanh(point[..., :3])
@@ -374,8 +373,8 @@ class PointLayer(nn.Module):
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> a closed surface in a box -> Gaussians on it, scene frame: the box, then
-    SketchLayer -> SurfaceLayer -> PointLayer on one mesh."""
+    """Object slots -> a closed surface in the object's frame -> Gaussians on it, scene frame: the pose,
+    then SketchLayer -> SurfaceLayer -> PointLayer on one mesh."""
 
     def __init__(
         self,
@@ -388,7 +387,7 @@ class ObjectDecoder(nn.Module):
         d = int(hidden_dim)
         self.d = d
         self.mesh = Mesh(*icosphere(MESH_LEVEL))
-        self.region = RegionHead(z_dim)
+        self.pose = PoseHead(z_dim)
         self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs.shape[0])
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
@@ -402,27 +401,27 @@ class ObjectDecoder(nn.Module):
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, surface,
-        points] Gaussians (B, K, F, ...); box {"anchor_init", "anchor", "extent", "yaw", "presence",
+        points] Gaussians (B, K, F, ...); pose {"anchor_init", "anchor", "scale", "yaw", "presence",
         "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh"}."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        box = {"anchor_init": anchor_init}
+        pose = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, extent, yaw = self.region(slots, anchor_init, ray)
+        anchor, scale, yaw = self.pose(slots, anchor_init, ray)
         state = {
             "anchor": anchor,
-            "extent": extent,
-            "turn": yaw_matrix(yaw),  # the box's frame -> the scene's
+            "scale": scale,
+            "turn": yaw_matrix(yaw),  # the object's frame -> the scene's
             "colour": colour[:, None],
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
         }
-        box["anchor"] = anchor.unflatten(0, (b, n_slots))
-        box["extent"] = extent.unflatten(0, (b, n_slots))
-        box["yaw"] = yaw.unflatten(0, (b, n_slots))
-        box["presence"] = state["presence"].unflatten(0, (b, n_slots))
+        pose["anchor"] = anchor.unflatten(0, (b, n_slots))
+        pose["scale"] = scale.unflatten(0, (b, n_slots))
+        pose["yaw"] = yaw.unflatten(0, (b, n_slots))
+        pose["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch = self.sketch_layer(slots, self.mesh, state, frame)
@@ -431,12 +430,13 @@ class ObjectDecoder(nn.Module):
 
         with torch.no_grad():
             off, weight = normal.abs(), points["opacity"]
-            box["surface_offset"] = ((weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)).unflatten(0, (b, n_slots))
-        box["sketch_mesh"] = sketch["verts"].detach().unflatten(0, (b, n_slots))
-        box["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
+            offset = (weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)
+            pose["surface_offset"] = offset.unflatten(0, (b, n_slots))
+        pose["sketch_mesh"] = sketch["verts"].detach().unflatten(0, (b, n_slots))
+        pose["surface_mesh"] = surface["verts"].detach().unflatten(0, (b, n_slots))
         stages = [sketch["gaussians"], surface["gaussians"], points]
-        return [batched(g, state) for g in stages], box
+        return [batched(g, state) for g in stages], pose
 
     def template(self) -> torch.Tensor:
-        """The shared template's vertices (V, 3) in the box, its own frame: [-1, 1]^3, z up."""
-        return torch.tanh(self.mesh.dirs + self.sketch_layer.template).detach()
+        """The shared template's vertices (V, 3), canonical coordinates (z up, -1 on the floor)."""
+        return (self.mesh.dirs + self.sketch_layer.template).detach()

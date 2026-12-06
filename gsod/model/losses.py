@@ -3,8 +3,7 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_surface), each with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * binary entropy of the object opacities,
-          both from late_start of training on
+        + opacity * binary entropy of the object opacities, from late_start of training on
 """
 
 from __future__ import annotations
@@ -76,13 +75,9 @@ class GSODLoss(nn.Module):
                     1.0 - ssim(pre, target)
                 )
                 weights[name] = 1.0
-        if progress >= cfg.late_start:  # late terms, once objects exist
-            if cfg.box > 0:  # object box half sizes, scene units
-                terms["box"] = outputs["extent"].mean()
-                weights["box"] = cfg.box
-            if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
-                terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
-                weights["opacity"] = cfg.opacity
+        if progress >= cfg.late_start and cfg.opacity > 0:  # opaque or gone, once objects exist: no haze
+            terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
+            weights["opacity"] = cfg.opacity
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
