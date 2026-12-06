@@ -22,7 +22,7 @@ from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import TransformerLayer, colour_logit, mlp, zero_last
 from gsod.model.decoders.lifter import PixelLifter
 from gsod.structures.frame import SceneFrame, pixel_size
-from gsod.structures.mesh import Mesh, icosphere
+from gsod.structures.mesh import Mesh
 from gsod.structures.object import LOOK, Appearance, Geometry, Object
 from gsod.utils.geometry import camera_directions, quat_mul, quat_rotate
 
@@ -241,7 +241,7 @@ class ObjectDecoder(nn.Module):
         self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
-        self.mesh = Mesh(*icosphere(MESH_LEVEL))
+        self.mesh = Mesh(MESH_LEVEL)
         self.region = RegionHead(z_dim)
         self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs)
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
