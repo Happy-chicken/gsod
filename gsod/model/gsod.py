@@ -75,14 +75,21 @@ class GSODModel(nn.Module):
         return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
 
     def decode_objects(
-        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
+        self,
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        tokens: torch.Tensor,
+        colours: torch.Tensor,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
+        """slots (B, K-1, C), their attention (B, K-1, s*s), encoder tokens (B, s*s, C), token colours
+        (B, s*s, 3), view 0
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the pose
         {"scale" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners of the canonical box, "anchor_init"
         (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1),
         "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces: obj_decoder.mesh.faces)}."""
-        stages, pose = self.obj_decoder(slots, attn, colours, frame, self.pixel_encoder(image))
+        stages, pose = self.obj_decoder(slots, attn, tokens, colours, frame, self.pixel_encoder(image))
         pose = {
             "scale": pose["scale"],
             "box": points_to_world(box_corners(pose["anchor"], pose["scale"], pose["yaw"]), frame),
@@ -164,7 +171,7 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        stages, pose = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
+        stages, pose = self.decode_objects(slots, attn[:, 1:], tokens, colours, frame, images[:, 0])
         *earlier, objects = stages  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)

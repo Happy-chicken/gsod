@@ -4,13 +4,14 @@ surface in it -> a Gaussian per face.
 1. anchor_init  each view-0 token's ray (pixel back-projected with the
                 camera) meets the floor z = 0; their attention-weighted mean
                 = anchor_init, the starting point on the floor.
-2. pose         PoseHead: anchor = anchor_init + learned shift along / across the ray (on the
-                floor); a yaw about +z (relative to the ray); half sizes s (3). A canonical point p
+2. pose         PoseHead (the slot and its own DINO tokens, where they lie in view 0): anchor =
+                anchor_init + learned shift along / across the ray (on the floor); a yaw about +z
+                (relative to the ray); half sizes s (3). A canonical point p
                 sits at anchor + R(yaw) (s * p) on the floor plane, height s_z (p_z + 1): p_z = -1 on
                 the floor, the floor its only bound.
-3. surface      an icosphere deformed in canonical coordinates (Unicorn's template): the sphere + a
-                template shared by every object (the category's shape) + the object's own
-                deformation; one Gaussian per face.
+3. surface      an icosphere deformed in canonical coordinates (Unicorn's template): an ellipsoid
+                (longer along x: no quarter-turn symmetry) + a template shared by every object (the
+                category's shape) + the object's own deformation; one Gaussian per face.
 4. stages       SketchLayer (slot alone) -> SurfaceLayer (moves the vertices) -> PointLayer (moves
                 each Gaussian a little, learns its opacity); each a geometry and an appearance MLP.
 
@@ -50,6 +51,9 @@ MESH_LEVEL = 2
 SCALE_INIT = 0.25
 # The floor bound's softplus sharpness (1 / R): a point at the floor sits ln 2 / this above it.
 FLOOR_SHARPNESS = 100.0
+# The ellipsoid the canonical surface starts from (half axes; x longest, Unicorn's slightly stretched
+# one: a quarter turn of the yaw is not undone by swapping the frame's sizes).
+ELLIPSOID = (1.0, 0.75, 1.0)
 # Transformer heads; PoseHead MLP width.
 N_HEADS = 4
 POSE_HIDDEN = 64
@@ -108,24 +112,42 @@ def box_corners(anchor: torch.Tensor, scale: torch.Tensor, yaw: torch.Tensor) ->
 
 
 class PoseHead(nn.Module):
-    """Slot -> the object's frame: anchor = anchor_init + shift along / across view 0's ray, half
-    sizes; in units of SCALE_INIT, zero at first (half size SCALE_INIT at anchor_init); yaw = the ray's
-    + an angle (a (cos, sin) pair: no jump at +-pi), 0 at first (the frame's x along the ray)."""
+    """Slot and its own tokens -> the object's frame: anchor = anchor_init + shift along / across view
+    0's ray, half sizes; in units of SCALE_INIT, zero at first (half size SCALE_INIT at anchor_init);
+    yaw = the ray's + an angle (a (cos, sin) pair: no jump at +-pi), 0 at first (the frame's x along
+    the ray). The tokens are read as PointNet reads points: each token with its place in view 0
+    relative to the slot's centre, an MLP, then the slot's attention-weighted mean (a plain mean of
+    the tokens would lose where the object's parts lie, which its yaw needs)."""
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.mlp = mlp(z_dim, POSE_HIDDEN, 7)  # shift along, shift across, log half sizes (3), yaw (cos, sin)
+        self.token = nn.Linear(z_dim, POSE_HIDDEN)
+        self.where = nn.Linear(2, POSE_HIDDEN)
+        self.mlp = mlp(z_dim + POSE_HIDDEN, POSE_HIDDEN, 7)  # shift along, across, log half sizes (3), yaw (cos, sin)
         with torch.no_grad():
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
             self.mlp[-1].bias[5] = 1.0  # yaw: 0 relative to the ray
 
     def forward(
-        self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
+        self,
+        slots: torch.Tensor,
+        tokens: torch.Tensor,
+        attn: torch.Tensor,
+        anchor_init: torch.Tensor,
+        ray: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3),
-        yaw (K,)."""
-        raw = self.mlp(slots)
+        """slots (B, K, C), DINO tokens (B, N, C) on a side x side grid, attention (B, K, N); anchor_init,
+        ray (B*K, 3) -> anchor on the floor (B*K, 2), half sizes (B*K, 3), yaw (B*K,)."""
+        side = math.isqrt(tokens.shape[1])
+        lin = (torch.arange(side, device=tokens.device, dtype=tokens.dtype) + 0.5) / side * 2.0 - 1.0
+        vv, uu = torch.meshgrid(lin, lin, indexing="ij")
+        grid = torch.stack([uu, vv], -1).reshape(-1, 2)  # (N, 2) token centres in view 0, [-1, 1]
+        weight = attn / attn.sum(-1, keepdim=True).clamp_min(1e-8)  # (B, K, N)
+        centre = weight @ grid  # (B, K, 2)
+        h = torch.relu(self.token(tokens)[:, None] + self.where(grid - centre[..., None, :]))  # (B, K, N, H)
+        parts = (weight[..., None] * h).sum(-2)  # (B, K, H)
+        raw = self.mlp(torch.cat([slots, parts], -1).flatten(0, 1))
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
         shift = SCALE_INIT * raw[:, :2]
@@ -269,11 +291,13 @@ def dress(at: dict, look: torch.Tensor, base: torch.Tensor, state: dict) -> dict
 
 
 class SketchLayer(nn.Module):
-    """From the slot alone: the shared template + ShapeField; per-face log-scales and colour (no SH)."""
+    """From the slot alone: the ellipsoid + the shared template + ShapeField; per-face log-scales and
+    colour (no SH)."""
 
-    def __init__(self, z_dim: int, d: int, n_verts: int):
+    def __init__(self, z_dim: int, d: int, dirs: torch.Tensor):
         super().__init__()
-        self.template = nn.Parameter(torch.zeros(n_verts, 3))  # shared by every object, canonical
+        self.register_buffer("ellipsoid", dirs * torch.tensor(ELLIPSOID), persistent=False)  # (V, 3)
+        self.template = nn.Parameter(torch.zeros_like(dirs))  # shared by every object, canonical
         self.slot_embed = nn.Linear(z_dim, d)
         self.dir_embed = mlp(3, d, d)
         self.shape = ShapeField(z_dim, d)
@@ -282,7 +306,7 @@ class SketchLayer(nn.Module):
     def forward(self, slots: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> dict:
         """Object slots (B*K, C) -> the stage (see above)."""
         z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        p = mesh.dirs + self.template + self.shape(slots, mesh.dirs)
+        p = self.ellipsoid + self.template + self.shape(slots, mesh.dirs)
         verts, at = place(p, mesh, state, frame)
         face = z + self.dir_embed(mesh.face_dirs)
         look = F.pad(self.look(face), (0, LOOK - 6))  # SH 0
@@ -388,7 +412,7 @@ class ObjectDecoder(nn.Module):
         self.d = d
         self.mesh = Mesh(*icosphere(MESH_LEVEL))
         self.pose = PoseHead(z_dim)
-        self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs.shape[0])
+        self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs)
         self.surface_layer = SurfaceLayer(z_dim, d, image_size)
         self.point_layer = PointLayer(z_dim, d, image_size)
 
@@ -396,20 +420,21 @@ class ObjectDecoder(nn.Module):
         self,
         slots: torch.Tensor,
         attn: torch.Tensor,
+        tokens: torch.Tensor,
         colours: torch.Tensor,
         frame: SceneFrame,
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, surface,
-        points] Gaussians (B, K, F, ...); pose {"anchor_init", "anchor", "scale", "yaw", "presence",
-        "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh"}."""
+        """Slots (B, K, C), attention (B, K, N), DINO tokens (B, N, C), token colours (B, N, 3), view 0 ->
+        [sketch, surface, points] Gaussians (B, K, F, ...); pose {"anchor_init", "anchor", "scale", "yaw",
+        "presence", "surface_offset" (points' normal offset, units of sigma), "sketch_mesh", "surface_mesh"}."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
         pose = {"anchor_init": anchor_init}
-        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, scale, yaw = self.pose(slots, anchor_init, ray)
+        anchor, scale, yaw = self.pose(slots, tokens, attn, anchor_init.flatten(0, 1), ray.flatten(0, 1))
+        slots, colour = slots.flatten(0, 1), colour.flatten(0, 1)
         state = {
             "anchor": anchor,
             "scale": scale,
@@ -439,4 +464,4 @@ class ObjectDecoder(nn.Module):
 
     def template(self) -> torch.Tensor:
         """The shared template's vertices (V, 3), canonical coordinates (z up, -1 on the floor)."""
-        return (self.mesh.dirs + self.sketch_layer.template).detach()
+        return (self.sketch_layer.ellipsoid + self.sketch_layer.template).detach()
