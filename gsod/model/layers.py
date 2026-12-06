@@ -33,6 +33,15 @@ def logit(p: float) -> float:
     return math.log(p / (1.0 - p))
 
 
+# Colours kept this far from 0 and 1 before their logit.
+COLOUR_MARGIN = 0.02
+
+
+def colour_logit(colour: torch.Tensor) -> torch.Tensor:
+    """A colour in [0, 1] -> its logit, finite."""
+    return torch.logit(colour.clamp(COLOUR_MARGIN, 1.0 - COLOUR_MARGIN))
+
+
 def shift_colour(base: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
     """A base colour in [0, 1] shifted by a residual in logit space."""
-    return torch.sigmoid(torch.logit(base.clamp(0.02, 0.98)) + residual)
+    return torch.sigmoid(colour_logit(base) + residual)
