@@ -402,11 +402,9 @@ class ObjectDecoder(nn.Module):
     def __init__(
         self,
         z_dim: int,
-        gaussians_per_slot: int,
         hidden_dim: int,
         image_size: tuple[int, int],
     ):
-        """gaussians_per_slot: unused, the mesh sets the count (kept for older runs' configs)."""
         super().__init__()
         self.image_size = tuple(image_size)
         d = int(hidden_dim)

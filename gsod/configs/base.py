@@ -25,7 +25,6 @@ class BaseConfig:
     z_dim: int = 64
     num_slots: int = 6  # background + K-1 objects
     attn_iter: int = 3
-    gaussians_per_slot: int = 128  # unused: the object decoder's meshes set the counts
     decoder_hidden_dim: int = 128
     near: float = 0.1
 
