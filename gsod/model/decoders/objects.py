@@ -335,7 +335,8 @@ class SurfaceLayer(nn.Module):
             "scale": (0.5 * spacing + pixel).expand_as(verts),
             "quat": verts.new_tensor(IDENTITY).expand(*verts.shape[:-1], 4),
         }
-        read = self.lifter(prev["vertex"], batched(around, state), **view)
+        surface = batched(prev["gaussians"], state)  # the previous closed surface hides its far side
+        read = self.lifter(prev["vertex"], batched(around, state), surface, **view)
         size = ((spacing + pixel) / state["extent"][:, None]).log()
         q = self.layer(prev["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(prev["p"].detach()), size], -1)))
 
@@ -376,7 +377,8 @@ class PointLayer(nn.Module):
         """The previous stage; view 0 -> the final Gaussians (B*K, F, ...), each one's offset along its
         face's normal (B*K, F), units of sigma."""
         at = prev["at"]
-        read = self.lifter(prev["face"], batched(prev["gaussians"], state), **view)
+        surface = batched(prev["gaussians"], state)
+        read = self.lifter(prev["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
         centre = torch.tanh(prev["p"].detach()[:, mesh.faces].mean(2))
         size = (at["sigma"].detach() / state["extent"][:, None]).log()
         t = self.layer(prev["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
