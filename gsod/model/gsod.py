@@ -82,6 +82,7 @@ class GSODModel(nn.Module):
         colours: torch.Tensor,
         frame: SceneFrame,
         image: torch.Tensor,
+        choice: torch.Tensor | None = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """slots (B, K-1, C), their attention (B, K-1, s*s), encoder tokens (B, s*s, C), token colours
         (B, s*s, 3), view 0
@@ -90,18 +91,48 @@ class GSODModel(nn.Module):
         (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1),
         "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices, "canonical_mesh" the surface's
         canonical coordinates (faces: obj_decoder.mesh.faces)}."""
-        stages, pose = self.obj_decoder(slots, attn, tokens, colours, frame, self.pixel_encoder(image))
+        stages, pose = self.obj_decoder(slots, attn, tokens, colours, frame, self.pixel_encoder(image), choice)
         pose = {
             "scale": pose["scale"],
             "arrow": points_to_world(frame_arrow(pose["anchor"], pose["scale"], pose["yaw"]), frame),
             "anchor_init": points_to_world(pose["anchor_init"], frame),
             "presence": pose["presence"],
+            "yaw_logits": pose["yaw_logits"],
             "surface_offset": pose["surface_offset"],
             "sketch_mesh": points_to_world(pose["sketch_mesh"], frame),
             "surface_mesh": points_to_world(pose["surface_mesh"], frame),
             "canonical_mesh": pose["canonical_mesh"],
         }
         return stages, pose
+
+    @torch.no_grad()
+    def choose_yaws(
+        self,
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        tokens: torch.Tensor,
+        colours: torch.Tensor,
+        frame: SceneFrame,
+        floor: dict[str, torch.Tensor],
+        images: torch.Tensor,
+        cam2world: torch.Tensor,
+        intrinsics: torch.Tensor,
+    ) -> torch.Tensor:
+        """Each object's yaw hypothesis (B, K-1): the one whose sketch best renders its pixels (where any
+        hypothesis draws it), every view."""
+        floor = {name: value.detach() for name, value in floor.items()}
+        errors, owned = [], []
+        for sketch in self.obj_decoder.candidates(slots, attn, tokens, colours, frame):
+            every = self.merge(to_world(sketch, frame), floor)
+            n_obj, n_gauss = sketch["mu"].shape[1:3]
+            ids = torch.arange(n_obj, device=images.device).repeat_interleave(n_gauss)
+            onehot = F.pad(F.one_hot(ids, n_obj).float(), (0, 0, 0, floor["mu"].shape[1]))  # floor: no object
+            features = torch.cat([every["rgb"], onehot.expand(images.shape[0], -1, -1)], -1)
+            out = splat(every, cam2world, self.image_size, intrinsics, self.near, features=features)["features"]
+            errors.append((out[:, :, :3] - images).square().mean(2))  # (B, V, H, W)
+            owned.append(out[:, :, 3:])  # (B, V, K-1, H, W)
+        score = torch.einsum("bvkhw,bvhwn->bkn", torch.stack(owned).amax(0), torch.stack(errors, -1))
+        return score.argmin(-1)
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -173,11 +204,16 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        stages, pose = self.decode_objects(slots, attn[:, 1:], tokens, colours, frame, images[:, 0])
+        choice = None
+        if self.training:  # Unicorn: train on each object's best yaw hypothesis
+            choice = self.choose_yaws(slots, attn[:, 1:], tokens, colours, frame, floor, images, cam2world, intrinsics)
+        stages, pose = self.decode_objects(slots, attn[:, 1:], tokens, colours, frame, images[:, 0], choice)
         *earlier, objects = stages  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, **pose)  # attn (B, K, s*s); scale, arrow, anchor_init, presence
+        out.update(attn=attn, **pose)  # attn (B, K, s*s); scale, arrow, anchor_init, presence, yaw_logits
+        if choice is not None:
+            out["yaw_choice"] = choice
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:

@@ -1,8 +1,8 @@
 """Object decoder (Unicorn's, on Gaussians): slot -> pose -> a closed surface in the object's own
 frame -> a Gaussian per face.
 
-1. pose     PoseHead: anchor (anchor_init + a shift), yaw, half sizes s. A canonical point p sits at
-            anchor + R(yaw) (s * p), height s_z (p_z + 1): p_z = -1 is the floor.
+1. pose     PoseHead: anchor (anchor_init + a shift), yaw (+ a quarter-turn hypothesis), half sizes s.
+            A canonical point p sits at anchor + R(yaw) (s * p), height s_z (p_z + 1): p_z = -1 is the floor.
 2. surface  ellipsoid + shared template + the slot's own deformation, in canonical coordinates.
 3. stages   SketchLayer (slot) -> SurfaceLayer (vertices move) -> PointLayer (Gaussians move, opacity).
 
@@ -49,6 +49,9 @@ CODE_STEPS = (0.0, 0.15, 0.25, 0.35)
 CODE_DIMS = (0, 2, 8)
 LOOK_START = 0.15  # appearance residuals (scale, colour, SH): before, an opaque mesh in the slot's colour
 MOVE_START = 0.35  # surface and point moves
+# Yaw hypotheses, quarter turns apart (Unicorn's pose candidates): training takes each object's best.
+N_YAWS = 4
+QUARTER = math.pi / 2
 # Transformer heads; PoseHead MLP width.
 N_HEADS = 4
 POSE_HIDDEN = 64
@@ -107,7 +110,8 @@ class PoseHead(nn.Module):
         super().__init__()
         self.token = nn.Linear(z_dim, POSE_HIDDEN)
         self.where = nn.Linear(2, POSE_HIDDEN)
-        self.mlp = mlp(z_dim + POSE_HIDDEN, POSE_HIDDEN, 7)  # shift along, across, log half sizes (3), yaw (cos, sin)
+        # shift along, across, log half sizes (3), yaw (cos, sin), the hypotheses' logits
+        self.mlp = mlp(z_dim + POSE_HIDDEN, POSE_HIDDEN, 7 + N_YAWS)
         with torch.no_grad():
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
@@ -120,8 +124,9 @@ class PoseHead(nn.Module):
         attn: torch.Tensor,
         anchor_init: torch.Tensor,
         ray: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """slots (B, K, C), tokens (B, N, C), attn (B, K, N), anchor_init, ray (B*K, 3) -> anchor, scale, yaw."""
+    ) -> tuple[torch.Tensor, ...]:
+        """slots (B, K, C), tokens (B, N, C), attn (B, K, N), anchor_init, ray (B*K, 3) -> anchor, scale, yaw,
+        the yaw hypotheses' logits (B*K, N_YAWS)."""
         side = math.isqrt(tokens.shape[1])
         lin = (torch.arange(side, device=tokens.device, dtype=tokens.dtype) + 0.5) / side * 2.0 - 1.0
         vv, uu = torch.meshgrid(lin, lin, indexing="ij")
@@ -137,7 +142,7 @@ class PoseHead(nn.Module):
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
         scale = SCALE_INIT * torch.exp(raw[:, 2:5])
         yaw = torch.atan2(along[:, 1], along[:, 0]) + torch.atan2(raw[:, 6], raw[:, 5])
-        return anchor, scale, yaw
+        return anchor, scale, yaw, raw[:, 7:]
 
 
 def frame_position(p: torch.Tensor, state: dict) -> torch.Tensor:
@@ -407,6 +412,44 @@ class ObjectDecoder(nn.Module):
         self.look.fill_(float(progress >= LOOK_START))
         self.move.fill_(float(progress >= MOVE_START))
 
+    def place_frames(
+        self, slots: torch.Tensor, attn: torch.Tensor, tokens: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
+    ) -> tuple[torch.Tensor, dict, dict]:
+        """Slots, attention, DINO tokens, token colours, view 0 -> slots (B*K, C), state (yaw before its
+        hypothesis), pose {"anchor_init", "anchor", "scale", "presence", "yaw_logits"} (B, K, ...)."""
+        b, n_slots = slots.shape[:2]
+        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
+        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
+        anchor, scale, yaw, logits = self.pose(slots, tokens, attn, anchor_init.flatten(0, 1), ray.flatten(0, 1))
+        state = {
+            "anchor": anchor,
+            "scale": scale,
+            "yaw": yaw,
+            "code": self.code,
+            "look": self.look,
+            "move": self.move,
+            "colour": colour.flatten(0, 1)[:, None],
+            "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
+            "shape": (b, n_slots),
+        }
+        pose = {"anchor_init": anchor_init}
+        for name, x in (("anchor", anchor), ("scale", scale), ("presence", state["presence"]), ("yaw_logits", logits)):
+            pose[name] = x.unflatten(0, (b, n_slots))
+        return slots.flatten(0, 1), state, pose
+
+    @torch.no_grad()
+    def candidates(
+        self, slots: torch.Tensor, attn: torch.Tensor, tokens: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
+    ) -> list[dict[str, torch.Tensor]]:
+        """Slots, attention, DINO tokens, token colours, view 0 -> the sketch (B, K, F, ...) under each yaw
+        hypothesis."""
+        slots, state, _ = self.place_frames(slots, attn, tokens, colours, frame)
+        sketches = []
+        for h in range(N_YAWS):
+            state["turn"] = yaw_matrix(state["yaw"] + QUARTER * h)
+            sketches.append(batched(self.sketch_layer(slots, self.mesh, state, frame)["gaussians"], state))
+        return sketches
+
     def forward(
         self,
         slots: torch.Tensor,
@@ -415,31 +458,18 @@ class ObjectDecoder(nn.Module):
         colours: torch.Tensor,
         frame: SceneFrame,
         features: torch.Tensor,
+        choice: torch.Tensor | None = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        """Slots, attention, DINO tokens, token colours, view 0 -> [sketch, surface, points] Gaussians
-        (B, K, F, ...); pose (anchor, scale, yaw, presence, surface_offset, the meshes)."""
+        """Slots, attention, DINO tokens, token colours, view 0, each object's yaw hypothesis (B, K; None:
+        the likeliest) -> [sketch, surface, points] Gaussians (B, K, F, ...); pose (anchor, scale, yaw, ...)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
-        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
-        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        pose = {"anchor_init": anchor_init}
-        anchor, scale, yaw = self.pose(slots, tokens, attn, anchor_init.flatten(0, 1), ray.flatten(0, 1))
-        slots, colour = slots.flatten(0, 1), colour.flatten(0, 1)
-        state = {
-            "anchor": anchor,
-            "scale": scale,
-            "turn": yaw_matrix(yaw),  # the object's frame -> the scene's
-            "code": self.code,
-            "look": self.look,
-            "move": self.move,
-            "colour": colour[:, None],
-            "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
-            "shape": (b, n_slots),
-        }
-        pose["anchor"] = anchor.unflatten(0, (b, n_slots))
-        pose["scale"] = scale.unflatten(0, (b, n_slots))
+        slots, state, pose = self.place_frames(slots, attn, tokens, colours, frame)
+        if choice is None:
+            choice = pose["yaw_logits"].argmax(-1)
+        yaw = state["yaw"] + QUARTER * choice.flatten()
+        state["turn"] = yaw_matrix(yaw)  # the object's frame -> the scene's
         pose["yaw"] = yaw.unflatten(0, (b, n_slots))
-        pose["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch = self.sketch_layer(slots, self.mesh, state, frame)
