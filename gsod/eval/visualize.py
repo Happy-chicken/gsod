@@ -52,21 +52,6 @@ def _gray(hw: np.ndarray) -> np.ndarray:
     return np.repeat(g[..., None], 3, axis=-1)
 
 
-def _depth(depth: np.ndarray) -> np.ndarray:
-    """Depth (1, H, W) -> gray, near bright, scaled between the image's nearest and farthest drawn pixel."""
-    drawn = depth[0] > 0
-    if not drawn.any():
-        return _gray(np.zeros(depth.shape[1:]))
-    near, far = depth[0][drawn].min(), depth[0][drawn].max()
-    return _gray(np.where(drawn, (far - depth[0]) / max(far - near, 1e-6), 0.0))
-
-
-def _normal(normal: np.ndarray) -> np.ndarray:
-    """World normals (3, H, W), any length -> colours (n + 1) / 2 of the unit ones, floor (+z) light blue,
-    0 (nothing drawn) gray."""
-    return _rgb((normal / np.maximum(np.linalg.norm(normal, axis=0), 1e-6) + 1) / 2)
-
-
 # Box corners: 0-3 bottom, 4-7 top.
 BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
 
@@ -132,12 +117,6 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
         images.append((colorize(rec["mask_idx"][v]), "render mask"))
         slots = [(_rgb(rec["slot_rgb"][v, k - 1]), _slot_caption(row)) for k, row in zip(range(1, len(rows) + 1), rows)]
         out = {"images": images, "slots": slots}
-        if rec.get("depth") is not None:
-            out["geometry"] = [
-                (_depth(rec["depth"][v]), "depth"),
-                (_normal(rec["normal"][v]), "Gaussian normals"),
-                (_normal(rec["depth_normal"][v]), "depth normals"),
-            ]
         return out
 
     out = {"view0": view(0)}
