@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import box_corners
+from gsod.model.decoders.objects import frame_arrow
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
@@ -86,14 +86,14 @@ class GSODModel(nn.Module):
         """slots (B, K-1, C), their attention (B, K-1, s*s), encoder tokens (B, s*s, C), token colours
         (B, s*s, 3), view 0
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the pose
-        {"scale" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners of the canonical box, "anchor_init"
+        {"scale" (B, K-1, 3, scene frame), "arrow" (B, K-1, 2, 3) world +x arrow, "anchor_init"
         (B, K-1, 3) world, "presence" (B, K-1), "surface_offset" (B, K-1),
         "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices, "canonical_mesh" the surface's
         canonical coordinates (faces: obj_decoder.mesh.faces)}."""
         stages, pose = self.obj_decoder(slots, attn, tokens, colours, frame, self.pixel_encoder(image))
         pose = {
             "scale": pose["scale"],
-            "box": points_to_world(box_corners(pose["anchor"], pose["scale"], pose["yaw"]), frame),
+            "arrow": points_to_world(frame_arrow(pose["anchor"], pose["scale"], pose["yaw"]), frame),
             "anchor_init": points_to_world(pose["anchor_init"], frame),
             "presence": pose["presence"],
             "surface_offset": pose["surface_offset"],
@@ -164,7 +164,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
+        the images (None: the default camera) -> render outputs (B, ...), attention and poses."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -177,7 +177,7 @@ class GSODModel(nn.Module):
         *earlier, objects = stages  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, **pose)  # attn (B, K, s*s); scale, box, anchor_init, presence
+        out.update(attn=attn, **pose)  # attn (B, K, s*s); scale, arrow, anchor_init, presence
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:

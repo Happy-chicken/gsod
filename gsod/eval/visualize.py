@@ -52,22 +52,23 @@ def _gray(hw: np.ndarray) -> np.ndarray:
     return np.repeat(g[..., None], 3, axis=-1)
 
 
-# Box corners: 0-3 bottom, 4-7 top.
-BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+# Arrowhead: its sides' length (pixels) and angle from the shaft (radians).
+HEAD_LENGTH = 4.0
+HEAD_ANGLE = 0.5
 
 
-def draw_boxes(
+def draw_arrows(
     image: np.ndarray,
-    box: np.ndarray,
+    arrow: np.ndarray,
     anchor_init: np.ndarray,
     cam2world: np.ndarray,
     intrinsics: np.ndarray,
     slots: list[int],
 ) -> np.ndarray:
-    """Image (H, W, 3), world box corners (K-1, 8, 3), anchor_init (K-1, 3), the view's cam2world
-    and K -> the image with slot k's box in its mask colour, anchor_init (ring), anchor (dot)."""
-    anchor = box[:, :4].mean(1, keepdims=True)  # bottom centre
-    points = np.concatenate([box, anchor_init[:, None], anchor], 1)  # (K-1, 10, 3)
+    """Image, world +x arrows (K-1, 2, 3), anchor_init (K-1, 3), the view's camera -> slot k's arrow (its
+    frame's forward), anchor_init (ring), anchor (dot) in its mask colour."""
+    anchor = arrow[:, :1] * np.array([1.0, 1.0, 0.0])  # under the centre, on the floor
+    points = np.concatenate([arrow, anchor_init[:, None], anchor], 1)  # (K-1, 4, 3)
     # Project (pinhole, pixel centres at integers).
     world2cam = np.linalg.inv(cam2world)
     cam = points @ world2cam[:3, :3].T + world2cam[:3, 3]
@@ -80,9 +81,13 @@ def draw_boxes(
             continue
         p = [tuple(xy) for xy in uv[k - 1]]
         colour = tuple(int(c) for c in PALETTE[(k - 1) % len(PALETTE)])
-        for i, j in BOX_EDGES:
-            draw.line([p[i], p[j]], fill=colour)
-        (x, y), (a, b) = p[8], p[9]
+        (cx, cy), (tx, ty) = p[0], p[1]
+        draw.line([p[0], p[1]], fill=colour, width=2)
+        back = np.arctan2(cy - ty, cx - tx)
+        for side in (-HEAD_ANGLE, HEAD_ANGLE):
+            end = (tx + HEAD_LENGTH * np.cos(back + side), ty + HEAD_LENGTH * np.sin(back + side))
+            draw.line([p[1], end], fill=colour, width=2)
+        (x, y), (a, b) = p[2], p[3]
         draw.ellipse([x - 3, y - 3, x + 3, y + 3], outline=colour)  # anchor_init
         draw.ellipse([a - 2, b - 2, a + 2, b + 2], fill=colour, outline=(255, 255, 255))  # anchor
     return np.asarray(canvas)
@@ -100,10 +105,10 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
 
     def view(v: int) -> dict[str, Tiles]:
         foreground = _rgb(rec["fg_rgb"][v])
-        if "box" in rec:  # boxes of the slots that draw something; ring = anchor_init, dot = anchor
+        if "arrow" in rec:  # the shown slots' forward arrows; ring = anchor_init, dot = anchor
             shown = [row["slot"] for row in rows if row["role"] != "empty"]
-            foreground = draw_boxes(
-                foreground, rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
+            foreground = draw_arrows(
+                foreground, rec["arrow"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
             )
         images = [
             (_rgb(rec["target"][v]), "input"),

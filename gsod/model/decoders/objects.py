@@ -86,17 +86,11 @@ def init_attention_anchor(
     return p @ points, p @ colours
 
 
-def box_corners(anchor: torch.Tensor, scale: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
-    """Anchor (..., 2), half sizes (..., 3), yaw (...) -> corners of the canonical box (..., 8, 3), for drawing."""
-    sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
-    sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
-    top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
-    dx, dy = sx * scale[..., None, 0], sy * scale[..., None, 1]  # in the object's frame
-    c, s = torch.cos(yaw)[..., None], torch.sin(yaw)[..., None]
-    x = anchor[..., None, 0] + c * dx - s * dy
-    y = anchor[..., None, 1] + s * dx + c * dy
-    z = 2.0 * top * scale[..., None, 2]
-    return torch.stack([x, y, z], -1)
+def frame_arrow(anchor: torch.Tensor, scale: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
+    """Anchor (..., 2), half sizes (..., 3), yaw (...) -> the frame's +x arrow (..., 2, 3): its centre, tip."""
+    centre = torch.cat([anchor, scale[..., 2:]], -1)
+    forward = torch.stack([torch.cos(yaw), torch.sin(yaw), torch.zeros_like(yaw)], -1) * scale[..., :1]
+    return torch.stack([centre, centre + forward], -2)
 
 
 class PoseHead(nn.Module):
