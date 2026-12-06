@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
-from gsod.model.layers import colour_logit, mlp
+from gsod.model.layers import TransformerLayer, colour_logit, mlp, zero_last
 from gsod.model.decoders.lifter import PixelLifter
 from gsod.model.decoders.mesh import Mesh, icosphere
 from gsod.utils.geometry import (
@@ -88,10 +88,7 @@ class EllipsoidHead(nn.Module):
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
-        with torch.no_grad():
-            self.mlp[-1].weight.zero_()
-            self.mlp[-1].bias.zero_()
+        self.mlp = zero_last(mlp(z_dim, REGION_HIDDEN, 5))  # shift along, shift across, log (ex, ey, ez)
 
     def forward(
         self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
@@ -113,14 +110,6 @@ def ellipsoid_position(p: torch.Tensor, state: dict) -> torch.Tensor:
     return torch.cat([xy, BACKGROUND_THICKNESS + F.softplus(z, beta=FLOOR_SHARPNESS)], -1)
 
 
-def zero_last(net: nn.Sequential) -> nn.Sequential:
-    """net, its last layer zero: its output 0 at first."""
-    with torch.no_grad():
-        net[-1].weight.zero_()
-        net[-1].bias.zero_()
-    return net
-
-
 class ShapeField(nn.Module):
     """Unicorn's deformation field: slot, sphere direction -> 3D offset (ellipsoid coordinates), 0 at first."""
 
@@ -133,25 +122,6 @@ class ShapeField(nn.Module):
     def forward(self, slots: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
         """slots (B*K, C), dirs (V, 3) -> (B*K, V, 3)."""
         return self.mlp(torch.relu(self.from_dir(dirs) + self.from_slot(slots)[:, None]))
-
-
-class TransformerLayer(nn.Module):
-    """Self-attention among a slot's tokens (pos, if given, added to its queries and keys: DAB-DETR's
-    positional queries), FFN; pre-norm."""
-
-    def __init__(self, d_model: int, n_heads: int):
-        super().__init__()
-        self.norm_self = nn.LayerNorm(d_model)
-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d_model)
-        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
-
-    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
-        """x (K, P, d), pos (K, P, d) -> (K, P, d)."""
-        h = self.norm_self(x)
-        qk = h if pos is None else h + pos
-        x = x + self.self_attn(qk, qk, h, need_weights=False)[0]
-        return x + self.mlp(self.norm_mlp(x))
 
 
 @dataclass

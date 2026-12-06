@@ -45,3 +45,30 @@ def colour_logit(colour: torch.Tensor) -> torch.Tensor:
 def shift_colour(base: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
     """A base colour in [0, 1] shifted by a residual in logit space."""
     return torch.sigmoid(colour_logit(base) + residual)
+
+
+def zero_last(net: nn.Sequential) -> nn.Sequential:
+    """net, its last layer zero: its output 0 at first."""
+    with torch.no_grad():
+        net[-1].weight.zero_()
+        net[-1].bias.zero_()
+    return net
+
+
+class TransformerLayer(nn.Module):
+    """Self-attention among a slot's tokens (pos, if given, added to its queries and keys: DAB-DETR's
+    positional queries), FFN; pre-norm."""
+
+    def __init__(self, d_model: int, n_heads: int):
+        super().__init__()
+        self.norm_self = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm_mlp = nn.LayerNorm(d_model)
+        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
+
+    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
+        """x (K, P, d), pos (K, P, d) -> (K, P, d)."""
+        h = self.norm_self(x)
+        qk = h if pos is None else h + pos
+        x = x + self.self_attn(qk, qk, h, need_weights=False)[0]
+        return x + self.mlp(self.norm_mlp(x))
