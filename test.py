@@ -3,8 +3,8 @@
 
     python test.py --dataset clevr567 --split test --suffix best
 
-Writes metrics.json, scenes.csv, slots.csv, sc####/*.png, each object's surface meshes
-sc####/slot*_{sketch,surface,canonical}.obj and the shared template.obj to <checkpoint>/renders/<split>_<suffix>.
+Writes metrics.json, scenes.csv, slots.csv, sc####/*.png and each object's surface meshes
+sc####/slot*_{sketch,surface}.obj to <checkpoint>/renders/<split>_<suffix>.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from gsod.eval.evaluate import (
 )
 from gsod.eval.visualize import WANDB_PROJECT, panels, save_panels, scene_images, wandb_images, wandb_slot_table
 from gsod.model import load_model
-from gsod.utils.io import MESH_NAMES, export_meshes, latest_run_dir, write_obj
+from gsod.utils.io import export_meshes, latest_run_dir
 
 IMAGE_SCENES = 16
 WORST_SCENES = 8
@@ -115,10 +115,9 @@ def main() -> None:
         for i in range(len(dataset)):
             rec = collect(model, dataset[i], device)
             save_panels(panels(rec, slot_table(rec)), out / f"sc{rec['scene']:04d}")
-            meshes = {name: torch.as_tensor(rec[f"{name}_mesh"])[None] for name in MESH_NAMES}
+            meshes = {name: torch.as_tensor(rec[f"{name}_mesh"])[None] for name in ("sketch", "surface")}
             export_meshes(out / f"sc{rec['scene']:04d}", meshes, model.obj_decoder.mesh.faces)
-        write_obj(out / "template.obj", model.obj_decoder.template(), model.obj_decoder.mesh.faces)
-        print(f"wrote the panels and meshes of {len(dataset)} scenes, and template.obj, to {out}")
+        print(f"wrote the panels and meshes of {len(dataset)} scenes to {out}")
 
 
 def _write_csv(path: Path, rows: list[dict], columns: list[str] | None = None) -> None:

@@ -24,7 +24,6 @@ from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
 from gsod.eval.visualize import Tiles, scene_images
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import ssim
-from gsod.utils.io import MESH_NAMES
 
 SEGMENTATION_KEYS = ("ari", "fg_ari", "nv_ari")
 RECONSTRUCTION_KEYS = ("psnr", "ssim", "lpips")
@@ -44,9 +43,9 @@ SLOT_COLUMNS = (
     "gt_object",
     "iou",
     "occupancy",
-    "scale_x",
-    "scale_y",
-    "scale_z",
+    "extent_x",
+    "extent_y",
+    "extent_z",
 )
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
@@ -123,14 +122,14 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "fg_rgb": np_(result["fg_rgb"].clamp(0, 1)),
         "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
         "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
-        **{f"{name}_mesh": np_(result[f"{name}_mesh"]) for name in MESH_NAMES},  # (K-1, V, 3)
+        **{key: np_(result[key]) if key in result else None for key in ("sketch_mesh", "surface_mesh")},  # (K-1, V, 3)
         "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
         "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
-        "scale": np_(result["scale"]),  # (K-1, 3)
-        "arrow": np_(result["arrow"]),  # (K-1, 2, 3) world
+        "extent": np_(result["extent"]),  # (K-1, 3)
+        "box": np_(result["box"]),  # (K-1, 8, 3) world
         "anchor_init": np_(result["anchor_init"]),  # (K-1, 3) world
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
         "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
@@ -186,9 +185,9 @@ def slot_table(rec: dict) -> list[dict]:
             "gt_object": -1,
             "iou": NAN,
             "occupancy": float(rec["occupancy"][k - 1]),
-            "scale_x": float(rec["scale"][k - 1, 0]),
-            "scale_y": float(rec["scale"][k - 1, 1]),
-            "scale_z": float(rec["scale"][k - 1, 2]),
+            "extent_x": float(rec["extent"][k - 1, 0]),
+            "extent_y": float(rec["extent"][k - 1, 1]),
+            "extent_z": float(rec["extent"][k - 1, 2]),
         }
         if pixels.sum() >= MIN_SLOT_PIXELS:
             row["role"] = "draws"

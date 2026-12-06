@@ -3,8 +3,8 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_surface1, ...), each with the same weight as the final one (DETR's aux losses)
-        + opacity * binary entropy of the object opacities, from late_start of training on
-        + YAW_WEIGHT * cross-entropy of the yaw hypotheses' logits to the chosen one (training)
+        + box * mean object box half size + opacity * binary entropy of the object opacities,
+          both from late_start of training on
 """
 
 from __future__ import annotations
@@ -14,9 +14,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.configs.base import LossConfig
-
-# The yaw hypotheses' cross-entropy (to the one training chose; the likeliest is used at test).
-YAW_WEIGHT = 0.01
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
@@ -80,14 +77,13 @@ class GSODLoss(nn.Module):
                     1.0 - ssim(pre, target)
                 )
                 weights[name] = 1.0
-        if progress >= cfg.late_start and cfg.opacity > 0:  # opaque or gone, once objects exist: no haze
-            terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
-            weights["opacity"] = cfg.opacity
-        if "yaw_choice" in outputs:
-            presence = outputs["presence"].flatten()
-            ce = F.cross_entropy(outputs["yaw_logits"].flatten(0, 1), outputs["yaw_choice"].flatten(), reduction="none")
-            terms["yaw"] = (presence * ce).sum() / presence.sum().clamp_min(1e-6)
-            weights["yaw"] = YAW_WEIGHT
+        if progress >= cfg.late_start:  # late terms, once objects exist
+            if cfg.box > 0:  # object box half sizes, scene units
+                terms["box"] = outputs["extent"].mean()
+                weights["box"] = cfg.box
+            if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
+                terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
+                weights["opacity"] = cfg.opacity
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
