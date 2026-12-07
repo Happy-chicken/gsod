@@ -172,8 +172,8 @@ class GSODModel(nn.Module):
         }
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
-        """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention; out of training, boxes and meshes."""
+        """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of the images
+        (None: the default camera) -> render outputs (B, ...), attention; out of training, boxes and meshes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
