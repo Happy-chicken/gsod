@@ -24,6 +24,7 @@ from torch import nn
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
+from gsod.structures.box import Box
 from gsod.structures.frame import SceneFrame, points_to_world, scene_frame, to_world
 from gsod.structures.object import Object, normal_offset
 from gsod.utils.geometry import default_intrinsics
@@ -85,27 +86,25 @@ class GSODModel(nn.Module):
         colours: torch.Tensor,
         frame: SceneFrame,
         image: torch.Tensor,
-    ) -> tuple[list[Object], dict[str, torch.Tensor]]:
+    ) -> tuple[list[Object], Box]:
         """slots, presence (B, K-1), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0 -> each
-        stage (scene frame, B, K-1, ...), the points last; the box {"extent" (B, K-1, 3, scene frame), "box"
-        (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3) world}."""
-        stages, box = self.obj_decoder(slots, presence, attn, colours, frame, self.pixel_encoder(image))
-        return stages, {
-            "extent": box.extent,
-            "box": points_to_world(box.corners(), frame),
-            "anchor_init": points_to_world(box.anchor_init, frame),
-        }
+        stage, the points last; the box (B, K-1, ...); scene frame."""
+        return self.obj_decoder(slots, presence, attn, colours, frame, self.pixel_encoder(image))
 
     @staticmethod
     @torch.no_grad()
-    def describe(stages: list[Object], frame: SceneFrame) -> dict[str, torch.Tensor]:
-        """Stages (scene frame) -> "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces:
+    def describe(stages: list[Object], box: Box, frame: SceneFrame) -> dict[str, torch.Tensor]:
+        """Stages and box (scene frame) -> "extent" (B, K-1, 3, scene frame); "box" (B, K-1, 8, 3) world corners,
+        "anchor_init" (B, K-1, 3) world; "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces:
         obj_decoder.mesh.faces); "surface_offset" (B, K-1): the points' mean |offset| along their face's
         normal, units of sigma, weighted by opacity."""
         sketch, surface, points = stages
         weight = points.appearance.opacity
         offset = (weight * normal_offset(points, surface).abs()).sum(-1) / weight.sum(-1).clamp_min(1e-6)
         return {
+            "extent": box.extent,
+            "box": points_to_world(box.corners(), frame),
+            "anchor_init": points_to_world(box.anchor_init, frame),
             "sketch_mesh": points_to_world(sketch.geometry.verts, frame),
             "surface_mesh": points_to_world(surface.geometry.verts, frame),
             "surface_offset": offset,
@@ -174,7 +173,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
+        the images (None: the default camera) -> render outputs (B, ...), attention; out of training, boxes and meshes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -188,10 +187,10 @@ class GSODModel(nn.Module):
         *earlier, objects = [stage.gaussians() for stage in stages]  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, presence=presence, **box)  # attn (B, K, s*s); extent, box, anchor_init
+        out.update(attn=attn, presence=presence)  # attn (B, K, s*s)
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         if not self.training:
-            out.update(self.describe(stages, frame))
+            out.update(self.describe(stages, box, frame))
         views = AUX_VIEWS if self.training else cam2world.shape[1]
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses: one splat for them all.
         worlds = [self.merge(to_world(g, frame), floor) for g in earlier]
