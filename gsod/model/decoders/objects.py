@@ -18,7 +18,8 @@
                 LOOK_DIRECTIONS over the upper hemisphere, through the slot's other Gaussians)
                 go on: those inside the object, hidden from every side, and faint ones go.
 5. Split      each kept parent -> SPLIT children, one parent sigma out along fixed
-                directions (q: the parent's + a child embedding); then the
+                directions, taken in box coordinates before tanh (added to the parent's p;
+                q: the parent's + a child embedding); then the
                 children's stage, the same way; colour from view 0's pixels.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
@@ -165,12 +166,6 @@ class ObjectHead(nn.Module):
         return box.point_at(torch.tanh(p)), p
 
 
-def box_coordinates(mu: torch.Tensor, box: ObjectBox) -> torch.Tensor:
-    """Centres (B*K, N, 3) -> their box coordinates before tanh (ObjectHead.position's inverse),
-    kept just inside the box."""
-    return torch.atanh(box.coordinates(mu).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
-
-
 class SketchLayer(nn.Module):
     """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale
     of the queries' norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
@@ -256,14 +251,16 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, frame, image)
         q = self.parent_layer(q, p, sketch, box, view)
         parents, p = self.parent_head(q, box, frame, image, p)
-        q, p, at = self.split(*self.prune(q, parents), box)
+        q, p, at = self.split(*self.prune(q, p, parents), box)
         q = self.child_layer(q, p, at, box, view)
         children, _ = self.child_head(q, box, frame, image, p)
         return [sketch, parents, children], box
 
-    def prune(self, q: torch.Tensor, parents: Gaussians) -> tuple[torch.Tensor, Gaussians]:
-        """Parents' q (B*K, G, d), Gaussians (B, K, G, ...) -> those of the G * KEEP_FRACTION most visible,
-        (B*K, G', ...): opacity x light from the best look direction, through the slot's other parents."""
+    def prune(
+        self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians
+    ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
+        """Parents' q (B*K, G, d), p (B*K, G, 3), Gaussians (B, K, G, ...) -> those of the G * KEEP_FRACTION
+        most visible (B*K, G', ...): opacity x light from the best look direction, through the other parents."""
         flat = parents.map(lambda v: v.flatten(0, 1))
         dirs = self.looks.expand(*flat.mu.shape[:2], -1, -1)
         score = flat.opacity.detach() * flat.detach().transmittance(dirs).amax(-1)  # (B*K, G)
@@ -272,22 +269,23 @@ class ObjectDecoder(nn.Module):
         def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, G', ...)
             return v.gather(1, keep.view(*keep.shape, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))
 
-        return take(q), flat.map(take)
+        return take(q), take(p), flat.map(take)
 
     def split(
-        self, q: torch.Tensor, parents: Gaussians, box: ObjectBox
+        self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians, box: ObjectBox
     ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
-        """Kept parents' q (B*K, G', d), Gaussians (B*K, G', ...) -> the children's q, p (B*K, G'*SPLIT, ...)
-        and where they first read (B, K, G'*SPLIT, ...): one parent sigma out along the fixed directions;
-        child j of parent g at g*SPLIT + j."""
+        """Kept parents' q (B*K, G', d), p (B*K, G', 3), Gaussians (B*K, G', ...) -> the children's q, p
+        (B*K, G'*SPLIT, ...) and where they first read (B, K, G'*SPLIT, ...): the parent's p + one parent sigma
+        along the fixed directions, in box coordinates; child j of parent g at g*SPLIT + j."""
         q = (q[:, :, None] + self.child_embed).flatten(1, 2)
         parent = parents.map(lambda v: v.repeat_interleave(SPLIT, 1))
         local = self.dirs.repeat(parents.mu.shape[1], 1)
-        mu = parent.mu + quat_rotate(parent.quat, parent.scale * local)
-        # Where the children start, no gradient (as Deformable DETR's reference points between layers).
-        p = box_coordinates(mu, box).detach()
+        offset = quat_rotate(parent.quat, parent.scale * local) / box.half_spans()[:, None]
+        # Where the children start, no gradient (as Deformable DETR's reference points between layers):
+        # offset before tanh, so a child saturates no more than its parent.
+        p = (p.repeat_interleave(SPLIT, 1) + offset).detach()
         at = Gaussians(
-            mu=self.child_head.position(torch.zeros_like(p), box, p)[0],
+            mu=box.point_at(torch.tanh(p)),
             scale=parent.scale / math.sqrt(KEEP_FRACTION * SPLIT),  # as their scale unit (box / sqrt(N))
             quat=parent.quat,
             opacity=parent.opacity,

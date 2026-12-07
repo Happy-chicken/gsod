@@ -41,8 +41,6 @@ class ObjectBox:
         hi = (2.0 * self.extent[:, 2])[:, None, None]
         return torch.cat([xy, FLOOR_THICKNESS + (hi - FLOOR_THICKNESS) * 0.5 * (t[..., 2:] + 1.0)], -1)
 
-    def coordinates(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (B*K, N, 3) -> their box coordinates (B*K, N, 3) (point_at's inverse)."""
-        t_xy = (points[..., :2] - self.anchor[:, None]) / self.extent[:, None, :2]
-        hi = (2.0 * self.extent[:, 2])[:, None, None]
-        return torch.cat([t_xy, 2.0 * (points[..., 2:] - FLOOR_THICKNESS) / (hi - FLOOR_THICKNESS) - 1.0], -1)
+    def half_spans(self) -> torch.Tensor:
+        """-> points per unit of box coordinate along x, y, z (B*K, 3): point_at's slope."""
+        return torch.cat([self.extent[:, :2], self.extent[:, 2:] - 0.5 * FLOOR_THICKNESS], -1)
