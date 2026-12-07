@@ -125,14 +125,15 @@ class GSODTraining(L.LightningModule):
                 continue
             norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(x) for x in g]))
             self.log(f"grad/{name}", norm, batch_size=1)
-            self.log(f"nonfinite/{name}", (~norm.isfinite()).float(), on_step=False, on_epoch=True, reduce_fx="sum")
+            bad = (~norm.isfinite()).float()
+            self.log(f"nonfinite/{name}", bad, on_step=False, on_epoch=True, reduce_fx="sum", batch_size=1)
             grads += g
             norms.append(norm)
         total = torch.linalg.vector_norm(torch.stack(norms))
         finite = total.isfinite()
         for x in grads:
             x.copy_(torch.where(finite, x, torch.zeros_like(x)))
-        self.log("train/skipped", (~finite).float(), on_step=False, on_epoch=True, reduce_fx="sum")
+        self.log("train/skipped", (~finite).float(), on_step=False, on_epoch=True, reduce_fx="sum", batch_size=1)
         self.log("train/grad_norm", total, batch_size=1)
         max_norm = self.cfg.grad_clip if self.cfg.grad_clip > 0 else float("inf")
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm)
