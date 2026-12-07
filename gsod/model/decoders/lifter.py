@@ -16,9 +16,9 @@ from gsod.utils.schedule import cosine
 from gsod.utils.geometry import quat_rotate, sphere_directions
 
 N_POINTS = 4  # learned points per head, besides the centre
-# Share of Gaussians whose read is masked in training: cosine from MASK_START to 0 over MASK_SCENES scenes
-# seen (SlotLifter: 0.99 to 0 over 30K steps; ours at 2 scenes a step).
-MASK_START, MASK_SCENES = 0.6, 60_000
+# Share of parents whose read is masked in training: cosine from MASK_START to 0 over MASK_SCENES scenes seen
+# (~30% of a room_diverse run at 2 scenes a step: done as the opacity loss starts).
+MASK_START, MASK_SCENES = 0.6, 30_000
 
 
 def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, int]) -> torch.Tensor:
