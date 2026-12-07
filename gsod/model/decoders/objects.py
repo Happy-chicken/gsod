@@ -255,6 +255,11 @@ class ObjectDecoder(nn.Module):
         children, _ = self.child_head(q, box, frame, image, p)
         return [sketch, parents, children], box
 
+    def anneal(self, scenes: int) -> None:
+        """The refine layers' read masking, annealed by scenes seen."""
+        for layer in (self.parent_layer, self.child_layer):
+            layer.lifter.anneal(scenes)
+
     def relocate(
         self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians, box: ObjectBox
     ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:

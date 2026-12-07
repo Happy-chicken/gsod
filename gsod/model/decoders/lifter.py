@@ -1,7 +1,9 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) and
-rgb, gated by its slot's ownership: it reads only its own slot's pixels."""
+rgb, gated by its slot's ownership: it reads only its own slot's pixels. In training a random share of the
+Gaussians read nothing (SlotLifter's masking, annealed to none): they learn to do without the view, as the
+hidden ones must."""
 
 from __future__ import annotations
 
@@ -10,9 +12,13 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.structures import Gaussians, View0
+from gsod.utils.schedule import cosine
 from gsod.utils.geometry import quat_rotate, sphere_directions
 
 N_POINTS = 4  # learned points per head, besides the centre
+# Share of Gaussians whose read is masked in training: cosine from MASK_START to 0 over MASK_SCENES scenes
+# seen (SlotLifter: 0.99 to 0 over 30K steps; ours at 2 scenes a step).
+MASK_START, MASK_SCENES = 0.99, 60_000
 
 
 def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, int]) -> torch.Tensor:
@@ -47,6 +53,8 @@ class PixelLifter(nn.Module):
         # (the offset's embedding, linear too, merged in: which side of the Gaussian it was read on).
         self.value = nn.Linear(z_dim + 7, d)
         self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
+        # A tensor, so torch.compile does not recompile as it anneals.
+        self.register_buffer("mask_ratio", torch.tensor(MASK_START), persistent=False)
         with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
             self.to_offsets.weight.zero_()
             self.to_offsets.bias.copy_(sphere_directions(n_heads * N_POINTS).flatten())
@@ -54,6 +62,10 @@ class PixelLifter(nn.Module):
             self.to_weights.bias.zero_()
             self.out.weight.zero_()
             self.out.bias.zero_()
+
+    def anneal(self, scenes: int) -> None:
+        """Cosine-anneal the masked share by scenes seen."""
+        self.mask_ratio.fill_(cosine(scenes / MASK_SCENES, MASK_START, 0.0))
 
     def forward(self, q: torch.Tensor, gaussians: Gaussians, view: View0) -> torch.Tensor:
         """q (B*K, G, d), the Gaussians it reads at (B, K, G, ...), view 0 -> (B*K, G, d)."""
@@ -70,4 +82,7 @@ class PixelLifter(nn.Module):
         w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection
         values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)
         weights = self.to_weights(q).unflatten(-1, (h, per_head)).softmax(-1)  # (B*K, G, h, per_head)
-        return self.out((weights[..., None] * values).sum(-2).flatten(-2))
+        read = self.out((weights[..., None] * values).sum(-2).flatten(-2))
+        if self.training:  # a masked Gaussian keeps its q alone
+            read = read * (torch.rand_like(read[..., :1]) >= self.mask_ratio)
+        return read
