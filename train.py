@@ -116,27 +116,9 @@ class GSODTraining(L.LightningModule):
         return loss
 
     def on_before_optimizer_step(self, optimizer) -> None:
-        """Log each network's gradient norm and its non-finite steps (per epoch); zero a non-finite gradient (one
-        bad step must not poison every weight through the clip); clip, log the norm before clipping. No GPU sync."""
-        grads, norms = [], []
-        for name, net in self.model.networks().items():
-            g = [p.grad for p in net.parameters() if p.grad is not None]
-            if not g:
-                continue
-            norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(x) for x in g]))
-            self.log(f"grad/{name}", norm, batch_size=1)
-            bad = (~norm.isfinite()).float()
-            self.log(f"nonfinite/{name}", bad, on_step=False, on_epoch=True, reduce_fx="sum", batch_size=1)
-            grads += g
-            norms.append(norm)
-        total = torch.linalg.vector_norm(torch.stack(norms))
-        finite = total.isfinite()
-        for x in grads:
-            x.copy_(torch.where(finite, x, torch.zeros_like(x)))
-        self.log("train/skipped", (~finite).float(), on_step=False, on_epoch=True, reduce_fx="sum", batch_size=1)
-        self.log("train/grad_norm", total, batch_size=1)
+        """Clip the model's gradients; log the norm before clipping (one GPU op, no sync)."""
         max_norm = self.cfg.grad_clip if self.cfg.grad_clip > 0 else float("inf")
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm)
+        self.log("train/grad_norm", torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm), batch_size=1)
 
     def on_train_epoch_end(self) -> None:
         epoch = self.epoch + 1  # this epoch is done
