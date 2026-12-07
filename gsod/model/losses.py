@@ -6,6 +6,7 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + opacity * binary entropy of the object opacities, from late_start of training on
         + LAPLACIAN * Laplacian smoothing + NORMAL_CONSISTENCY * normal consistency of the sketch and
           surface meshes (Unicorn's mesh regularisers)
+        + FILL * (how far those meshes reach toward their box's walls - the initial ellipsoid's)^2: a tight box
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from gsod.configs.base import LossConfig
 # Weights of the mesh regularisers (Unicorn's order of magnitude).
 LAPLACIAN = 0.01
 NORMAL_CONSISTENCY = 0.01
+# Weight of the box fill (zero at the initial ellipsoid, so on from the start).
+FILL = 0.1
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
@@ -86,6 +89,8 @@ class GSODLoss(nn.Module):
             weights["laplacian"] = LAPLACIAN
             terms["normal_consistency"] = outputs["normal_consistency"]
             weights["normal_consistency"] = NORMAL_CONSISTENCY
+            terms["fill"] = outputs["fill"]
+            weights["fill"] = FILL
         if progress >= cfg.late_start and cfg.opacity > 0:  # opaque or gone, once objects exist: no haze
             terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
             weights["opacity"] = cfg.opacity

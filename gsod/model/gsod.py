@@ -22,9 +22,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
+from gsod.model.decoders.objects import ELLIPSOID_FILL
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
-from gsod.structures.box import Box
+from gsod.structures.box import Box, box_fill
 from gsod.structures.frame import SceneFrame, points_to_world, scene_frame, to_world
 from gsod.structures.object import Object, normal_offset
 from gsod.utils.geometry import default_intrinsics
@@ -189,10 +190,14 @@ class GSODModel(nn.Module):
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, presence=presence)  # attn (B, K, s*s)
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
-        if self.training:  # mesh regularity (scalars) of the sketch and surface, box coordinates through tanh
-            regular = [self.obj_decoder.mesh.regularity(torch.tanh(s.geometry.p.flatten(0, 1))) for s in stages[:2]]
+        if self.training:  # the sketch's and surface's meshes (scalars), box coordinates through tanh
+            boxed = [torch.tanh(s.geometry.p) for s in stages[:2]]  # (B, K-1, V, 3)
+            regular = [self.obj_decoder.mesh.regularity(c.flatten(0, 1)) for c in boxed]
             out["laplacian"] = sum(lap for lap, _ in regular)
             out["normal_consistency"] = sum(normal for _, normal in regular)
+            # Each reaches its box's walls as the initial ellipsoid does: the box holds the size, p the shape.
+            target = box_fill(ELLIPSOID_FILL * self.obj_decoder.mesh.dirs)  # (3,)
+            out["fill"] = sum((box_fill(c) - target).square().sum(-1).mean() for c in boxed)
         else:
             out.update(self.describe(stages, box, frame))
         views = AUX_VIEWS if self.training else cam2world.shape[1]

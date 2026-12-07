@@ -6,6 +6,9 @@ from dataclasses import dataclass, fields, replace
 
 import torch
 
+# Vertices averaged for how far a mesh reaches toward its box's walls (a soft max).
+FILL_TOP = 8
+
 
 @dataclass
 class Box:
@@ -35,3 +38,10 @@ class Box:
         x = self.anchor[..., None, 0] + sx * self.extent[..., None, 0]
         y = self.anchor[..., None, 1] + sy * self.extent[..., None, 1]
         return torch.stack([x, y, 2.0 * top * self.extent[..., None, 2]], -1)
+
+
+def box_fill(c: torch.Tensor) -> torch.Tensor:
+    """Box coordinates through tanh (..., V, 3) -> how far the mesh reaches toward the walls (..., 3): the mean
+    of the FILL_TOP largest |x|, |y| and z (the top only: the bottom stands on the floor)."""
+    side = torch.cat([c[..., :2].abs(), c[..., 2:]], -1)
+    return side.topk(FILL_TOP, dim=-2).values.mean(-2)
