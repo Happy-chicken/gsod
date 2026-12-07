@@ -1,7 +1,7 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) x its
-slot's ownership x the Gaussian's self-visibility (0 if its centre is behind its own object's surface)."""
+slot's ownership x the Gaussian's self-visibility (0 if its centre is behind its own object's Gaussians)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from gsod.utils.geometry import project, quat_rotate, sphere_directions
 from gsod.utils.splatter import EPS2D
 
 N_POINTS = 4  # learned points per head, besides the centre
-VISIBLE = 0.5  # a point is seen if its transmittance through its own object's surface is above this
+VISIBLE = 0.5  # a point is seen if its transmittance through its own object's Gaussians is above this
 
 
 def sample_own_pixels(

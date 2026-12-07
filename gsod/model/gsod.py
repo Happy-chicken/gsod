@@ -2,14 +2,12 @@
 batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots
-    decode_objects            object slot -> a box on the floor at its anchor -> a closed
-                              surface in it (a deformed ellipsoid) -> a Gaussian per face,
+    decode_objects            object slot -> a box on the floor at its anchor -> Gaussians in it,
                               fainter as its attention shrinks (presence), in stages: the sketch (slot
-                              alone), the surface (its vertices moved, reading view 0), the
-                              points (each Gaussian refined, reading view 0 again)
+                              alone), then refined (reading view 0)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
-                              same blending; the earlier stages rendered for the aux losses
+                              same blending; the sketch rendered for the aux loss
 
 Decoders work in view 0's scene frame (structures/frame.py). Slot 0 is the
 background.
@@ -22,16 +20,15 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import ELLIPSOID_FILL
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
-from gsod.structures.box import Box, box_fill
+from gsod.structures.box import Box
 from gsod.structures.frame import SceneFrame, points_to_world, scene_frame, to_world
-from gsod.structures.object import Object, normal_offset
+from gsod.structures.object import Object
 from gsod.utils.geometry import default_intrinsics
 from gsod.utils.splatter import splat
 
-# Views the earlier stages' renders (the sketch, the surface) cover in training: view 0 and the next
+# Views the earlier stage's render (the sketch) covers in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -89,27 +86,14 @@ class GSODModel(nn.Module):
         image: torch.Tensor,
     ) -> tuple[list[Object], Box]:
         """slots, presence (B, K-1), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0 -> each
-        stage, the points last; the box (B, K-1, ...); scene frame."""
+        stage, the refined last; the box (B, K-1, ...); scene frame."""
         return self.obj_decoder(slots, presence, attn, colours, frame, self.pixel_encoder(image))
 
     @staticmethod
     @torch.no_grad()
-    def describe(stages: list[Object], box: Box, frame: SceneFrame) -> dict[str, torch.Tensor]:
-        """Stages and box (scene frame) -> "extent" (B, K-1, 3, scene frame); "box" (B, K-1, 8, 3) world corners,
-        "anchor_init" (B, K-1, 3) world; "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces:
-        obj_decoder.mesh.faces); "surface_offset" (B, K-1): the points' mean |offset| along their face's
-        normal, units of sigma, weighted by opacity."""
-        sketch, surface, points = stages
-        weight = points.appearance.opacity
-        offset = (weight * normal_offset(points, surface).abs()).sum(-1) / weight.sum(-1).clamp_min(1e-6)
-        return {
-            "extent": box.extent,
-            "box": points_to_world(box.corners(), frame),
-            "anchor_init": points_to_world(box.anchor_init, frame),
-            "sketch_mesh": points_to_world(sketch.geometry.verts, frame),
-            "surface_mesh": points_to_world(surface.geometry.verts, frame),
-            "surface_offset": offset,
-        }
+    def describe(box: Box, frame: SceneFrame) -> dict[str, torch.Tensor]:
+        """The box (scene frame) -> "box" (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3) world."""
+        return {"box": points_to_world(box.corners(), frame), "anchor_init": points_to_world(box.anchor_init, frame)}
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -174,7 +158,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of the images
-        (None: the default camera) -> render outputs (B, ...), attention; out of training, boxes and meshes."""
+        (None: the default camera) -> render outputs (B, ...), attention, box half sizes; out of training, boxes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -185,21 +169,14 @@ class GSODModel(nn.Module):
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         presence = (attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)  # (B, K-1)
         stages, box = self.decode_objects(slots, presence, attn[:, 1:], colours, frame, images[:, 0])
-        *earlier, objects = [stage.gaussians() for stage in stages]  # the sketch, the surface; the points
+        *earlier, objects = [stage.gaussians() for stage in stages]  # the sketch; the refined
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, presence=presence)  # attn (B, K, s*s)
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
-        if self.training:  # the sketch's and surface's meshes (scalars), box coordinates through tanh
-            boxed = [torch.tanh(s.geometry.p) for s in stages[:2]]  # (B, K-1, V, 3)
-            regular = [self.obj_decoder.mesh.regularity(c.flatten(0, 1)) for c in boxed]
-            out["laplacian"] = sum(lap for lap, _ in regular)
-            out["normal_consistency"] = sum(normal for _, normal in regular)
-            # Each reaches its box's walls as the initial ellipsoid does: the box holds the size, p the shape.
-            target = box_fill(ELLIPSOID_FILL * self.obj_decoder.mesh.dirs)  # (3,)
-            out["fill"] = sum((box_fill(c) - target).square().sum(-1).mean() for c in boxed)
-        else:
-            out.update(self.describe(stages, box, frame))
+        out["extent"] = box.extent  # (B, K-1, 3): the box loss
+        if not self.training:
+            out.update(self.describe(box, frame))
         views = AUX_VIEWS if self.training else cam2world.shape[1]
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses: one splat for them all.
         worlds = [self.merge(to_world(g, frame), floor) for g in earlier]

@@ -1,18 +1,17 @@
-"""Object decoder: slot -> a box standing on the floor -> a closed surface in it -> a Gaussian per face.
+"""Object decoder: slot -> a box standing on the floor -> N_GAUSSIANS Gaussians in it.
 
 1. box        RegionHead: anchor = anchor_init + a shift along / across the ray, half sizes (ex, ey, ez);
-              x, y: anchor +- (ex, ey), z: [0, 2 ez]. Vertices in box coordinates p, through tanh;
-              the sketch starts as the ellipsoid ELLIPSOID_FILL of the box.
-2. stages     SketchLayer (slot) -> SurfaceLayer (vertices move) -> PointLayer (Gaussians
-              leave the surface, opacity). Sketch and surface Gaussians sit on the mesh.
+              x, y: anchor +- (ex, ey), z: [0, 2 ez]. Gaussians in box coordinates p, through tanh.
+2. stages     SketchLayer (learned queries modulated by the slot) -> RefineLayer (reads view 0); each with its
+              own ObjectHead and its own render (DETR's decoder layers and aux losses).
 
+Scale = one view-0 pixel + box mean half size / sqrt(G) x exp(raw) (G Gaussians tile the box).
 Opacity x presence (given: the slot's attention area, gsod.AREA_FULL): the attention decides whether a slot shows.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -23,24 +22,24 @@ from gsod.model.layers import TransformerLayer, colour_logit, mlp, zero_last
 from gsod.model.decoders.lifter import PixelLifter
 from gsod.structures.box import Box
 from gsod.structures.frame import SceneFrame, pixel_size
-from gsod.structures.mesh import Mesh
-from gsod.structures.object import LOOK, Appearance, Geometry, Object
-from gsod.utils.geometry import camera_directions, quat_mul, quat_rotate
+from gsod.structures.object import Appearance, Geometry, Object
+from gsod.utils.geometry import camera_directions
 
-# Icosphere level: 642 vertices, 1280 faces (Gaussians).
-MESH_LEVEL = 3
-# Initial box half side (units of R); the initial ellipsoid's share of the box's half sizes.
+# Gaussians per slot.
+N_GAUSSIANS = 128
+# Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
-ELLIPSOID_FILL = 0.75
-# Transformer heads; RegionHead MLP width.
-N_HEADS = 4
+# Spread of the learned queries (how far apart Gaussians start).
+QUERY_STD = 2.0
+# Transformer: heads, the sketch's layers; RegionHead MLP width.
+N_HEADS, N_SKETCH_LAYERS = 4, 2
 REGION_HIDDEN = 64
-# Max SurfaceLayer step per axis, units of the vertex's mean edge (box coordinates).
-SURFACE_REACH = 6.0
-# Max offset of a point-level Gaussian from its face, units of sigma: in-plane (2), normal (1).
-REACH = (2.0, 2.0, 1.0)
-# The identity rotation, wxyz.
-IDENTITY = (1.0, 0.0, 0.0, 0.0)
+# ObjectHead's output: position (box coordinates), log-scales, quaternion (wxyz), opacity, colour residual, SH1.
+POSITION, LOG_SCALE, QUAT, OPACITY = slice(0, 3), slice(3, 6), slice(6, 10), 10
+COLOUR, SH1 = slice(11, 14), slice(14, 23)
+HEAD_OUT = SH1.stop
+# Initial weight of the ObjectHead's non-position outputs (small, not zero: Gaussians differ at first).
+HEAD_INIT = 0.1
 
 
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
@@ -91,130 +90,79 @@ class RegionHead(nn.Module):
         return Box(anchor_init, anchor, BOX_INIT * torch.exp(raw[:, 2:]))
 
 
-class ShapeField(nn.Module):
-    """Unicorn's deformation field: slot, sphere direction -> 3D offset (box coordinates), 0 at first."""
+class ObjectHead(nn.Module):
+    """Gaussian token -> one Gaussian."""
 
-    def __init__(self, z_dim: int, d: int):
+    def __init__(self, d: int, residual: bool = False):
+        """residual: the position starts where the previous stage left it."""
         super().__init__()
-        self.from_dir = nn.Linear(3, d)
-        self.from_slot = nn.Linear(z_dim, d)
-        self.mlp = zero_last(mlp(d, d, 3))
+        self.mlp = mlp(d, d, HEAD_OUT)
+        with torch.no_grad():
+            out = self.mlp[-1]
+            if residual:
+                out.weight[POSITION].zero_()
+            out.weight[LOG_SCALE.start :].mul_(HEAD_INIT)
+            out.weight[SH1].zero_()  # view-independent at first
+            out.bias.zero_()
+            out.bias[QUAT.start] = 1.0  # the identity rotation
 
-    def forward(self, slots: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
-        """slots (B*K, C), dirs (V, 3) -> (B*K, V, 3)."""
-        return self.mlp(torch.relu(self.from_dir(dirs) + self.from_slot(slots)[:, None]))
-
-
-# Each layer also passes on its tokens: "vertex" (B*K, V, d), "face" (B*K, F, d).
-
-
-def unflatten_slots(g: dict, state: dict) -> dict:
-    """(B*K, ...) -> (B, K, ...)."""
-    return {name: x.unflatten(0, state["shape"]) for name, x in g.items()}
-
-
-def mesh_to_scene(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> Geometry:
-    """Vertices in box coordinates (B*K, V, 3) -> the geometry: them in the scene, their faces' frames."""
-    verts = state["box"].position(p, BACKGROUND_THICKNESS)  # above the floor's Gaussians
-    centre = verts[:, mesh.faces].mean(2)
-    pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
-    return Geometry(p=p, verts=verts, **mesh.frames(verts, pixel))
+    def forward(self, q: torch.Tensor, state: dict, frame: SceneFrame, prev: torch.Tensor | None = None) -> Object:
+        """Tokens (B*K, G, d), where the previous stage left p (B*K, G, 3) or None -> the Gaussians (B*K, G, ...)."""
+        raw = self.mlp(q)
+        p = raw[..., POSITION] if prev is None else prev + raw[..., POSITION]
+        mu = state["box"].position(p, BACKGROUND_THICKNESS)  # above the floor's Gaussians
+        pixel = pixel_size(mu.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(mu[..., :1])
+        unit = state["box"].extent.mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
+        appearance = Appearance(
+            scale=pixel + unit * torch.exp(raw[..., LOG_SCALE]),
+            colour=state["colour"] + raw[..., COLOUR],  # the slot's colour + a residual (logits)
+            sh1=raw[..., SH1].unflatten(-1, (3, 3)),
+            opacity=torch.sigmoid(raw[..., OPACITY]) * state["presence"][:, None],
+        )
+        return Object(Geometry(p=p, mu=mu, quat=F.normalize(raw[..., QUAT], dim=-1)), appearance)
 
 
 class SketchLayer(nn.Module):
-    """Slot -> the initial ellipsoid + ShapeField; per-face log-scales and colour (no SH)."""
+    """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale of the queries'
+    norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
 
-    def __init__(self, z_dim: int, d: int, dirs: torch.Tensor):
+    def __init__(self, z_dim: int, d: int):
         super().__init__()
-        # Box coordinates of the initial ellipsoid: through tanh, exactly ELLIPSOID_FILL of the box.
-        self.register_buffer("ellipsoid", torch.atanh(ELLIPSOID_FILL * dirs), persistent=False)
-        self.slot_embed = nn.Linear(z_dim, d)
-        self.dir_embed = mlp(3, d, d)
-        self.shape = ShapeField(z_dim, d)
-        self.look = zero_last(mlp(d, d, 6))  # log-scales, colour; no SH
+        self.norm = nn.LayerNorm(d, elementwise_affine=False)
+        self.modulation = nn.Linear(z_dim, 2 * d)
+        nn.init.zeros_(self.modulation.weight)
+        nn.init.zeros_(self.modulation.bias)
+        self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
 
-    def forward(self, slots: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> tuple[Object, dict]:
-        """Object slots (B*K, C) -> the sketch, its tokens."""
-        z = self.slot_embed(slots)[:, None]  # (B*K, 1, d)
-        p = self.ellipsoid + self.shape(slots, mesh.dirs)
-        face = z + self.dir_embed(mesh.face_dirs)
-        look = self.look(face)
-        appearance = Appearance(
-            log_scale=look[..., :3],
-            colour=colour_logit(state["colour"]) + look[..., 3:],
-            sh1=look.new_zeros(*look.shape[:2], 3, 3),
-            opacity=state["presence"][:, None].expand(look.shape[:2]),
-        )
-        tokens = {"vertex": z + self.dir_embed(mesh.dirs), "face": face}
-        return Object(mesh_to_scene(p, mesh, state, frame), appearance), tokens
+    def forward(self, queries: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        """Learned queries (G, d), slots (B*K, C) -> tokens (B*K, G, d)."""
+        shift, scale = self.modulation(slots)[:, None].chunk(2, -1)
+        x = self.norm(queries) * (1 + scale) + shift
+        for layer in self.layers:
+            x = layer(x)
+        return x
 
 
-class SurfaceLayer(nn.Module):
-    """Vertex tokens: PixelLifter, self-attention, FFN. Each vertex moves in 3D (at most SURFACE_REACH edges
-    per axis); appearance residuals per face."""
+class RefineLayer(nn.Module):
+    """q + what each Gaussian reads of its own slot in view 0 (PixelLifter) -> a TransformerLayer whose
+    self-attention knows where each Gaussian is (box coordinates, size against the box)."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log((mean edge + pixel) / box half size) (3)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
-        self.shape = zero_last(mlp(d, d, 3))  # the step, box coordinates
-        self.look = zero_last(mlp(d, d, LOOK))
 
-    def forward(self, prev: Object, tokens: dict, mesh: Mesh, state: dict, view: dict) -> tuple[Object, dict]:
-        """The previous stage, its tokens; view 0's {"features", "attn", "frame"} -> this stage, its tokens."""
-        geo = prev.geometry
-        verts = geo.verts.detach()
-        pixel = pixel_size(verts.unflatten(0, state["shape"]).flatten(1, 2), view["frame"]).view_as(verts[..., :1])
-        spacing = mesh.spacing(verts)
-        around = {
-            "mu": verts,
-            "scale": (0.5 * spacing + pixel).expand_as(verts),
-            "quat": verts.new_tensor(IDENTITY).expand(*verts.shape[:-1], 4),
-        }
-        surface = prev.unflatten(state["shape"]).gaussians()  # the previous closed surface hides its far side
-        read = self.lifter(tokens["vertex"], unflatten_slots(around, state), surface, **view)
-        size = ((spacing + pixel) / state["box"].extent[:, None]).log()
-        q = self.layer(tokens["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(geo.p.detach()), size], -1)))
-
-        p = geo.p + SURFACE_REACH * torch.tanh(self.shape(q)) * mesh.spacing(geo.p.detach())
-        face = tokens["face"] + q[:, mesh.faces].mean(2)
-        moved = Object(mesh_to_scene(p, mesh, state, view["frame"]), prev.appearance.shifted(self.look(face)))
-        return moved, {"vertex": q, "face": face}
-
-
-class PointLayer(nn.Module):
-    """Face tokens: PixelLifter, self-attention, FFN. Each Gaussian moves off its face (at most REACH sigma)
-    and turns; appearance residuals on the surface's, learned opacity."""
-
-    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
-        super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # tanh(p) of the face's centre (3), log(sigma / box half size) (3)
-        self.layer = TransformerLayer(d, N_HEADS)
-        self.shape = zero_last(mlp(d, d, 7))  # offset (3, units of sigma, the face's axes), rotation residual (4)
-        self.look = zero_last(mlp(d, d, LOOK + 1))  # and the opacity
-        self.register_buffer("reach", torch.tensor(REACH), persistent=False)
-
-    def forward(self, prev: Object, tokens: dict, mesh: Mesh, state: dict, view: dict) -> Object:
-        """The surface, its tokens; view 0 -> the points."""
-        geo = prev.geometry
-        surface = prev.unflatten(state["shape"]).gaussians()
-        read = self.lifter(tokens["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
-        centre = torch.tanh(geo.p.detach()[:, mesh.faces].mean(2))
-        size = (geo.sigma.detach() / state["box"].extent[:, None]).log()
-        t = self.layer(tokens["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
-        point, look = self.shape(t), self.look(t)
-        offset = self.reach * torch.tanh(point[..., :3])
-        turn = F.normalize(point[..., 3:] + point.new_tensor(IDENTITY), dim=-1)
-        geometry = replace(geo, mu=geo.mu + quat_rotate(geo.quat, geo.sigma * offset), quat=quat_mul(geo.quat, turn))
-        opacity = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
-        appearance = replace(prev.appearance.shifted(look[..., :LOOK]), opacity=opacity)
-        return Object(geometry, appearance)
+    def forward(self, q: torch.Tensor, prev: Object, state: dict, view: dict) -> torch.Tensor:
+        """Tokens (B*K, G, d), the previous stage; view 0's {"features", "attn", "frame"} -> tokens (B*K, G, d)."""
+        gaussians = prev.unflatten(state["shape"]).gaussians()
+        q = q + self.lifter(q, gaussians, gaussians, **view)  # each hidden by its own object's Gaussians in front
+        size = (prev.appearance.scale / state["box"].extent[:, None]).log()
+        return self.layer(q, self.pos_embed(torch.cat([torch.tanh(prev.geometry.p), size], -1).detach()))
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> box -> SketchLayer -> SurfaceLayer -> PointLayer, scene frame."""
+    """Object slots -> box -> SketchLayer -> RefineLayer, scene frame."""
 
     def __init__(
         self,
@@ -226,11 +174,10 @@ class ObjectDecoder(nn.Module):
         self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
-        self.mesh = Mesh(MESH_LEVEL)
+        self.queries = nn.Parameter(torch.randn(N_GAUSSIANS, d) * QUERY_STD)
         self.region = RegionHead(z_dim)
-        self.sketch_layer = SketchLayer(z_dim, d, self.mesh.dirs)
-        self.surface_layer = SurfaceLayer(z_dim, d, image_size)
-        self.point_layer = PointLayer(z_dim, d, image_size)
+        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
+        self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
 
     def forward(
         self,
@@ -242,7 +189,7 @@ class ObjectDecoder(nn.Module):
         features: torch.Tensor,
     ) -> tuple[list[Object], Box]:
         """Slots (B, K, C), presence (B, K), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch,
-        surface, points], the box (B, K, ...)."""
+        refined], the box (B, K, ...)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -250,14 +197,15 @@ class ObjectDecoder(nn.Module):
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
         state = {
             "box": self.region(slots, anchor_init, ray),
-            "colour": colour[:, None],
+            "colour": colour_logit(colour)[:, None],
             "presence": presence.flatten(),
             "shape": (b, n_slots),
         }
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
-        sketch, tokens = self.sketch_layer(slots, self.mesh, state, frame)
-        surface, tokens = self.surface_layer(sketch, tokens, self.mesh, state, view)
-        points = self.point_layer(surface, tokens, self.mesh, state, view)
-        stages = [stage.unflatten(state["shape"]) for stage in (sketch, surface, points)]
+        q = self.sketch_layer(self.queries, slots)
+        sketch = self.sketch_head(q, state, frame)
+        q = self.refine_layer(q, sketch, state, view)
+        refined = self.refine_head(q, state, frame, sketch.geometry.p)
+        stages = [stage.unflatten(state["shape"]) for stage in (sketch, refined)]
         return stages, state["box"].unflatten(state["shape"])

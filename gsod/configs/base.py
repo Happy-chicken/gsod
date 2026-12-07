@@ -13,12 +13,10 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
-    late_start: float = 0.3  # opacity from this fraction of training on
+    late_start: float = 0.3  # box and opacity from this fraction of training on
+    box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # binary entropy of the object opacities (opaque or gone, no haze)
-    aux: float = 1.0  # each earlier stage's render (aux_sketch, aux_surface), as DETR's aux losses
-    laplacian: float = 0.01  # Laplacian smoothing of the sketch and surface meshes (Unicorn's order)
-    normal_consistency: float = 0.01  # normal consistency of those meshes
-    fill: float = 0.1  # box fill: those meshes reach their box's walls as the initial ellipsoid does
+    aux: float = 1.0  # the sketch's render (aux_sketch), as DETR's aux losses
 
 
 @dataclass

@@ -7,8 +7,6 @@ Metrics (nan without GT masks), averaged per scene:
             obj_recall         GT objects with an owning slot
             n_duplicate        objects split over slots
             fg_on_bg           GT background drawn by object slots
-            surface_offset     the final Gaussians' distance from the surface along its normal
-                               (units of their face's size, at most 1; slots weighted by presence)
 
 Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 """
@@ -32,7 +30,6 @@ DIAGNOSTIC_KEYS = (
     "obj_recall",
     "n_duplicate",
     "fg_on_bg",
-    "surface_offset",
 )
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
@@ -110,7 +107,6 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         return x.detach().float().cpu().numpy()
 
     side = model.input_size
-    presence = result["presence"].float()
     gt = item.get("masks")
     attn = np_(result["attn"])
     count = attn[1:].sum(-1)
@@ -122,7 +118,6 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "fg_rgb": np_(result["fg_rgb"].clamp(0, 1)),
         "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
         "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
-        **{key: np_(result[key]) if key in result else None for key in ("sketch_mesh", "surface_mesh")},  # (K-1, V, 3)
         "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
         "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
@@ -134,7 +129,6 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
         "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
         "ssim": _nanmean(novel_ssim),
-        "surface_offset": float((presence * result["surface_offset"]).sum() / presence.sum().clamp_min(1e-6)),
         "lpips": novel_lpips,
         "gt": None if gt is None else gt.cpu().numpy().astype(np.int64),
     }
@@ -147,7 +141,6 @@ def scene_metrics(rec: dict, rows: list[dict]) -> dict[str, float]:
         out["psnr"] = psnr(float(np.mean((rec["rgb"][1:] - rec["target"][1:]) ** 2)))
         out["ssim"] = rec["ssim"]
         out["lpips"] = rec["lpips"]
-    out["surface_offset"] = rec["surface_offset"]
     gt = rec["gt"]
     if gt is None:
         return out

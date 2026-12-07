@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn.functional as F
 
 # Cameras: K, pixels <-> rays.
 
@@ -54,30 +53,6 @@ def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     w, u = q[..., :1], q[..., 1:]
     t = 2.0 * torch.cross(u, v, dim=-1)
     return v + w * t + torch.cross(u, t, dim=-1)
-
-
-def quat_from_matrix(rot: torch.Tensor) -> torch.Tensor:
-    """Rotation matrices (..., 3, 3) -> unit wxyz quaternions (..., 4) (Shepperd: from the largest of
-    4w^2, 4x^2, 4y^2, 4z^2; every candidate kept finite, so the gradient is too)."""
-    m = rot
-    diag = m.diagonal(dim1=-2, dim2=-1)
-    sign = diag.new_tensor([[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]])
-    four = 1.0 + diag @ sign.T  # (..., 4): 4w^2, 4x^2, 4y^2, 4z^2
-    s = four.clamp_min(1e-8).sqrt()  # 2|w|, 2|x|, 2|y|, 2|z|
-    a, b, c = m[..., 2, 1] - m[..., 1, 2], m[..., 0, 2] - m[..., 2, 0], m[..., 1, 0] - m[..., 0, 1]
-    d, e, f = m[..., 0, 1] + m[..., 1, 0], m[..., 0, 2] + m[..., 2, 0], m[..., 1, 2] + m[..., 2, 1]
-    s0, s1, s2, s3 = s.unbind(-1)
-    candidates = torch.stack(
-        [
-            torch.stack([s0 * s0, a, b, c], -1) / (2.0 * s0)[..., None],
-            torch.stack([a, s1 * s1, d, e], -1) / (2.0 * s1)[..., None],
-            torch.stack([b, d, s2 * s2, f], -1) / (2.0 * s2)[..., None],
-            torch.stack([c, e, f, s3 * s3], -1) / (2.0 * s3)[..., None],
-        ],
-        -2,
-    )  # (..., 4 candidates, 4)
-    best = four.argmax(-1)[..., None, None].expand(*four.shape[:-1], 1, 4)
-    return F.normalize(candidates.gather(-2, best)[..., 0, :], dim=-1)
 
 
 def sphere_directions(n: int) -> torch.Tensor:
