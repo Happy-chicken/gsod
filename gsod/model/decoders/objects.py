@@ -1,4 +1,4 @@
-"""Object decoder: slot -> a box standing on the floor -> N_GAUSSIANS Gaussians in it.
+"""Object decoder: slot -> a box standing on the floor -> G Gaussians in it.
 
 1. box        RegionHead: anchor = anchor_init + a shift along / across the ray, half sizes (ex, ey, ez);
               x, y: anchor +- (ex, ey), z: [0, 2 ez]. Gaussians in box coordinates p, through tanh.
@@ -25,8 +25,6 @@ from gsod.structures.frame import SceneFrame, pixel_size
 from gsod.structures.object import Appearance, Geometry, Object
 from gsod.utils.geometry import camera_directions
 
-# Gaussians per slot.
-N_GAUSSIANS = 128
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -167,6 +165,7 @@ class ObjectDecoder(nn.Module):
     def __init__(
         self,
         z_dim: int,
+        gaussians_per_slot: int,
         hidden_dim: int,
         image_size: tuple[int, int],
     ):
@@ -174,7 +173,7 @@ class ObjectDecoder(nn.Module):
         self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
-        self.queries = nn.Parameter(torch.randn(N_GAUSSIANS, d) * QUERY_STD)
+        self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
         self.region = RegionHead(z_dim)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)

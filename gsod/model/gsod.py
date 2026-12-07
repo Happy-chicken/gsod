@@ -44,11 +44,12 @@ class GSODModel(nn.Module):
         z_dim: int,
         num_slots: int,
         attn_iter: int,
+        gaussians_per_slot: int,
         decoder_hidden_dim: int,
         focal_ratio: tuple[float, float],
         near: float,
     ):
-        """num_slots: K, the background slot included."""
+        """num_slots: K, the background slot included; gaussians_per_slot: G, each object slot's Gaussians."""
         super().__init__()
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
@@ -59,7 +60,7 @@ class GSODModel(nn.Module):
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
         self.pixel_encoder = UNetEncoder(z_dim)  # view 0's pixel features, for the object decoder's PixelLifter reads
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
-        self.obj_decoder = ObjectDecoder(z_dim, decoder_hidden_dim, image_size)
+        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
 
     def networks(self) -> dict[str, nn.Module]:
