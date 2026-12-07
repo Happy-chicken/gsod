@@ -31,8 +31,8 @@ MESH_LEVEL = 2
 # Initial box half side (units of R); the initial ellipsoid's share of the box's half sizes.
 BOX_INIT = 0.25
 ELLIPSOID_FILL = 0.75
-# SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge).
-SURFACE_STEPS = 3
+# SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge). More did not help.
+SURFACE_STEPS = 1
 # Transformer heads; RegionHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
