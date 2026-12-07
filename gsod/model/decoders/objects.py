@@ -265,10 +265,13 @@ class ObjectDecoder(nn.Module):
         n, g = flat.opacity.shape
         m = CHILDREN_PER_PARENT * g
         weight = flat.opacity.detach().clamp_min(OPACITY_FLOOR)
-        cdf = (weight / weight.sum(1, keepdim=True)).cumsum(1)
-        u = ((torch.arange(m, device=cdf.device, dtype=cdf.dtype) + 0.5) / m).expand(n, m).contiguous()
-        parent = torch.searchsorted(cdf, u).clamp(max=g - 1)  # (B*K, M), sorted: a parent's children together
-        rank = torch.arange(m, device=cdf.device) - torch.searchsorted(parent, parent)  # r-th child of its parent
+        cdf = (weight / weight.sum(1, keepdim=True)).cumsum(1)  # (B*K, G)
+        u = (torch.arange(m, device=cdf.device, dtype=cdf.dtype) + 0.5) / m  # (M,)
+        # By counting, not searchsorted (inductor fails to fuse its bucketize into the next LayerNorm):
+        # child j's parent = #(cdf < u_j), sorted; a parent's first child = #(u <= the cdf before it).
+        parent = (cdf[:, None] < u[:, None]).sum(-1).clamp(max=g - 1)  # (B*K, M)
+        first = (u <= F.pad(cdf[:, :-1], (1, 0))[..., None]).sum(-1)  # (B*K, G)
+        rank = torch.arange(m, device=cdf.device) - first.gather(1, parent)  # r-th child of its parent
 
         def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, M, ...)
             return v.gather(1, parent.view(n, m, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))
