@@ -14,12 +14,12 @@
                 RefineLayer (each Gaussian reads its own slot's pixels in view 0
                 around itself, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
-4. Relocate   CHILDREN_PER_PARENT x G children shared among the parents by opacity (systematic
-                resampling, as 3DGS-MCMC's relocation): transparent parents (hidden, unseen: the
-                opacity loss) get none. A parent's r-th child: r // CHILD_DIRECTIONS rounded up
-                parent sigmas out along a fixed direction, in box coordinates before tanh (r = 0 on
-                the parent); q: the parent's + a rank embedding. Then the children's stage, the
-                same way; colour from view 0's pixels.
+4. Relocate   CHILDREN_PER_PARENT x G children shared evenly among the live parents (opacity
+                before presence above DEAD_OPACITY; as 3DGS-MCMC, only the dead are moved): dead
+                parents (hidden, unseen: the opacity loss) get none. A parent's r-th child:
+                ceil(r / CHILD_DIRECTIONS) parent sigmas out along a fixed direction, in box
+                coordinates before tanh (r = 0 on the parent); q: the parent's + a rank embedding.
+                Then the children's stage, the same way; colour from view 0's pixels.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -47,8 +47,8 @@ from gsod.utils.geometry import quat_rotate, sphere_directions
 AREA_FULL = 0.006
 # Children per parent on average; directions a parent's children go out along (shells past that).
 CHILDREN_PER_PARENT, CHILD_DIRECTIONS = 4, 8
-# A parent's share of the children is its opacity, at least this (an absent slot still splits evenly).
-OPACITY_FLOOR = 1e-3
+# Opacity (before presence) at or below which a parent is dead and gets no children (3DGS-MCMC's).
+DEAD_OPACITY = 0.005
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -264,12 +264,14 @@ class ObjectDecoder(nn.Module):
         self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians, box: ObjectBox
     ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
         """Parents' q (B*K, G, d), p (B*K, G, 3), Gaussians (B, K, G, ...) -> the children's q, p
-        (B*K, M, ...) and where they first read (B, K, M, ...), M = CHILDREN_PER_PARENT x G: shared by
-        opacity, a parent's children together; no gradient through who gets how many."""
+        (B*K, M, ...) and where they first read (B, K, M, ...), M = CHILDREN_PER_PARENT x G: shared evenly
+        by the live parents, a parent's children together; no gradient through who gets how many."""
         flat = parents.map(lambda v: v.flatten(0, 1))
         n, g = flat.opacity.shape
         m = CHILDREN_PER_PARENT * g
-        weight = flat.opacity.detach().clamp_min(OPACITY_FLOOR)
+        opacity = flat.opacity.detach() / box.presence[:, None].clamp_min(1e-6)  # before presence
+        weight = (opacity > DEAD_OPACITY).to(opacity.dtype)
+        weight = torch.where(weight.sum(1, keepdim=True) > 0, weight, torch.ones_like(weight))  # all dead: even
         cdf = (weight / weight.sum(1, keepdim=True)).cumsum(1)  # (B*K, G)
         u = (torch.arange(m, device=cdf.device, dtype=cdf.dtype) + 0.5) / m  # (M,)
         # By counting, not searchsorted (inductor fails to fuse its bucketize into the next LayerNorm):
