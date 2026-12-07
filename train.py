@@ -104,10 +104,9 @@ class GSODTraining(L.LightningModule):
         images = torch.stack([x[o] for x, o in zip(images, orders)])
         cams = torch.stack([x[o] for x, o in zip(cams, orders)])
         ks = torch.stack([x[o] for x, o in zip(ks, orders)])
-        # Batches seen. Noise and the lifter's read masking annealed by scenes seen.
+        # Batches seen. Noise annealed by scenes seen.
         step = (self.start_epoch + self.current_epoch) * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
-        self.model.obj_decoder.anneal(step * self.cfg.batch_scenes)
         outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
         loss, terms = self.criterion(outputs, images, progress)
