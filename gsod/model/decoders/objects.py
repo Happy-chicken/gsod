@@ -14,13 +14,12 @@
                 RefineLayer (each Gaussian cross-attends to its own slot's view-0
                 tokens, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
-4. Prune      only the KEEP_FRACTION most visible parents (opacity x light from the best of
-                LOOK_DIRECTIONS over the upper hemisphere, through the slot's other Gaussians)
-                go on: those inside the object, hidden from every side, and faint ones go.
-5. Split      each kept parent -> SPLIT children, one parent sigma out along fixed
-                directions, taken in box coordinates before tanh (added to the parent's p;
-                q: the parent's + a child embedding); then the
-                children's stage, the same way; colour from view 0's pixels.
+4. Relocate   CHILDREN_PER_PARENT x G children shared among the parents by opacity (systematic
+                resampling, as 3DGS-MCMC's relocation): transparent parents (hidden, unseen: the
+                opacity loss) get none. A parent's r-th child: r // CHILD_DIRECTIONS rounded up
+                parent sigmas out along a fixed direction, in box coordinates before tanh (r = 0 on
+                the parent); q: the parent's + a rank embedding. Then the children's stage, the
+                same way; colour from view 0's pixels.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -46,10 +45,10 @@ from gsod.utils.geometry import quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Fraction of parents kept for the split; children per kept parent (4 x the parents in all).
-KEEP_FRACTION, SPLIT = 0.5, 8
-# Directions over the upper hemisphere a parent may be seen from, for the prune.
-LOOK_DIRECTIONS = 8
+# Children per parent on average; directions a parent's children go out along (shells past that).
+CHILDREN_PER_PARENT, CHILD_DIRECTIONS = 4, 8
+# A parent's share of the children is its opacity, at least this (an absent slot still splits evenly).
+OPACITY_FLOOR = 1e-3
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -225,9 +224,8 @@ class ObjectDecoder(nn.Module):
         self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
-        self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
-        self.register_buffer("dirs", sphere_directions(SPLIT), persistent=False)
-        self.register_buffer("looks", sphere_directions(2 * LOOK_DIRECTIONS)[:LOOK_DIRECTIONS], persistent=False)
+        self.child_embed = nn.Parameter(torch.randn(CHILD_DIRECTIONS, d) * 0.1)
+        self.register_buffer("dirs", sphere_directions(CHILD_DIRECTIONS), persistent=False)
         self.child_layer = RefineLayer(z_dim, d, image_size)
         self.child_head = ObjectHead(d, residual=True, pixel_colour=True)
 
@@ -252,43 +250,42 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, frame, image)
         q = self.parent_layer(q, p, sketch, box, view)
         parents, p = self.parent_head(q, box, frame, image, p)
-        q, p, at = self.split(*self.prune(q, p, parents), box)
+        q, p, at = self.relocate(q, p, parents, box)
         q = self.child_layer(q, p, at, box, view)
         children, _ = self.child_head(q, box, frame, image, p)
         return [sketch, parents, children], box
 
-    def prune(
-        self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians
-    ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
-        """Parents' q (B*K, G, d), p (B*K, G, 3), Gaussians (B, K, G, ...) -> those of the G * KEEP_FRACTION
-        most visible (B*K, G', ...): opacity x light from the best look direction, through the other parents."""
-        flat = parents.map(lambda v: v.flatten(0, 1))
-        dirs = self.looks.expand(*flat.mu.shape[:2], -1, -1)
-        score = flat.opacity.detach() * flat.detach().transmittance(dirs).amax(-1)  # (B*K, G)
-        keep = score.topk(int(q.shape[1] * KEEP_FRACTION), dim=1).indices
-
-        def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, G', ...)
-            return v.gather(1, keep.view(*keep.shape, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))
-
-        return take(q), take(p), flat.map(take)
-
-    def split(
+    def relocate(
         self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians, box: ObjectBox
     ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
-        """Kept parents' q (B*K, G', d), p (B*K, G', 3), Gaussians (B*K, G', ...) -> the children's q, p
-        (B*K, G'*SPLIT, ...) and where they first read (B, K, G'*SPLIT, ...): the parent's p + one parent sigma
-        along the fixed directions, in box coordinates; child j of parent g at g*SPLIT + j."""
-        q = (q[:, :, None] + self.child_embed).flatten(1, 2)
-        parent = parents.map(lambda v: v.repeat_interleave(SPLIT, 1))
-        local = self.dirs.repeat(parents.mu.shape[1], 1)
-        offset = quat_rotate(parent.quat, parent.scale * local) / box.half_spans()[:, None]
+        """Parents' q (B*K, G, d), p (B*K, G, 3), Gaussians (B, K, G, ...) -> the children's q, p
+        (B*K, M, ...) and where they first read (B, K, M, ...), M = CHILDREN_PER_PARENT x G: shared by
+        opacity, a parent's children together; no gradient through who gets how many."""
+        flat = parents.map(lambda v: v.flatten(0, 1))
+        n, g = flat.opacity.shape
+        m = CHILDREN_PER_PARENT * g
+        weight = flat.opacity.detach().clamp_min(OPACITY_FLOOR)
+        cdf = (weight / weight.sum(1, keepdim=True)).cumsum(1)
+        u = ((torch.arange(m, device=cdf.device, dtype=cdf.dtype) + 0.5) / m).expand(n, m).contiguous()
+        parent = torch.searchsorted(cdf, u).clamp(max=g - 1)  # (B*K, M), sorted: a parent's children together
+        rank = torch.arange(m, device=cdf.device) - torch.searchsorted(parent, parent)  # r-th child of its parent
+
+        def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, M, ...)
+            return v.gather(1, parent.view(n, m, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))
+
+        q = take(q) + self.child_embed[rank % CHILD_DIRECTIONS]
+        # r-th child: ceil(r / CHILD_DIRECTIONS) parent sigmas out along direction (r - 1) mod CHILD_DIRECTIONS.
+        shell = torch.div(rank + CHILD_DIRECTIONS - 1, CHILD_DIRECTIONS, rounding_mode="floor")
+        local = self.dirs[(rank - 1) % CHILD_DIRECTIONS] * shell[..., None]
+        scale, quat = take(flat.scale), take(flat.quat)
+        offset = quat_rotate(quat, scale * local) / box.half_spans()[:, None]
         # Where the children start, no gradient (as Deformable DETR's reference points between layers):
         # offset before tanh, so a child saturates no more than its parent.
-        p = (p.repeat_interleave(SPLIT, 1) + offset).detach()
+        p = (take(p) + offset).detach()
         at = Gaussians(
             mu=box.point_at(torch.tanh(p)),
-            scale=parent.scale / math.sqrt(KEEP_FRACTION * SPLIT),  # as their scale unit (box / sqrt(N))
-            quat=parent.quat,
-            opacity=parent.opacity,
+            scale=scale / math.sqrt(CHILDREN_PER_PARENT),  # as their scale unit (box / sqrt(N))
+            quat=quat,
+            opacity=take(flat.opacity),
         )
         return q, p, at.map(box.per_scene)

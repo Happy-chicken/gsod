@@ -5,7 +5,7 @@ background slot and object slots, each decoded into 3D Gaussians and splatted in
 multi-view reconstruction alone (no masks).
 
 Layout: `gsod/structures/` holds the data structures (Gaussians, SceneFrame, ObjectBox, View0) with the
-algorithms on them (frames, box coordinates, to world, transmittance); `gsod/model/` holds the model's
+algorithms on them (frames, box coordinates, to world); `gsod/model/` holds the model's
 algorithms; `gsod/utils/` only generic tools (camera / rotation math, gsplat wrapper, IO, schedules).
 
 ## Rules
