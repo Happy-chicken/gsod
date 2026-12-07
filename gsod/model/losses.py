@@ -2,11 +2,11 @@
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
-          aux_surface), each with the same weight as the final one (DETR's aux losses)
+          aux_surface), each weighted by aux (DETR's aux losses)
         + opacity * binary entropy of the object opacities, from late_start of training on
-        + LAPLACIAN * Laplacian smoothing + NORMAL_CONSISTENCY * normal consistency of the sketch and
+        + laplacian * Laplacian smoothing + normal_consistency * normal consistency of the sketch and
           surface meshes (Unicorn's mesh regularisers)
-        + FILL * (how far those meshes reach toward their box's walls - the initial ellipsoid's)^2: a tight box
+        + fill * (how far those meshes reach toward their box's walls - the initial ellipsoid's)^2: a tight box
 """
 
 from __future__ import annotations
@@ -16,12 +16,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.configs.base import LossConfig
-
-# Weights of the mesh regularisers (Unicorn's order of magnitude).
-LAPLACIAN = 0.01
-NORMAL_CONSISTENCY = 0.01
-# Weight of the box fill (zero at the initial ellipsoid, so on from the start).
-FILL = 0.1
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
@@ -83,14 +77,14 @@ class GSODLoss(nn.Module):
                 terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
                     1.0 - ssim(pre, target)
                 )
-                weights[name] = 1.0
+                weights[name] = cfg.aux
         if "laplacian" in outputs:  # the sketch and surface meshes: smooth, no folds
             terms["laplacian"] = outputs["laplacian"]
-            weights["laplacian"] = LAPLACIAN
+            weights["laplacian"] = cfg.laplacian
             terms["normal_consistency"] = outputs["normal_consistency"]
-            weights["normal_consistency"] = NORMAL_CONSISTENCY
+            weights["normal_consistency"] = cfg.normal_consistency
             terms["fill"] = outputs["fill"]
-            weights["fill"] = FILL
+            weights["fill"] = cfg.fill
         if progress >= cfg.late_start and cfg.opacity > 0:  # opaque or gone, once objects exist: no haze
             terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
             weights["opacity"] = cfg.opacity
