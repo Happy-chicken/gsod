@@ -35,9 +35,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
-from gsod.model.layers import mlp, shift_colour
 from gsod.model.decoders.lifter import PixelLifter, pixel_colours
-from gsod.utils.geometry import SceneFrame, camera_directions, pixel_size, quat_rotate, sphere_directions
+from gsod.model.layers import mlp, shift_colour
+from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
+from gsod.utils.geometry import camera_directions, pixel_size, quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
@@ -138,44 +139,44 @@ class ObjectHead(nn.Module):
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
     def forward(
-        self, feat: torch.Tensor, state: dict, frame: SceneFrame, image: torch.Tensor, prev=None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, image: torch.Tensor, prev=None
+    ) -> tuple[Gaussians, torch.Tensor]:
         """feat (B*K, G, d), view 0 (B, 3, H, W), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
-        mu, p = self.position(raw[..., 0:3], state, prev)
-        flat = mu.unflatten(0, (state["shape"][0], -1)).flatten(1, 2)  # (B, K*G, 3)
-        base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else state["colour"][:, None]
+        mu, p = self.position(raw[..., 0:3], box, prev)
+        flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
+        base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else box.colour[:, None]
         pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
-        unit = state["extent"].mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
+        unit = box.extent.mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
 
-        gaussians = {
-            "mu": mu,
-            "scale": pixel + unit * torch.exp(raw[..., 3:6]),
-            "quat": F.normalize(raw[..., 6:10], dim=-1),
-            "opacity": torch.sigmoid(raw[..., 10]) * state["presence"][:, None],
-            "rgb": shift_colour(base, raw[..., 11:14]),  # slot (or pixel) colour + a residual
-            "sh1": raw[..., 14:23].unflatten(-1, (3, 3)),
-        }
-        return {name: value.unflatten(0, state["shape"]) for name, value in gaussians.items()}, p
+        gaussians = Gaussians(
+            mu=mu,
+            scale=pixel + unit * torch.exp(raw[..., 3:6]),
+            quat=F.normalize(raw[..., 6:10], dim=-1),
+            opacity=torch.sigmoid(raw[..., 10]) * box.presence[:, None],
+            rgb=shift_colour(base, raw[..., 11:14]),  # slot (or pixel) colour + a residual
+            sh1=raw[..., 14:23].unflatten(-1, (3, 3)),
+        )
+        return gaussians.map(box.per_scene), p
 
-    def position(self, raw: torch.Tensor, state: dict, prev: torch.Tensor | None):
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
         p = raw if prev is None else prev + raw
         t = torch.tanh(p)  # position in the box, [-1, 1]^3
-        xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
+        xy = box.anchor[:, None] + box.extent[:, None, :2] * t[..., :2]
         # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
         lo = BACKGROUND_THICKNESS
-        hi = (2.0 * state["extent"][:, 2])[:, None, None]
+        hi = (2.0 * box.extent[:, 2])[:, None, None]
         mu = torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
         return mu, p
 
 
-def box_coordinates(mu: torch.Tensor, state: dict) -> torch.Tensor:
+def box_coordinates(mu: torch.Tensor, box: ObjectBox) -> torch.Tensor:
     """Centres (B*K, N, 3) -> their box coordinates before tanh (ObjectHead.position's inverse),
     kept just inside the box."""
-    t_xy = (mu[..., :2] - state["anchor"][:, None]) / state["extent"][:, None, :2]
+    t_xy = (mu[..., :2] - box.anchor[:, None]) / box.extent[:, None, :2]
     lo = BACKGROUND_THICKNESS
-    hi = (2.0 * state["extent"][:, 2])[:, None, None]
+    hi = (2.0 * box.extent[:, 2])[:, None, None]
     t_z = 2.0 * (mu[..., 2:] - lo) / (hi - lo) - 1.0
     return torch.atanh(torch.cat([t_xy, t_z], -1).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
 
@@ -231,13 +232,12 @@ class RefineLayer(nn.Module):
         self.layer = TransformerLayer(d, N_HEADS)
 
     def forward(
-        self, q: torch.Tensor, p: torch.Tensor, gaussians: dict[str, torch.Tensor], state: dict, view: dict
+        self, q: torch.Tensor, p: torch.Tensor, gaussians: Gaussians, box: ObjectBox, view: View0
     ) -> torch.Tensor:
         """q (B*K, G, d); where the Gaussians start: p (B*K, G, 3), box coordinates before tanh, and
-        their "mu", "scale", "quat" (B, K, G, ...); view 0's {"image", "features", "attn", "frame"}
-        -> q (B*K, G, d)."""
-        q = q + self.lifter(q, gaussians, **view)
-        size = (gaussians["scale"].flatten(0, 1) / state["extent"][:, None]).log()
+        the Gaussians (B, K, G, ...) -> q (B*K, G, d)."""
+        q = q + self.lifter(q, gaussians, view)
+        size = (gaussians.scale.flatten(0, 1) / box.extent[:, None]).log()
         return self.layer(q, self.pos_embed(torch.cat([torch.tanh(p), size], -1).detach()))
 
 
@@ -272,54 +272,51 @@ class ObjectDecoder(nn.Module):
         frame: SceneFrame,
         image: torch.Tensor,
         features: torch.Tensor,
-    ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+    ) -> tuple[list[Gaussians], ObjectBox]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the parents, the children (the final ones)]; the box {"anchor_init" (B, K, 3),
-        "anchor" (B, K, 2), "extent" (B, K, 3), "presence" (B, K)}; scene frame."""
+        [the sketch, the parents, the children (the final ones)]; the boxes; scene frame."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
         anchor, extent = self.region(slots, anchor_init, ray)
-        state = {
-            "anchor": anchor,
-            "extent": extent,
-            "colour": colour,
-            "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
-            "shape": (b, n_slots),
-        }
-        box["anchor"] = anchor.unflatten(0, (b, n_slots))
-        box["extent"] = extent.unflatten(0, (b, n_slots))
-        box["presence"] = state["presence"].unflatten(0, (b, n_slots))
-        view = {"image": image, "features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
+        box = ObjectBox(
+            anchor_init=anchor_init,
+            anchor=anchor,
+            extent=extent,
+            colour=colour,
+            presence=(attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
+            shape=(b, n_slots),
+        )
+        view = View0(image=image, features=features, attn=attn.unflatten(2, (side, side)), frame=frame)
 
         q = self.sketch_layer(self.queries, slots)
-        sketch, p = self.sketch_head(q, state, frame, image)
-        q = self.parent_layer(q, p, sketch, state, view)
-        parents, p = self.parent_head(q, state, frame, image, p)
-        q, p, at = self.split(q, parents, state)
-        q = self.child_layer(q, p, at, state, view)
-        children, _ = self.child_head(q, state, frame, image, p)
+        sketch, p = self.sketch_head(q, box, frame, image)
+        q = self.parent_layer(q, p, sketch, box, view)
+        parents, p = self.parent_head(q, box, frame, image, p)
+        q, p, at = self.split(q, parents.map(lambda v: v.flatten(0, 1)), box)
+        q = self.child_layer(q, p, at, box, view)
+        children, _ = self.child_head(q, box, frame, image, p)
         return [sketch, parents, children], box
 
     def split(
-        self, q: torch.Tensor, parents: dict[str, torch.Tensor], state: dict
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Parents' q (B*K, G, d), Gaussians (B, K, G, ...) -> the children's q, p (B*K, G*SPLIT, ...)
-        and where they first read {"mu", "scale", "quat"} (B, K, G*SPLIT, ...): one parent sigma out
-        along the fixed directions; child j of parent g at g*SPLIT + j."""
+        self, q: torch.Tensor, parents: Gaussians, box: ObjectBox
+    ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
+        """Parents' q (B*K, G, d), Gaussians (B*K, G, ...) -> the children's q, p (B*K, G*SPLIT, ...)
+        and where they first read (B, K, G*SPLIT, ...): one parent sigma out along the fixed directions;
+        child j of parent g at g*SPLIT + j."""
         q = (q[:, :, None] + self.child_embed).flatten(1, 2)
-        parent = {name: parents[name].flatten(0, 1).repeat_interleave(SPLIT, 1) for name in ("mu", "scale", "quat")}
-        local = self.dirs.repeat(parents["mu"].shape[2], 1)
-        mu = parent["mu"] + quat_rotate(parent["quat"], parent["scale"] * local)
+        parent = parents.map(lambda v: v.repeat_interleave(SPLIT, 1))
+        local = self.dirs.repeat(parents.mu.shape[1], 1)
+        mu = parent.mu + quat_rotate(parent.quat, parent.scale * local)
         # Where the children start, no gradient (as Deformable DETR's reference points between layers).
-        p = box_coordinates(mu, state).detach()
-        at = {
-            "mu": self.child_head.position(torch.zeros_like(p), state, p)[0],
-            "scale": parent["scale"] / math.sqrt(SPLIT),  # as their scale unit (box / sqrt(N))
-            "quat": parent["quat"],
-        }
-        return q, p, {name: value.unflatten(0, state["shape"]) for name, value in at.items()}
+        p = box_coordinates(mu, box).detach()
+        at = Gaussians(
+            mu=self.child_head.position(torch.zeros_like(p), box, p)[0],
+            scale=parent.scale / math.sqrt(SPLIT),  # as their scale unit (box / sqrt(N))
+            quat=parent.quat,
+            opacity=parent.opacity,
+        )
+        return q, p, at.map(box.per_scene)

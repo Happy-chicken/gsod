@@ -9,7 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.utils.geometry import SceneFrame, project, quat_rotate, sphere_directions, view0_pixels
+from gsod.structures import Gaussians, SceneFrame, View0
+from gsod.utils.geometry import project, quat_rotate, sphere_directions, view0_pixels
 
 N_POINTS = 4  # learned points per head, besides the centre
 
@@ -22,20 +23,12 @@ def pixel_colours(mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame) -> t
     return F.grid_sample(image, grid, align_corners=False, padding_mode="border")[..., 0].transpose(1, 2)
 
 
-def sample_own_pixels(
-    points: torch.Tensor,
-    attn: torch.Tensor,
-    enc: torch.Tensor,
-    image: torch.Tensor,
-    frame: SceneFrame,
-    image_size: tuple[int, int],
-) -> torch.Tensor:
-    """Each Gaussian's scene-frame points (B, K, G, M, 3), slot attention maps (B, K, s, s), encoder
-    map (B, C, H, W), view-0 image (B, 3, H, W) -> at each point's view-0 pixel: [features, rgb,
-    its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
+def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, int]) -> torch.Tensor:
+    """Each Gaussian's scene-frame points (B, K, G, M, 3), view 0 -> at each point's view-0 pixel:
+    [features, rgb, its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
     b, k, g, m = points.shape[:4]
     h, w = image_size
-    size = points.new_tensor([w, h])
+    size, frame = points.new_tensor([w, h]), view.frame
     # Projected with their gradient (to the learned offsets; the Gaussians come in detached).
     uv = project((points.flatten(1, 3) - frame.origin[:, None]) @ frame.rot, frame.intrinsics)
     grid = (uv.unflatten(1, (k * g, m)) + 0.5) / size * 2 - 1  # (B, N, M, 2)
@@ -44,8 +37,8 @@ def sample_own_pixels(
         return F.grid_sample(x, grid, align_corners=False).permute(0, 2, 3, 1)
 
     own_slot = torch.arange(k, device=points.device).repeat_interleave(g)  # slot of each Gaussian
-    ownership = sample(attn).gather(-1, own_slot.view(1, -1, 1, 1).expand(b, -1, m, 1))
-    return torch.cat([sample(enc), sample(image), ownership], -1).unflatten(1, (k, g))
+    ownership = sample(view.attn).gather(-1, own_slot.view(1, -1, 1, 1).expand(b, -1, m, 1))
+    return torch.cat([sample(view.features), sample(view.image), ownership], -1).unflatten(1, (k, g))
 
 
 class PixelLifter(nn.Module):
@@ -70,24 +63,15 @@ class PixelLifter(nn.Module):
             self.out.weight.zero_()
             self.out.bias.zero_()
 
-    def forward(
-        self,
-        q: torch.Tensor,
-        gaussians: dict[str, torch.Tensor],
-        image: torch.Tensor,
-        features: torch.Tensor,
-        attn: torch.Tensor,
-        frame: SceneFrame,
-    ) -> torch.Tensor:
-        """q (B*K, G, d), the Gaussians' "mu", "scale", "quat" (B, K, G, ...), view 0 (B, 3, H, W),
-        its pixel features (B, C, H, W), the object slots' attention (B, K, s, s) -> (B*K, G, d)."""
-        g = {name: gaussians[name].detach().flatten(0, 1) for name in ("mu", "scale", "quat")}  # no gradient to them
-        h, shape, per_head = self.n_heads, gaussians["mu"].shape[:2], N_POINTS + 1
+    def forward(self, q: torch.Tensor, gaussians: Gaussians, view: View0) -> torch.Tensor:
+        """q (B*K, G, d), the Gaussians it reads at (B, K, G, ...), view 0 -> (B*K, G, d)."""
+        g = gaussians.detach().map(lambda v: v.flatten(0, 1))  # no gradient to them
+        h, shape, per_head = self.n_heads, gaussians.mu.shape[:2], N_POINTS + 1
         local = self.to_offsets(q).unflatten(-1, (h, N_POINTS, 3))
         local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre: (B*K, G, h, per_head, 3)
-        quat = g["quat"][:, :, None, None].expand(*local.shape[:-1], 4)
-        points = g["mu"][:, :, None, None] + quat_rotate(quat, g["scale"][:, :, None, None] * local)
-        samples = sample_own_pixels(points.flatten(2, 3).unflatten(0, shape), attn, features, image, frame, self.image_size)
+        quat = g.quat[:, :, None, None].expand(*local.shape[:-1], 4)
+        points = g.mu[:, :, None, None] + quat_rotate(quat, g.scale[:, :, None, None] * local)
+        samples = sample_own_pixels(points.flatten(2, 3).unflatten(0, shape), view, self.image_size)
         samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 4)
         own = samples[..., -1:]
         x = torch.cat([own * samples[..., :-1], own, local], -1)

@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from gsod.model.layers import logit, positional_encoding, shift_colour
+from gsod.structures import Gaussians, SceneFrame
 
 ANCHOR_SIDE = 10
 GAUSSIANS_PER_ANCHOR = 64
@@ -61,9 +62,7 @@ class BackgroundDecoder(nn.Module):
         self.register_buffer("anchors", _anchors(), persistent=False)
         self.register_buffer("pattern", _cell_pattern(), persistent=False)
 
-    def forward(
-        self, latent: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame
-    ) -> dict[str, torch.Tensor]:
+    def forward(self, latent: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> Gaussians:
         """latent (B, C), background attention (B, N), token colours (B, N, 3),
         view 0's SceneFrames -> Gaussians (B, A*G, ...)."""
         b = latent.shape[0]
@@ -80,11 +79,11 @@ class BackgroundDecoder(nn.Module):
         size = _SPACING / math.sqrt(GAUSSIANS_PER_ANCHOR) * torch.exp(2.0 * torch.tanh(raw[..., 2:4]))
         rgb = shift_colour(mean[:, None, None], raw[..., 5:8])
         n = n_anchor * GAUSSIANS_PER_ANCHOR
-        return {
-            "mu": torch.cat([xy, torch.zeros_like(xy[..., :1])], -1).reshape(b, n, 3),
-            "scale": torch.cat([size, torch.full_like(size[..., :1], BACKGROUND_THICKNESS)], -1).reshape(b, n, 3),
-            "quat": xy.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(b, n, -1),
-            "opacity": torch.sigmoid(raw[..., 4]).reshape(b, n),
-            "rgb": rgb.reshape(b, n, 3),
-            "sh1": raw[..., 8:].reshape(b, n, 3, 3),
-        }
+        return Gaussians(
+            mu=torch.cat([xy, torch.zeros_like(xy[..., :1])], -1).reshape(b, n, 3),
+            scale=torch.cat([size, torch.full_like(size[..., :1], BACKGROUND_THICKNESS)], -1).reshape(b, n, 3),
+            quat=xy.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(b, n, -1),
+            opacity=torch.sigmoid(raw[..., 4]).reshape(b, n),
+            rgb=rgb.reshape(b, n, 3),
+            sh1=raw[..., 8:].reshape(b, n, 3, 3),
+        )

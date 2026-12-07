@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import torch
 
+from gsod.structures import Gaussians
+
 # Degree-0 real SH constant (gsplat / 3DGS).
 SH_C0 = 0.28209479177387814
 FAR = 100.0
@@ -12,7 +14,7 @@ EPS2D = 0.3
 
 
 def splat(
-    gaussians: dict[str, torch.Tensor],
+    gaussians: Gaussians,
     cam2world: torch.Tensor,
     image_size: tuple[int, int],
     intrinsics: torch.Tensor,
@@ -22,17 +24,17 @@ def splat(
     """Gaussians (..., N, .), cam2world and K (..., V, 4, 4 / 3, 3) -> (..., V, C, H, W)
     "rgb", "depth" (premultiplied by alpha), "alpha"; with features
     (..., N, D) instead of colours: "features" (..., V, D, H, W), "alpha"."""
-    if not gaussians["mu"].is_cuda:
+    if not gaussians.mu.is_cuda:
         raise RuntimeError("splat needs CUDA tensors; this project requires CUDA")
 
     from gsplat import rasterization
 
     h, w = image_size
-    device = gaussians["mu"].device
-    mu = gaussians["mu"].float().contiguous()
-    scale = gaussians["scale"].float().contiguous()
-    quat = gaussians["quat"].float().contiguous()
-    opacity = gaussians["opacity"].float().contiguous()
+    device = gaussians.mu.device
+    mu = gaussians.mu.float().contiguous()
+    scale = gaussians.scale.float().contiguous()
+    quat = gaussians.quat.float().contiguous()
+    opacity = gaussians.opacity.float().contiguous()
     if features is None:
         colors, sh_degree = sh_coefficients(gaussians)
     else:
@@ -71,10 +73,10 @@ def splat(
     return {"rgb": rendered[..., :3, :, :], "depth": rendered[..., 3:4, :, :], "alpha": alpha}
 
 
-def sh_coefficients(gaussians: dict[str, torch.Tensor]) -> tuple[torch.Tensor, int | None]:
-    """gsplat colours: "rgb" (..., N, 3), or with "sh1" SH coefficients (..., N, 4, 3)."""
-    rgb = gaussians["rgb"].float()
-    if "sh1" not in gaussians:
+def sh_coefficients(gaussians: Gaussians) -> tuple[torch.Tensor, int | None]:
+    """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3)."""
+    rgb = gaussians.rgb.float()
+    if gaussians.sh1 is None:
         return rgb.contiguous(), None
     dc = (rgb - 0.5) / SH_C0
-    return torch.cat([dc[..., None, :], gaussians["sh1"].float()], -2).contiguous(), 1
+    return torch.cat([dc[..., None, :], gaussians.sh1.float()], -2).contiguous(), 1

@@ -24,7 +24,8 @@ from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.decoders.objects import box_corners
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
-from gsod.utils.geometry import SceneFrame, default_intrinsics, points_to_world, scene_frame, to_world
+from gsod.structures import Gaussians, SceneFrame
+from gsod.utils.geometry import default_intrinsics, points_to_world, scene_frame, to_world
 from gsod.utils.splatter import splat
 
 # Views the earlier stages' renders (the sketch, the parents) cover in training: view 0 and the next
@@ -77,31 +78,30 @@ class GSODModel(nn.Module):
 
     def decode_objects(
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
-    ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+    ) -> tuple[list[Gaussians], dict[str, torch.Tensor]]:
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
         -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
         {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
         (B, K-1, 3) world, "presence" (B, K-1)}."""
         stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
-        box = {
-            "extent": box["extent"],
-            "box": points_to_world(box_corners(box["anchor"], box["extent"]), frame),
-            "anchor_init": points_to_world(box["anchor_init"], frame),
-            "presence": box["presence"],
+        return stages, {
+            "extent": box.per_scene(box.extent),
+            "box": points_to_world(box.per_scene(box_corners(box.anchor, box.extent)), frame),
+            "anchor_init": points_to_world(box.per_scene(box.anchor_init), frame),
+            "presence": box.per_scene(box.presence),
         }
-        return stages, box
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
-    ) -> dict[str, torch.Tensor]:
+    ) -> Gaussians:
         """Background slots (B, C), attention (B, s*s), token colours
         (B, s*s, 3) -> world floor Gaussians (B, M, ...)."""
         return to_world(self.bg_decoder(bg_slot, attn, colours, frame), frame, rotate=False)
 
     @staticmethod
-    def merge(objects: dict[str, torch.Tensor], floor: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def merge(objects: Gaussians, floor: Gaussians) -> Gaussians:
         """Object (B, K-1, G, ...) and floor (B, M, ...) Gaussians -> every Gaussian (B, N, ...), objects first."""
-        return {name: torch.cat([objects[name].flatten(1, 2), floor[name]], 1) for name in objects}
+        return Gaussians.cat([objects.map(lambda v: v.flatten(1, 2)), floor], 1)
 
     def default_intrinsics(self, cam2world: torch.Tensor) -> torch.Tensor:
         """cam2world (..., 4, 4) -> the default K (..., 3, 3), for views without their own."""
@@ -110,14 +110,14 @@ class GSODModel(nn.Module):
 
     def render(
         self,
-        objects: dict[str, torch.Tensor],
-        floor: dict[str, torch.Tensor],
+        objects: Gaussians,
+        floor: Gaussians,
         cam2world: torch.Tensor,
         intrinsics: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """World object and floor Gaussians rendered into cam2world (B, V, 4, 4) with K (B, V, 3, 3):
         all sorted and blended together; per-slot masks from the same blending."""
-        b, n_obj, n_gauss = objects["mu"].shape[:3]
+        b, n_obj, n_gauss = objects.mu.shape[:3]
         every = self.merge(objects, floor)
         cams = (cam2world, self.image_size, intrinsics, self.near)
         out = splat(every, *cams)
@@ -126,20 +126,20 @@ class GSODModel(nn.Module):
         # Decomposition from the same blending (no gradient): per-slot weights
         # (0 = floor and uncovered) and per-object colour contributions.
         with torch.no_grad():
-            every = {name: value.detach() for name, value in every.items()}
+            every = every.detach()
             ids = torch.cat(
                 [
                     torch.arange(1, n_obj + 1, device=image.device).repeat_interleave(n_gauss),
-                    torch.zeros(floor["mu"].shape[1], dtype=torch.long, device=image.device),
+                    torch.zeros(floor.mu.shape[1], dtype=torch.long, device=image.device),
                 ]
             )
             onehot = F.one_hot(ids, n_obj + 1).float().expand(b, -1, -1)  # (B, N, K)
-            obj_rgb = (onehot[..., 1:, None] * every["rgb"][..., None, :]).flatten(-2)
+            obj_rgb = (onehot[..., 1:, None] * every.rgb[..., None, :]).flatten(-2)
             parts = splat(every, *cams, features=torch.cat([onehot, obj_rgb], -1))["features"]
             weights = parts[:, :, : n_obj + 1].clone()
             weights[:, :, 0] += (1.0 - out["alpha"][:, :, 0]).detach()
             slot_rgb = parts[:, :, n_obj + 1 :].unflatten(2, (n_obj, 3))
-            bg_rgb = splat({name: value.detach() for name, value in floor.items()}, *cams)["rgb"]
+            bg_rgb = splat(floor.detach(), *cams)["rgb"]
 
         return {
             "rgb": image,  # (B, V, 3, H, W)
@@ -166,7 +166,7 @@ class GSODModel(nn.Module):
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
-        out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
+        out["opacity"] = objects.opacity  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)

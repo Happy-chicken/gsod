@@ -9,9 +9,10 @@ looks along +x, centred where its optical axis meets the floor, scaled by
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
 
 import torch
+
+from gsod.structures import Gaussians, SceneFrame
 
 # Cameras: K, pixels <-> rays.
 
@@ -51,18 +52,6 @@ def pixel_size(points: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
 # The scene frame (view 0's).
 
 _BORDER_SAMPLES = 64
-
-
-class SceneFrame(NamedTuple):
-    """yaw, centre c, scale R in the world; origin, rot: view 0's camera in
-    the frame; intrinsics: its K. Fields may have a leading batch dim (one frame per scene)."""
-
-    yaw: torch.Tensor
-    centre: torch.Tensor
-    scale: torch.Tensor
-    origin: torch.Tensor
-    rot: torch.Tensor
-    intrinsics: torch.Tensor
 
 
 def scene_frame(cam2world: torch.Tensor, intrinsics: torch.Tensor, image_size: tuple[int, int]) -> SceneFrame:
@@ -157,16 +146,16 @@ def points_to_world(points: torch.Tensor, frame: SceneFrame, rotate: bool = True
     return flat.view(points.shape)
 
 
-def to_world(gaussians: dict[str, torch.Tensor], frame: SceneFrame, rotate: bool = True) -> dict[str, torch.Tensor]:
+def to_world(gaussians: Gaussians, frame: SceneFrame, rotate: bool = True) -> Gaussians:
     """Gaussians (B, ..., per-Gaussian dims), scene frame -> world: positions moved, sizes scaled,
     orientations and SH turned by the frame's yaw (unless rotate=False)."""
-    lead = gaussians["mu"].shape[1:-1]  # e.g. (M,) or (slots, G)
-    out = {name: value.flatten(1, len(lead)) for name, value in gaussians.items()}  # (B, M, ...)
+    lead = gaussians.mu.shape[1:-1]  # e.g. (M,) or (slots, G)
+    out = gaussians.map(lambda v: v.flatten(1, len(lead)))  # (B, M, ...)
     if rotate:
-        quat = yaw_quat(frame.yaw).to(out["quat"].dtype)[..., None, :].expand_as(out["quat"])
-        out["quat"] = quat_mul(quat, out["quat"])
-        if "sh1" in out:
-            out["sh1"] = rotate_sh1(out["sh1"], yaw_matrix(frame.yaw))
-    out["mu"] = points_to_world(out["mu"], frame, rotate)
-    out["scale"] = out["scale"] * frame.scale.to(out["scale"].dtype)[..., None, None]
-    return {name: value.unflatten(1, lead) for name, value in out.items()}
+        quat = yaw_quat(frame.yaw).to(out.quat.dtype)[..., None, :].expand_as(out.quat)
+        out.quat = quat_mul(quat, out.quat)
+        if out.sh1 is not None:
+            out.sh1 = rotate_sh1(out.sh1, yaw_matrix(frame.yaw))
+    out.mu = points_to_world(out.mu, frame, rotate)
+    out.scale = out.scale * frame.scale.to(out.scale.dtype)[..., None, None]
+    return out.map(lambda v: v.unflatten(1, lead))

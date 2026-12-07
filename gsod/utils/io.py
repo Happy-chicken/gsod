@@ -16,6 +16,7 @@ import torch
 from PIL import Image
 from torch import nn
 
+from gsod.structures import Gaussians
 from gsod.utils.splatter import SH_C0
 
 
@@ -110,25 +111,25 @@ def save_png(path, array) -> Path:
 _REST = 15  # SH coefficients per channel beyond DC, degree 3
 
 
-def ply_fields(gaussians: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
-    """Gaussians -> 3DGS .ply fields."""
-    g = {k: v.detach().float().cpu() for k, v in gaussians.items()}
-    n = g["mu"].shape[0]
+def ply_fields(gaussians: Gaussians) -> dict[str, np.ndarray]:
+    """Gaussians (N, ...) -> 3DGS .ply fields."""
+    g = gaussians.map(lambda v: v.detach().float().cpu())
+    n = g.mu.shape[0]
     rest = torch.zeros(n, 3, _REST)
-    if "sh1" in g:
-        rest[:, :, :3] = g["sh1"].transpose(1, 2)  # (N, rgb, basis)
+    if g.sh1 is not None:
+        rest[:, :, :3] = g.sh1.transpose(1, 2)  # (N, rgb, basis)
     return {
-        "xyz": g["mu"].numpy(),
+        "xyz": g.mu.numpy(),
         "normal": np.zeros((n, 3), np.float32),
-        "f_dc": ((g["rgb"] - 0.5) / SH_C0).numpy(),
+        "f_dc": ((g.rgb - 0.5) / SH_C0).numpy(),
         "f_rest": rest.flatten(1).numpy(),
-        "opacity": torch.logit(g["opacity"].clamp(1e-6, 1 - 1e-6))[:, None].numpy(),
-        "scale": g["scale"].clamp_min(1e-8).log().numpy(),
-        "rot": torch.nn.functional.normalize(g["quat"], dim=-1).numpy(),
+        "opacity": torch.logit(g.opacity.clamp(1e-6, 1 - 1e-6))[:, None].numpy(),
+        "scale": g.scale.clamp_min(1e-8).log().numpy(),
+        "rot": torch.nn.functional.normalize(g.quat, dim=-1).numpy(),
     }
 
 
-def write_ply(path: str | Path, gaussians: dict[str, torch.Tensor]) -> Path:
+def write_ply(path: str | Path, gaussians: Gaussians) -> Path:
     """Write Gaussians as a binary little-endian 3DGS .ply."""
     f = ply_fields(gaussians)
     names = (
@@ -160,26 +161,26 @@ def write_ply(path: str | Path, gaussians: dict[str, torch.Tensor]) -> Path:
 
 def export_gaussians(
     out_dir: str | Path,
-    objects: dict[str, torch.Tensor],
-    background: dict[str, torch.Tensor],
+    objects: Gaussians,
+    background: Gaussians,
     scene: int = 0,
     min_opacity: float = 0.0,
 ) -> list[Path]:
     """World object (B, K-1, G, ...) and background (B, M, ...) Gaussians of one scene of the batch ->
     3DGS .ply files (SuperSplat and other 3DGS viewers): scene.ply (all), background.ply,
     slot{k}.ply per object slot. Gaussians with opacity <= min_opacity are left out."""
-    obj = {k: v[scene] for k, v in objects.items()}  # (K-1, G, ...)
-    bg = {k: v[scene] for k, v in background.items()}  # (M, ...)
+    obj = objects.map(lambda v: v[scene])  # (K-1, G, ...)
+    bg = background.map(lambda v: v[scene])  # (M, ...)
 
-    def keep(g: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        mask = g["opacity"] > min_opacity
-        return {k: v[mask] for k, v in g.items()}
+    def keep(g: Gaussians) -> Gaussians:
+        mask = g.opacity > min_opacity
+        return g.map(lambda v: v[mask])
 
-    every = {k: torch.cat([obj[k].flatten(0, 1), bg[k]], 0) for k in obj}
+    every = Gaussians.cat([obj.map(lambda v: v.flatten(0, 1)), bg], 0)
     out_dir = Path(out_dir)
     paths = [write_ply(out_dir / "scene.ply", keep(every)), write_ply(out_dir / "background.ply", keep(bg))]
-    for k in range(obj["mu"].shape[0]):
-        paths.append(write_ply(out_dir / f"slot{k + 1}.ply", keep({name: v[k] for name, v in obj.items()})))
+    for k in range(obj.mu.shape[0]):
+        paths.append(write_ply(out_dir / f"slot{k + 1}.ply", keep(obj.map(lambda v: v[k]))))
     return paths
 
 
