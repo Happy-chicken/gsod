@@ -1,9 +1,11 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + (recon * MSE + ssim * (1 - SSIM)) of each aux render (aux_sketch), the same weight as
-          the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * mean object opacity, both from late_start on
+        + (recon * MSE + ssim * (1 - SSIM)) of each aux render (aux_sketch; aux_refine when the
+          splatter is on), the same weight as the final one (DETR's aux losses)
+        + box * mean object box half size + opacity * mean object opacity
+          + opacity_splat * mean splatter opacity, all from late_start on
+Logged too: the splatter's ownership shares (own_bg, own_obj, own_empty).
 """
 
 from __future__ import annotations
@@ -67,7 +69,7 @@ class GSODLoss(nn.Module):
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
         if "rgb_aux" in outputs:  # (B, stages, V', 3, H, W)
             target = views[:, : outputs["rgb_aux"].shape[2]].flatten(0, -4)  # the views they cover (first V')
-            for name, render in zip(("aux_sketch",), outputs["rgb_aux"].unbind(1)):
+            for name, render in zip(("aux_sketch", "aux_refine"), outputs["rgb_aux"].unbind(1)):
                 pre = render.flatten(0, -4)
                 terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
                     1.0 - ssim(pre, target)
@@ -80,7 +82,13 @@ class GSODLoss(nn.Module):
             if cfg.opacity > 0:  # useful Gaussians opaque, useless ones (hidden, unseen) transparent
                 terms["opacity"] = opacity_l1(outputs["opacity"], outputs["presence"])
                 weights["opacity"] = cfg.opacity
+            if cfg.opacity_splat > 0 and "splat_opacity" in outputs:  # the splatter keeps only what it adds
+                terms["opacity_splat"] = outputs["splat_opacity"].mean()
+                weights["opacity_splat"] = cfg.opacity_splat
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
+        if "owner" in outputs:  # (B, P, K + 1): background, objects, empty
+            share = outputs["owner"].detach().mean((0, 1))
+            logged.update(own_bg=share[0], own_obj=share[1:-1].sum(), own_empty=share[-1])
         return total, logged

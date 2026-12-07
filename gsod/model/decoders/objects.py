@@ -118,7 +118,9 @@ class ObjectHead(nn.Module):
             out.bias.zero_()
             out.bias[6] = 1.0  # identity quaternion (wxyz)
 
-    def forward(self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None) -> tuple[Gaussians, torch.Tensor]:
+    def forward(
+        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None
+    ) -> tuple[Gaussians, torch.Tensor]:
         """feat (B*K, G, d), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
         mu, p = self.position(raw[..., 0:3], box, prev)

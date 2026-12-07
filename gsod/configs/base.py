@@ -13,9 +13,10 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
-    late_start: float = 0.3  # box and opacity from this fraction of training on
+    late_start: float = 0.3  # box, opacity, opacity_splat from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity (only what the views need stays opaque)
+    opacity_splat: float = 0.01  # mean splatter opacity (the splatter keeps only what it adds)
 
 
 @dataclass

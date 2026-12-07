@@ -107,8 +107,9 @@ class GSODTraining(L.LightningModule):
         # Batches seen. Noise annealed by scenes seen.
         step = (self.start_epoch + self.current_epoch) * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
-        outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
+        self.model.anneal(progress)  # the splatter's schedule
+        outputs = self.model(images, cams, ks)
         loss, terms = self.criterion(outputs, images, progress)
         for name, value in terms.items():
             self.log(f"train/{name}", value, prog_bar=name == "recon", batch_size=1)
@@ -275,7 +276,7 @@ def main() -> None:
     torch._inductor.config.fallback_random = True
     # Room for every compiled variant (bg / object slots, train / eval, grad / no grad, batch sizes).
     torch._dynamo.config.cache_size_limit = 64
-    for net in (model.slot_attention, model.obj_decoder, model.bg_decoder):
+    for net in (model.slot_attention, model.obj_decoder, model.bg_decoder, model.splatter):
         net.compile()
     train(model, cfg, resume=args.resume)
 

@@ -54,6 +54,16 @@ class SceneFrame(NamedTuple):
         rays = camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), self.intrinsics) @ self.rot.mT
         return F.normalize(rays, dim=-1)
 
+    def pixel_rays(self, image_size: tuple[int, int]) -> torch.Tensor:
+        """-> view-0 rays through every pixel centre (B, H*W, 3), camera frame, z = 1."""
+        h, w = image_size
+        vv, uu = torch.meshgrid(
+            torch.arange(h, device=self.rot.device, dtype=self.rot.dtype),
+            torch.arange(w, device=self.rot.device, dtype=self.rot.dtype),
+            indexing="ij",
+        )
+        return camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), self.intrinsics)
+
     def to_camera(self, points: torch.Tensor) -> torch.Tensor:
         """Scene-frame points (B, N, 3) -> view 0's camera frame (B, N, 3)."""
         return (points - self.origin[:, None]) @ self.rot
