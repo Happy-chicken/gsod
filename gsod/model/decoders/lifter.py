@@ -2,7 +2,7 @@
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) and
 rgb, gated by its slot's ownership: it reads only its own slot's pixels. In training a random share of the
-Gaussians read nothing (SlotLifter's masking, annealed to none): they learn to do without the view, as the
+parents read nothing (SlotLifter's masking, annealed to none): they learn to do without the view, as the
 hidden ones must."""
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from gsod.utils.geometry import quat_rotate, sphere_directions
 N_POINTS = 4  # learned points per head, besides the centre
 # Share of Gaussians whose read is masked in training: cosine from MASK_START to 0 over MASK_SCENES scenes
 # seen (SlotLifter: 0.99 to 0 over 30K steps; ours at 2 scenes a step).
-MASK_START, MASK_SCENES = 0.99, 60_000
+MASK_START, MASK_SCENES = 0.6, 60_000
 
 
 def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, int]) -> torch.Tensor:
@@ -42,8 +42,10 @@ def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, 
 class PixelLifter(nn.Module):
     """q -> what each Gaussian reads of its own slot in view 0 (to add to q)."""
 
-    def __init__(self, z_dim: int, d: int, n_heads: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int, d: int, n_heads: int, image_size: tuple[int, int], masked: bool = False):
+        """masked: the read is randomly masked in training (the parents'; not the children's, the detail)."""
         super().__init__()
+        self.masked = masked
         self.n_heads, self.image_size = n_heads, tuple(image_size)
         # q -> per head, N_POINTS offsets (units of the Gaussian's scale, its frame) and the weights of
         # those and the centre.
@@ -83,6 +85,6 @@ class PixelLifter(nn.Module):
         values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)
         weights = self.to_weights(q).unflatten(-1, (h, per_head)).softmax(-1)  # (B*K, G, h, per_head)
         read = self.out((weights[..., None] * values).sum(-2).flatten(-2))
-        if self.training:  # a masked Gaussian keeps its q alone
+        if self.training and self.masked:  # a masked Gaussian keeps its q alone
             read = read * (torch.rand_like(read[..., :1]) >= self.mask_ratio)
         return read

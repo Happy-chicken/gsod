@@ -191,9 +191,9 @@ class RefineLayer(nn.Module):
     """q + what each Gaussian reads of its own slot in view 0 (PixelLifter) -> a TransformerLayer
     whose self-attention knows where each Gaussian is (box coordinates, size against the box)."""
 
-    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int], masked: bool = False):
         super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
+        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size, masked)
         self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
 
@@ -223,7 +223,8 @@ class ObjectDecoder(nn.Module):
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
         self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
-        self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
+        self.parent_layer = RefineLayer(z_dim, d, image_size, masked=True)
+        self.parent_head = ObjectHead(d, residual=True)
         self.child_embed = nn.Parameter(torch.randn(CHILD_DIRECTIONS, d) * 0.1)
         self.register_buffer("dirs", sphere_directions(CHILD_DIRECTIONS), persistent=False)
         self.child_layer = RefineLayer(z_dim, d, image_size)
@@ -256,9 +257,8 @@ class ObjectDecoder(nn.Module):
         return [sketch, parents, children], box
 
     def anneal(self, scenes: int) -> None:
-        """The refine layers' read masking, annealed by scenes seen."""
-        for layer in (self.parent_layer, self.child_layer):
-            layer.lifter.anneal(scenes)
+        """The parents' read masking, annealed by scenes seen."""
+        self.parent_layer.lifter.anneal(scenes)
 
     def relocate(
         self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians, box: ObjectBox
