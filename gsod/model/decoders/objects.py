@@ -6,7 +6,7 @@
 2. stages     SketchLayer (slot) -> SurfaceLayer x SURFACE_STEPS (vertices move) -> PointLayer (Gaussians
               leave the surface, opacity). Sketch and surface Gaussians sit on the mesh.
 
-Opacity x presence (attention area / AREA_FULL, at most 1): the attention decides whether a slot shows.
+Opacity x presence (given: the slot's attention area, gsod.AREA_FULL): the attention decides whether a slot shows.
 """
 
 from __future__ import annotations
@@ -26,8 +26,6 @@ from gsod.structures.mesh import Mesh
 from gsod.structures.object import LOOK, Appearance, Geometry, Object
 from gsod.utils.geometry import camera_directions, quat_mul, quat_rotate
 
-# Attention area (fraction of tokens) at which a slot is fully present.
-AREA_FULL = 0.006
 # Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
 # Initial box half side (units of R); the initial ellipsoid's share of the box's half sizes.
@@ -185,7 +183,7 @@ class SurfaceLayer(nn.Module):
             "scale": (0.5 * spacing + pixel).expand_as(verts),
             "quat": verts.new_tensor(IDENTITY).expand(*verts.shape[:-1], 4),
         }
-        surface = unflatten_slots(prev.gaussians(), state)  # the previous closed surface hides its far side
+        surface = prev.unflatten(state["shape"]).gaussians()  # the previous closed surface hides its far side
         read = self.lifter(tokens["vertex"], unflatten_slots(around, state), surface, **view)
         size = ((spacing + pixel) / state["extent"][:, None]).log()
         q = self.layer(tokens["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(geo.p.detach()), size], -1)))
@@ -210,11 +208,10 @@ class PointLayer(nn.Module):
         self.look = zero_last(mlp(d, d, LOOK + 1))  # and the opacity
         self.register_buffer("reach", torch.tensor(REACH), persistent=False)
 
-    def forward(self, prev: Object, tokens: dict, mesh: Mesh, state: dict, view: dict) -> tuple[Object, torch.Tensor]:
-        """The surface, its tokens; view 0 -> the points, each one's offset along its face's normal (B*K, F),
-        units of sigma."""
+    def forward(self, prev: Object, tokens: dict, mesh: Mesh, state: dict, view: dict) -> Object:
+        """The surface, its tokens; view 0 -> the points."""
         geo = prev.geometry
-        surface = unflatten_slots(prev.gaussians(), state)
+        surface = prev.unflatten(state["shape"]).gaussians()
         read = self.lifter(tokens["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
         centre = torch.tanh(geo.p.detach()[:, mesh.faces].mean(2))
         size = (geo.sigma.detach() / state["extent"][:, None]).log()
@@ -225,11 +222,11 @@ class PointLayer(nn.Module):
         geometry = replace(geo, mu=geo.mu + quat_rotate(geo.quat, geo.sigma * offset), quat=quat_mul(geo.quat, turn))
         opacity = torch.sigmoid(look[..., LOOK]) * state["presence"][:, None]
         appearance = replace(prev.appearance.shifted(look[..., :LOOK]), opacity=opacity)
-        return Object(geometry, appearance), offset[..., 2]
+        return Object(geometry, appearance)
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> ellipsoid -> SketchLayer -> SurfaceLayer x SURFACE_STEPS -> PointLayer, scene frame."""
+    """Object slots -> box -> SketchLayer -> SurfaceLayer x SURFACE_STEPS -> PointLayer, scene frame."""
 
     def __init__(
         self,
@@ -250,13 +247,14 @@ class ObjectDecoder(nn.Module):
     def forward(
         self,
         slots: torch.Tensor,
+        presence: torch.Tensor,
         attn: torch.Tensor,
         colours: torch.Tensor,
         frame: SceneFrame,
         features: torch.Tensor,
-    ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, each surface
-        step, points] Gaussians (B, K, F, ...); box (anchor_init, anchor, extent, presence, surface_offset, meshes)."""
+    ) -> tuple[list[Object], dict[str, torch.Tensor]]:
+        """Slots (B, K, C), presence (B, K), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch,
+        each surface step, points] (B, K, ...); the box {"anchor_init", "anchor", "extent"} (B, K, ...)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -268,12 +266,11 @@ class ObjectDecoder(nn.Module):
             "anchor": anchor,
             "extent": extent,
             "colour": colour[:, None],
-            "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
+            "presence": presence.flatten(),
             "shape": (b, n_slots),
         }
         box["anchor"] = anchor.unflatten(0, (b, n_slots))
         box["extent"] = extent.unflatten(0, (b, n_slots))
-        box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch, tokens = self.sketch_layer(slots, self.mesh, state, frame)
@@ -281,12 +278,5 @@ class ObjectDecoder(nn.Module):
         for _ in range(SURFACE_STEPS):
             surface, tokens = self.surface_layer(surfaces[-1], tokens, self.mesh, state, view)
             surfaces.append(surface)
-        points, normal = self.point_layer(surface, tokens, self.mesh, state, view)
-
-        with torch.no_grad():
-            off, weight = normal.abs(), points.appearance.opacity
-            offset = (weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)
-            box["surface_offset"] = offset.unflatten(0, (b, n_slots))
-        box["sketch_mesh"] = sketch.geometry.verts.detach().unflatten(0, (b, n_slots))
-        box["surface_mesh"] = surface.geometry.verts.detach().unflatten(0, (b, n_slots))
-        return [unflatten_slots(stage.gaussians(), state) for stage in surfaces + [points]], box
+        points = self.point_layer(surface, tokens, self.mesh, state, view)
+        return [stage.unflatten(state["shape"]) for stage in surfaces + [points]], box

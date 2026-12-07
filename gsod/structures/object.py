@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 
 import torch
+
+from gsod.utils.geometry import quat_rotate
 
 # A face's appearance (LookHead): log-scales (3), colour residual (3), SH degree 1 (9); the points'
 # opacity after them.
 LOOK = 15
 SH1 = slice(6, 15)
+# A wxyz quaternion times this: its inverse (unit quaternions).
+CONJUGATE = (1.0, -1.0, -1.0, -1.0)
 
 
 @dataclass
@@ -51,8 +55,16 @@ class Object:
     geometry: Geometry
     appearance: Appearance
 
+    def unflatten(self, shape: tuple[int, int]) -> Object:
+        """(B*K, ...) -> (B, K, ...)."""
+
+        def split(part):
+            return replace(part, **{f.name: getattr(part, f.name).unflatten(0, shape) for f in fields(part)})
+
+        return Object(split(self.geometry), split(self.appearance))
+
     def gaussians(self) -> dict[str, torch.Tensor]:
-        """-> the splatter's Gaussians (B*K, F, ...)."""
+        """-> the splatter's Gaussians (..., F, ...)."""
         geo, look = self.geometry, self.appearance
         return {
             "mu": geo.mu,
@@ -62,3 +74,11 @@ class Object:
             "rgb": torch.sigmoid(look.colour),
             "sh1": look.sh1,
         }
+
+
+def normal_offset(points: Object, surface: Object) -> torch.Tensor:
+    """Points and the surface they left (..., F) -> each point's offset along its face's normal (..., F), units
+    of sigma."""
+    geo = surface.geometry
+    local = quat_rotate(geo.quat * geo.quat.new_tensor(CONJUGATE), points.geometry.mu - geo.mu)
+    return local[..., 2] / geo.sigma[..., 0]
