@@ -25,7 +25,8 @@ class UNetEncoder(nn.Module):
         for skip in reversed(WIDTHS[:-1]):  # upsample, concat the skip, two convs
             self.up.append(nn.Sequential(conv_block(c_in + skip, skip), conv_block(skip, skip)))
             c_in = skip
-        self.to_out = nn.Conv2d(c_in, z_dim, 1)  # linear: features for the reads and the splatter
+        self.to_out = nn.Conv2d(c_in, z_dim, 1)
+        self.norm = nn.LayerNorm(z_dim)  # per pixel: bounded features (unbounded ones blew the refine head up)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         skips = []
@@ -35,4 +36,4 @@ class UNetEncoder(nn.Module):
         for block, skip in zip(self.up, reversed(skips[:-1])):
             x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
             x = block(torch.cat([x, skip], 1))
-        return self.to_out(x)
+        return self.norm(self.to_out(x).movedim(1, -1)).movedim(-1, 1)
