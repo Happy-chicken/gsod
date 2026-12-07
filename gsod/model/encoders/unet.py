@@ -1,11 +1,14 @@
-"""Image encoder: conv U-Net over one view (positions are embedded in slot attention)."""
+"""Pixel encoder: conv U-Net over view 0 for the refine reads and the splatter (positions are embedded there)."""
 
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.layers import conv_block
+
+WIDTHS = (64, 128, 256, 256)  # channels at 1, 1/2, 1/4, 1/8
 
 
 class UNetEncoder(nn.Module):
@@ -13,17 +16,23 @@ class UNetEncoder(nn.Module):
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.down_1 = conv_block(3, z_dim)
-        self.down_2 = conv_block(z_dim, z_dim, stride=2)
-        self.down_3 = conv_block(z_dim, z_dim, stride=2)
-        self.up_3 = conv_block(z_dim, z_dim, up=True)
-        self.up_2 = conv_block(z_dim * 2, z_dim, up=True)
-        self.up_1 = conv_block(z_dim * 2, z_dim)
+        self.down = nn.ModuleList()
+        c_in = 3
+        for i, c in enumerate(WIDTHS):  # level 0 full size, each next one stride 2
+            self.down.append(nn.Sequential(conv_block(c_in, c, stride=1 if i == 0 else 2), conv_block(c, c)))
+            c_in = c
+        self.up = nn.ModuleList()
+        for skip in reversed(WIDTHS[:-1]):  # upsample, concat the skip, two convs
+            self.up.append(nn.Sequential(conv_block(c_in + skip, skip), conv_block(skip, skip)))
+            c_in = skip
+        self.to_out = nn.Conv2d(c_in, z_dim, 1)  # linear: features for the reads and the splatter
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_down_1 = self.down_1(x)
-        x_down_2 = self.down_2(x_down_1)
-        x_down_3 = self.down_3(x_down_2)
-        x_up_3 = self.up_3(x_down_3)
-        x_up_2 = self.up_2(torch.cat([x_up_3, x_down_2], dim=1))
-        return self.up_1(torch.cat([x_up_2, x_down_1], dim=1))
+        skips = []
+        for block in self.down:
+            x = block(x)
+            skips.append(x)
+        for block, skip in zip(self.up, reversed(skips[:-1])):
+            x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+            x = block(torch.cat([x, skip], 1))
+        return self.to_out(x)
