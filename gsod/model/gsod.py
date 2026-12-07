@@ -224,7 +224,8 @@ class GSODModel(nn.Module):
         splatter = owner = None
         if self.splatter_on():
             prior = self.refine_prior(objects, floor, cam2world[:, 0], intrinsics[:, 0], frame)
-            splatter, owner = self.splatter(features, torch.cat([bg_slot[:, None], slots], 1), *prior, frame)
+            every_slot = torch.cat([bg_slot[:, None], slots], 1)
+            splatter, owner = self.splatter(features, every_slot, *prior, frame, images[:, 0])
             splatter = splatter.to_world(frame)
 
         out = self.render(objects, floor, cam2world, intrinsics, splatter, owner)

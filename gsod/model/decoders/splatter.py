@@ -4,8 +4,8 @@ Ownership: one cross attention from each pixel (its U-Net feature + PE) to the s
 slot, biased by the log of the refine prior (each slot's share of the pixel in the refined objects + floor
 rendered into view 0, at least PRIOR_MIN; the empty slot: a learned bias). The query starts at zero, so the
 ownership starts as the prior. Its output (the ownership-weighted slots) and the pixel go into the Gaussian's
-MLP. Depth along the pixel's ray: the prior depth x exp(bounded residual); opacity x (1 - empty share).
-Scene frame.
+MLP. Depth along the pixel's ray: the prior depth x exp(bounded residual); colour: the pixel's + a residual
+(zero at first); opacity x (1 - empty share). Scene frame.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
-from gsod.model.layers import positional_encoding
+from gsod.model.layers import positional_encoding, shift_colour
 from gsod.structures import Gaussians, SceneFrame
 
 PE_BANDS = 6
@@ -63,15 +63,23 @@ class SplatterDecoder(nn.Module):
             out = self.mlp[-1]
             out.weight.mul_(0.1)
             out.weight[0].zero_()  # at the prior depth at first
+            out.weight[9:12].zero_()  # the pixel's colour at first
             out.weight[12:].zero_()  # view-independent at first
             out.bias.zero_()
             out.bias[4] = 1.0  # identity quaternion (wxyz)
 
     def forward(
-        self, features: torch.Tensor, slots: torch.Tensor, prior: torch.Tensor, depth: torch.Tensor, frame: SceneFrame
+        self,
+        features: torch.Tensor,
+        slots: torch.Tensor,
+        prior: torch.Tensor,
+        depth: torch.Tensor,
+        frame: SceneFrame,
+        image: torch.Tensor,
     ) -> tuple[Gaussians, torch.Tensor]:
         """Pixel features (B, C, H, W), every slot (B, K, C), the refine prior: shares (B, K, H, W) and depth
-        (B, H*W), camera z, scene units -> Gaussians (B, H*W, ...), ownership (B, H*W, K + 1; last: empty)."""
+        (B, H*W), camera z, scene units; view 0 (B, 3, H, W) -> Gaussians (B, H*W, ...), ownership
+        (B, H*W, K + 1; last: empty)."""
         b, _, h, w = features.shape
         n = h * w
         vv, uu = torch.meshgrid(
@@ -99,7 +107,7 @@ class SplatterDecoder(nn.Module):
             scale=pixel[..., None] * torch.exp(raw[..., 1:4]),
             quat=F.normalize(raw[..., 4:8], dim=-1),
             opacity=torch.sigmoid(raw[..., 8]) * (1.0 - owner[..., -1]),  # the empty slot hands the pixel over
-            rgb=torch.sigmoid(raw[..., 9:12]),
+            rgb=shift_colour(image.flatten(2).transpose(1, 2), raw[..., 9:12]),  # the pixel's colour + a residual
             sh1=raw[..., 12:21].unflatten(-1, (3, 3)),
         )
         return gaussians, owner
