@@ -189,6 +189,10 @@ class GSODModel(nn.Module):
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, presence=presence)  # attn (B, K, s*s)
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
+        # Mesh regularity of the sketch and the surface, in box coordinates through tanh (scale-free).
+        regular = [self.obj_decoder.mesh.regularity(torch.tanh(s.geometry.p.flatten(0, 1))) for s in stages[:2]]
+        out["laplacian"] = sum(lap for lap, _ in regular)
+        out["normal_consistency"] = sum(normal for _, normal in regular)
         if not self.training:
             out.update(self.describe(stages, box, frame))
         views = AUX_VIEWS if self.training else cam2world.shape[1]

@@ -1,10 +1,11 @@
-"""A closed triangle mesh from PyTorch3D's icosphere and its geometry: normals, edge lengths, a
-Gaussian frame per face. Faces counter-clockwise seen from outside."""
+"""A closed triangle mesh from PyTorch3D's icosphere and its geometry: edge lengths, a Gaussian frame per
+face, its regularity (Laplacian, normal consistency). Faces counter-clockwise seen from outside."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from pytorch3d.loss import mesh_laplacian_smoothing, mesh_normal_consistency
 from pytorch3d.structures import Meshes
 from pytorch3d.utils import ico_sphere
 from torch import nn
@@ -44,9 +45,10 @@ class Mesh(nn.Module):
         """Vertices (B*K, V, 3) -> PyTorch3D Meshes (B*K of them, these faces)."""
         return Meshes(verts=x, faces=self.faces.repeat(x.shape[0], 1, 1))
 
-    def vertex_normals(self, x: torch.Tensor) -> torch.Tensor:
-        """Vertices (B*K, V, 3) -> unit normals (B*K, V, 3), their faces' area-weighted (PyTorch3D)."""
-        return self.meshes(x).verts_normals_padded()
+    def regularity(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Vertices (B*K, V, 3) -> uniform Laplacian smoothing, normal consistency (scalars, PyTorch3D)."""
+        meshes = self.meshes(x)
+        return mesh_laplacian_smoothing(meshes, method="uniform"), mesh_normal_consistency(meshes)
 
     def spacing(self, x: torch.Tensor) -> torch.Tensor:
         """Vertices (B*K, V, 3) -> the mean length of the edges at each (B*K, V, 1)."""

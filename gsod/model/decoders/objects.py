@@ -35,6 +35,8 @@ ELLIPSOID_FILL = 0.75
 # Transformer heads; RegionHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
+# Max SurfaceLayer step per axis, units of the vertex's mean edge (box coordinates).
+SURFACE_REACH = 3.0
 # Max offset of a point-level Gaussian from its face, units of sigma: in-plane (2), normal (1).
 REACH = (2.0, 2.0, 1.0)
 # The identity rotation, wxyz.
@@ -148,15 +150,15 @@ class SketchLayer(nn.Module):
 
 
 class SurfaceLayer(nn.Module):
-    """Vertex tokens: PixelLifter, self-attention, FFN. Each vertex moves along its normal (at most an
-    edge); appearance residuals per face."""
+    """Vertex tokens: PixelLifter, self-attention, FFN. Each vertex moves in 3D (at most SURFACE_REACH edges
+    per axis); appearance residuals per face."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
         self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log((mean edge + pixel) / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
-        self.shape = zero_last(mlp(d, d, 1))
+        self.shape = zero_last(mlp(d, d, 3))  # the step, box coordinates
         self.look = zero_last(mlp(d, d, LOOK))
 
     def forward(self, prev: Object, tokens: dict, mesh: Mesh, state: dict, view: dict) -> tuple[Object, dict]:
@@ -175,8 +177,7 @@ class SurfaceLayer(nn.Module):
         size = ((spacing + pixel) / state["box"].extent[:, None]).log()
         q = self.layer(tokens["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(geo.p.detach()), size], -1)))
 
-        p = geo.p.detach()
-        p = geo.p + torch.tanh(self.shape(q)) * mesh.spacing(p) * mesh.vertex_normals(p)
+        p = geo.p + SURFACE_REACH * torch.tanh(self.shape(q)) * mesh.spacing(geo.p.detach())
         face = tokens["face"] + q[:, mesh.faces].mean(2)
         moved = Object(mesh_to_scene(p, mesh, state, view["frame"]), prev.appearance.shifted(self.look(face)))
         return moved, {"vertex": q, "face": face}

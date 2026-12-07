@@ -4,6 +4,8 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_surface), each with the same weight as the final one (DETR's aux losses)
         + opacity * binary entropy of the object opacities, from late_start of training on
+        + LAPLACIAN * Laplacian smoothing + NORMAL_CONSISTENCY * normal consistency of the sketch and
+          surface meshes (Unicorn's mesh regularisers)
 """
 
 from __future__ import annotations
@@ -13,6 +15,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.configs.base import LossConfig
+
+# Weights of the mesh regularisers (Unicorn's order of magnitude).
+LAPLACIAN = 0.01
+NORMAL_CONSISTENCY = 0.01
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
@@ -75,6 +81,11 @@ class GSODLoss(nn.Module):
                     1.0 - ssim(pre, target)
                 )
                 weights[name] = 1.0
+        if "laplacian" in outputs:  # the sketch and surface meshes: smooth, no folds
+            terms["laplacian"] = outputs["laplacian"]
+            weights["laplacian"] = LAPLACIAN
+            terms["normal_consistency"] = outputs["normal_consistency"]
+            weights["normal_consistency"] = NORMAL_CONSISTENCY
         if progress >= cfg.late_start and cfg.opacity > 0:  # opaque or gone, once objects exist: no haze
             terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
             weights["opacity"] = cfg.opacity
