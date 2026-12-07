@@ -37,9 +37,9 @@ def main() -> None:
     caught = {}
     render = model.render
 
-    def catch(objects, background, cam2world, intrinsics):
-        caught.update(objects=objects, background=background)
-        return render(objects, background, cam2world, intrinsics)
+    def catch(objects, background, cam2world, intrinsics, splatter=None, owner=None):
+        caught.update(objects=objects, background=background, splatter=splatter)
+        return render(objects, background, cam2world, intrinsics, splatter, owner)
 
     model.render = catch
     out = Path(args.checkpoint) / "ply" / f"{args.split}_{args.suffix}"
@@ -50,8 +50,14 @@ def main() -> None:
                 item["images"].to(device)[None], item["cam2world"].to(device)[None], item["intrinsics"].to(device)[None]
             )
         scene = int(item.get("scene", i))
-        export_gaussians(out / f"sc{scene:04d}", caught["objects"], caught["background"], min_opacity=args.min_opacity)
-    print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply")
+        export_gaussians(
+            out / f"sc{scene:04d}",
+            caught["objects"],
+            caught["background"],
+            caught["splatter"],
+            min_opacity=args.min_opacity,
+        )
+    print(f"wrote {out}/sc####/{{scene,background,slot*,splatter}}.ply")
 
 
 if __name__ == "__main__":
