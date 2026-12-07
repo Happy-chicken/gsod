@@ -1,6 +1,6 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
-turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) and
+turned by its rotation), projected into view 0; there, its pixel features (the shared encoder's) and
 rgb, gated by its slot's ownership: it reads only its own slot's pixels."""
 
 from __future__ import annotations

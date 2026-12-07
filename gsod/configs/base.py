@@ -21,7 +21,7 @@ class LossConfig:
 @dataclass
 class BaseConfig:
     # --- model
-    input_size: int = 64  # encoder input side
+    input_size: int = 64  # encoder input side (a multiple of 16); slot tokens: (input_size / 4)^2
     z_dim: int = 64
     num_slots: int = 6  # background + K-1 objects
     attn_iter: int = 3
