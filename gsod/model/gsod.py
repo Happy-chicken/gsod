@@ -25,7 +25,7 @@ from gsod.model.slot_attention import SlotAttention
 from gsod.structures.box import Box
 from gsod.structures.frame import SceneFrame, points_to_world, scene_frame, to_world
 from gsod.structures.object import Object
-from gsod.utils.geometry import default_intrinsics
+from gsod.utils.geometry import default_intrinsics, depth_normals, quat_rotate
 from gsod.utils.splatter import splat
 
 # Views the earlier stage's render (the sketch) covers in training: view 0 and the next
@@ -158,7 +158,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of the images
-        (None: the default camera) -> render outputs (B, ...), attention, box half sizes; out of training, boxes."""
+        (None: the default camera) -> render outputs (B, ...), attention, box half sizes; out of training, boxes, depth and normal maps."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -184,4 +184,31 @@ class GSODModel(nn.Module):
         cams = cam2world[:, :views].expand(len(worlds), -1, -1, -1, -1)
         rgb = splat(every, cams, self.image_size, intrinsics[:, :views], self.near)["rgb"]
         out["rgb_aux"] = rgb.transpose(0, 1)
+        if not self.training:
+            out.update(self.geometry(self.merge(to_world(objects, frame), floor), cam2world, intrinsics))
         return out
+
+    @torch.no_grad()
+    def geometry(self, every: dict[str, torch.Tensor], cam2world: torch.Tensor, intrinsics: torch.Tensor) -> dict:
+        """Eval only. Every world Gaussian (B, N, ...) seen from cam2world (B, V, 4, 4) -> "depth"
+        (B, V, 1, H, W), expected along each optical axis; world normal maps (B, V, 3, H, W): "normal",
+        the Gaussians' (each its shortest axis, turned towards the camera), and "depth_normal", the
+        rendered depth's (its finite differences)."""
+        axis = F.one_hot(every["scale"].argmin(-1), 3).to(every["mu"])
+        normal = quat_rotate(F.normalize(every["quat"], dim=-1), axis)  # (B, N, 3)
+        cam2world = cam2world.to(every["mu"])
+        depth, normals = [], []
+        for v in range(cam2world.shape[1]):
+            eye = every["mu"] - cam2world[:, v, None, :3, 3]  # camera -> Gaussian
+            z = (eye * cam2world[:, v, None, :3, 2]).sum(-1, keepdim=True)
+            facing = torch.where((eye * normal).sum(-1, keepdim=True) > 0, -normal, normal)
+            cams = (cam2world[:, v : v + 1], self.image_size, intrinsics[:, v : v + 1], self.near)
+            out = splat(every, *cams, features=torch.cat([facing, z], -1))
+            normals.append(F.normalize(out["features"][:, 0, :3], dim=1))  # 0 where nothing is drawn
+            depth.append(out["features"][:, 0, 3:] / out["alpha"][:, 0].clamp_min(1e-6))
+        depth = torch.stack(depth, 1)
+        return {
+            "depth": depth,
+            "normal": torch.stack(normals, 1),
+            "depth_normal": depth_normals(depth, cam2world, intrinsics.to(depth)),
+        }

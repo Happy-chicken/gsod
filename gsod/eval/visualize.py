@@ -52,6 +52,15 @@ def _gray(hw: np.ndarray) -> np.ndarray:
     return np.repeat(g[..., None], 3, axis=-1)
 
 
+def _depth(depth: np.ndarray) -> np.ndarray:
+    """Depth (1, H, W) -> gray, near bright, scaled between the image's nearest and farthest drawn pixel."""
+    drawn = depth[0] > 0
+    if not drawn.any():
+        return _gray(np.zeros(depth.shape[1:]))
+    near, far = depth[0][drawn].min(), depth[0][drawn].max()
+    return _gray(np.where(drawn, (far - depth[0]) / max(far - near, 1e-6), 0.0))
+
+
 # Box corners: 0-3 bottom, 4-7 top.
 BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
 
@@ -64,8 +73,8 @@ def draw_boxes(
     intrinsics: np.ndarray,
     slots: list[int],
 ) -> np.ndarray:
-    """Image (H, W, 3), world box corners (K-1, 8, 3), anchor_init (K-1, 3), the view's cam2world and K ->
-    the image with slot k's box in its mask colour, anchor_init (ring), anchor (dot)."""
+    """Image (H, W, 3), world box corners (K-1, 8, 3), anchor_init (K-1, 3), the view's cam2world
+    and K -> the image with slot k's box in its mask colour, anchor_init (ring), anchor (dot)."""
     anchor = box[:, :4].mean(1, keepdims=True)  # bottom centre
     points = np.concatenate([box, anchor_init[:, None], anchor], 1)  # (K-1, 10, 3)
     # Project (pinhole, pixel centres at integers).
@@ -117,6 +126,12 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
         images.append((colorize(rec["mask_idx"][v]), "render mask"))
         slots = [(_rgb(rec["slot_rgb"][v, k - 1]), _slot_caption(row)) for k, row in zip(range(1, len(rows) + 1), rows)]
         out = {"images": images, "slots": slots}
+        if rec.get("depth") is not None:  # world normals as colours: (n + 1) / 2, floor (+z) light blue
+            out["geometry"] = [
+                (_depth(rec["depth"][v]), "depth"),
+                (_rgb((rec["normal"][v] + 1) / 2), "Gaussian normals"),
+                (_rgb((rec["depth_normal"][v] + 1) / 2), "depth normals"),
+            ]
         return out
 
     out = {"view0": view(0)}
