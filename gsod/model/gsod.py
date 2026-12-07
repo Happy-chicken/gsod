@@ -29,7 +29,7 @@ from gsod.structures.object import Object, normal_offset
 from gsod.utils.geometry import default_intrinsics
 from gsod.utils.splatter import splat
 
-# Views the earlier stages' renders (the sketch, each surface step) cover in training: view 0 and the next
+# Views the earlier stages' renders (the sketch, the surface) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others). Every view in eval.
 AUX_VIEWS = 2
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -103,7 +103,7 @@ class GSODModel(nn.Module):
         """Stages (scene frame) -> "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices (faces:
         obj_decoder.mesh.faces); "surface_offset" (B, K-1): the points' mean |offset| along their face's
         normal, units of sigma, weighted by opacity."""
-        sketch, surface, points = stages[0], stages[-2], stages[-1]
+        sketch, surface, points = stages
         weight = points.appearance.opacity
         offset = (weight * normal_offset(points, surface).abs()).sum(-1) / weight.sum(-1).clamp_min(1e-6)
         return {
@@ -186,7 +186,7 @@ class GSODModel(nn.Module):
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         presence = (attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)  # (B, K-1)
         stages, box = self.decode_objects(slots, presence, attn[:, 1:], colours, frame, images[:, 0])
-        *earlier, objects = [stage.gaussians() for stage in stages]  # the sketch, each surface step; the points
+        *earlier, objects = [stage.gaussians() for stage in stages]  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
         out.update(attn=attn, presence=presence, **box)  # attn (B, K, s*s); extent, anchor, anchor_init

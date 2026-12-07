@@ -3,7 +3,7 @@
 1. box        RegionHead: anchor = anchor_init + a shift along / across the ray, half sizes (ex, ey, ez);
               x, y: anchor +- (ex, ey), z: [0, 2 ez]. Vertices in box coordinates p, through tanh;
               the sketch starts as the ellipsoid ELLIPSOID_FILL of the box.
-2. stages     SketchLayer (slot) -> SurfaceLayer x SURFACE_STEPS (vertices move) -> PointLayer (Gaussians
+2. stages     SketchLayer (slot) -> SurfaceLayer (vertices move) -> PointLayer (Gaussians
               leave the surface, opacity). Sketch and surface Gaussians sit on the mesh.
 
 Opacity x presence (given: the slot's attention area, gsod.AREA_FULL): the attention decides whether a slot shows.
@@ -31,8 +31,6 @@ MESH_LEVEL = 2
 # Initial box half side (units of R); the initial ellipsoid's share of the box's half sizes.
 BOX_INIT = 0.25
 ELLIPSOID_FILL = 0.75
-# SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge). More did not help.
-SURFACE_STEPS = 1
 # Transformer heads; RegionHead MLP width.
 N_HEADS = 4
 REGION_HIDDEN = 64
@@ -226,7 +224,7 @@ class PointLayer(nn.Module):
 
 
 class ObjectDecoder(nn.Module):
-    """Object slots -> box -> SketchLayer -> SurfaceLayer x SURFACE_STEPS -> PointLayer, scene frame."""
+    """Object slots -> box -> SketchLayer -> SurfaceLayer -> PointLayer, scene frame."""
 
     def __init__(
         self,
@@ -254,7 +252,7 @@ class ObjectDecoder(nn.Module):
         features: torch.Tensor,
     ) -> tuple[list[Object], dict[str, torch.Tensor]]:
         """Slots (B, K, C), presence (B, K), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch,
-        each surface step, points] (B, K, ...); the box {"anchor_init", "anchor", "extent"} (B, K, ...)."""
+        surface, points] (B, K, ...); the box {"anchor_init", "anchor", "extent"} (B, K, ...)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
@@ -274,9 +272,6 @@ class ObjectDecoder(nn.Module):
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch, tokens = self.sketch_layer(slots, self.mesh, state, frame)
-        surfaces = [sketch]
-        for _ in range(SURFACE_STEPS):
-            surface, tokens = self.surface_layer(surfaces[-1], tokens, self.mesh, state, view)
-            surfaces.append(surface)
+        surface, tokens = self.surface_layer(sketch, tokens, self.mesh, state, view)
         points = self.point_layer(surface, tokens, self.mesh, state, view)
-        return [stage.unflatten(state["shape"]) for stage in surfaces + [points]], box
+        return [stage.unflatten(state["shape"]) for stage in (sketch, surface, points)], box
