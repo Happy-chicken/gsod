@@ -39,7 +39,7 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter, pixel_colours
-from gsod.model.layers import mlp, shift_colour
+from gsod.model.layers import TransformerLayer, mlp, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 from gsod.utils.geometry import camera_directions, quat_rotate, sphere_directions
 
@@ -162,25 +162,6 @@ def box_coordinates(mu: torch.Tensor, box: ObjectBox) -> torch.Tensor:
     """Centres (B*K, N, 3) -> their box coordinates before tanh (ObjectHead.position's inverse),
     kept just inside the box."""
     return torch.atanh(box.coordinates(mu).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
-
-
-class TransformerLayer(nn.Module):
-    """Self-attention among a slot's Gaussians (pos, if given, added to its queries and keys:
-    DAB-DETR's positional queries), FFN; pre-norm."""
-
-    def __init__(self, d_model: int, n_heads: int):
-        super().__init__()
-        self.norm_self = nn.LayerNorm(d_model)
-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d_model)
-        self.mlp = mlp(d_model, 2 * d_model, d_model, act=nn.GELU)
-
-    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
-        """x (K, G, d), pos (K, G, d) -> (K, G, d)."""
-        h = self.norm_self(x)
-        qk = h if pos is None else h + pos
-        x = x + self.self_attn(qk, qk, h, need_weights=False)[0]
-        return x + self.mlp(self.norm_mlp(x))
 
 
 class SketchLayer(nn.Module):
