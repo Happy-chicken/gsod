@@ -1,10 +1,9 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
-          aux_parents), each with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * mean opacity of the parents and children,
-          both from late_start of training on
+        + (recon * MSE + ssim * (1 - SSIM)) of each aux render (aux_sketch), the same weight as
+          the final one (DETR's aux losses)
+        + box * mean object box half size + opacity * mean object opacity, both from late_start on
 """
 
 from __future__ import annotations
@@ -68,7 +67,7 @@ class GSODLoss(nn.Module):
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
         if "rgb_aux" in outputs:  # (B, stages, V', 3, H, W)
             target = views[:, : outputs["rgb_aux"].shape[2]].flatten(0, -4)  # the views they cover (first V')
-            for name, render in zip(("aux_sketch", "aux_parents"), outputs["rgb_aux"].unbind(1)):
+            for name, render in zip(("aux_sketch",), outputs["rgb_aux"].unbind(1)):
                 pre = render.flatten(0, -4)
                 terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
                     1.0 - ssim(pre, target)
