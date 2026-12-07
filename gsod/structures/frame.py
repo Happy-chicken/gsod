@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 
 from gsod.utils.geometry import camera_directions, project, yaw_matrix
 
@@ -44,6 +45,14 @@ class SceneFrame(NamedTuple):
         to_frame = yaw_matrix(-yaw).to(o.dtype)
         origin = (to_frame @ (o - centre)[..., None])[..., 0] / scale[..., None]
         return cls(yaw, centre, scale, origin, to_frame @ rot, intrinsics.to(o.dtype))
+
+    def grid_rays(self, side: int, image_size: tuple[int, int]) -> torch.Tensor:
+        """-> unit view-0 rays through the centres of a side x side grid over the image (B, side^2, 3), scene frame."""
+        h, w = image_size
+        idx = torch.arange(side, device=self.rot.device, dtype=self.rot.dtype) + 0.5
+        vv, uu = torch.meshgrid(idx * h / side - 0.5, idx * w / side - 0.5, indexing="ij")
+        rays = camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), self.intrinsics) @ self.rot.mT
+        return F.normalize(rays, dim=-1)
 
     def to_camera(self, points: torch.Tensor) -> torch.Tensor:
         """Scene-frame points (B, N, 3) -> view 0's camera frame (B, N, 3)."""

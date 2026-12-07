@@ -11,8 +11,8 @@
                 sketch: G of them from the slot alone (a SketchLayer: learned
                 queries modulated by the slot, then self-attention, FFN). The
                 parents: a
-                RefineLayer (each Gaussian reads its own slot's pixels in view 0
-                around itself, then self-attention, FFN); the head moves them by
+                RefineLayer (each Gaussian cross-attends to its own slot's view-0
+                tokens, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
 4. Prune      only the KEEP_FRACTION most visible parents (opacity x light from the best of
                 LOOK_DIRECTIONS over the upper hemisphere, through the slot's other Gaussians)
@@ -39,10 +39,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
-from gsod.model.decoders.lifter import PixelLifter, pixel_colours
+from gsod.model.decoders.lifter import PixelLifter
 from gsod.model.layers import TransformerLayer, mlp, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
-from gsod.utils.geometry import camera_directions, quat_rotate, sphere_directions
+from gsod.utils.geometry import quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
@@ -71,15 +71,8 @@ def init_attention_anchor(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
     anchor_init on the floor, colour there (B, K, 3); scene frame."""
-    # Pixel centre of each token (a side x side grid over the image).
-    h, w = image_size
-    side = int(round(attn.shape[-1] ** 0.5))
-    idx = torch.arange(side, device=frame.rot.device, dtype=frame.rot.dtype)
-    u = (idx + 0.5) * w / side - 0.5
-    v = (idx + 0.5) * h / side - 0.5
-    vv, uu = torch.meshgrid(v, u, indexing="ij")
-    # Back-project with the camera: each token's view-0 ray (B, N, 3).
-    rays = camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), frame.intrinsics) @ frame.rot.mT
+    # Each token's view-0 ray (B, N, 3), the tokens a side x side grid over the image.
+    rays = frame.grid_rays(math.isqrt(attn.shape[-1]), image_size)
     # Where each ray meets the floor z = 0 (rays not going down stay at the camera), kept on the floor.
     t = (-frame.origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
     xy = (frame.origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
@@ -87,6 +80,14 @@ def init_attention_anchor(
     # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
     p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
     return p @ points, p @ colours
+
+
+def pixel_colours(mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
+    """Scene-frame points (B, N, 3), view-0 image (B, 3, H, W) -> its colour at each point's
+    view-0 pixel (B, N, 3), bilinear; the border colour outside the image."""
+    h, w = image.shape[-2:]
+    grid = ((frame.pixels(mu.detach()) + 0.5) / image.new_tensor([w, h]) * 2 - 1)[:, :, None]  # (B, N, 1, 2)
+    return F.grid_sample(image, grid, align_corners=False, padding_mode="border")[..., 0].transpose(1, 2)
 
 
 class RegionHead(nn.Module):
