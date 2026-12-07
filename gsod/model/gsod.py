@@ -90,12 +90,11 @@ class GSODModel(nn.Module):
         stage (scene frame, B, K-1, ...), the points last; the box {"extent" (B, K-1, 3, scene frame), "anchor",
         "anchor_init" (B, K-1, 3) world}."""
         stages, box = self.obj_decoder(slots, presence, attn, colours, frame, self.pixel_encoder(image))
-        box = {
-            "extent": box["extent"],
-            "anchor": points_to_world(F.pad(box["anchor"], (0, 1)), frame),  # on the floor
-            "anchor_init": points_to_world(box["anchor_init"], frame),
+        return stages, {
+            "extent": box.extent,
+            "anchor": points_to_world(F.pad(box.anchor, (0, 1)), frame),  # on the floor
+            "anchor_init": points_to_world(box.anchor_init, frame),
         }
-        return stages, box
 
     @staticmethod
     @torch.no_grad()

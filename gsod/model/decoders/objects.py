@@ -21,6 +21,7 @@ from torch import nn
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.layers import TransformerLayer, colour_logit, mlp, zero_last
 from gsod.model.decoders.lifter import PixelLifter
+from gsod.structures.box import Box
 from gsod.structures.frame import SceneFrame, pixel_size
 from gsod.structures.mesh import Mesh
 from gsod.structures.object import LOOK, Appearance, Geometry, Object
@@ -78,26 +79,14 @@ class RegionHead(nn.Module):
         super().__init__()
         self.mlp = zero_last(mlp(z_dim, REGION_HIDDEN, 5))  # shift along, shift across, log (ex, ey, ez)
 
-    def forward(
-        self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
+    def forward(self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor) -> Box:
+        """slots (K, C), anchor_init, ray (K, 3) -> the box (K, ...)."""
         raw = self.mlp(slots)
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
         shift = BOX_INIT * raw[:, :2]
         anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        return anchor, BOX_INIT * torch.exp(raw[:, 2:])
-
-
-def box_position(p: torch.Tensor, state: dict) -> torch.Tensor:
-    """Box coordinates before tanh (B*K, N, 3) -> scene (B*K, N, 3), inside the box."""
-    t = torch.tanh(p)  # position in the box, [-1, 1]^3
-    xy = state["anchor"][:, None] + state["extent"][:, None, :2] * t[..., :2]
-    # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
-    lo = BACKGROUND_THICKNESS
-    hi = (2.0 * state["extent"][:, 2])[:, None, None]
-    return torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
+        return Box(anchor_init, anchor, BOX_INIT * torch.exp(raw[:, 2:]))
 
 
 class ShapeField(nn.Module):
@@ -124,7 +113,7 @@ def unflatten_slots(g: dict, state: dict) -> dict:
 
 def mesh_to_scene(p: torch.Tensor, mesh: Mesh, state: dict, frame: SceneFrame) -> Geometry:
     """Vertices in box coordinates (B*K, V, 3) -> the geometry: them in the scene, their faces' frames."""
-    verts = box_position(p, state)
+    verts = state["box"].position(p, BACKGROUND_THICKNESS)  # above the floor's Gaussians
     centre = verts[:, mesh.faces].mean(2)
     pixel = pixel_size(centre.unflatten(0, state["shape"]).flatten(1, 2), frame).view_as(centre[..., :1])
     return Geometry(p=p, verts=verts, **mesh.frames(verts, pixel))
@@ -183,7 +172,7 @@ class SurfaceLayer(nn.Module):
         }
         surface = prev.unflatten(state["shape"]).gaussians()  # the previous closed surface hides its far side
         read = self.lifter(tokens["vertex"], unflatten_slots(around, state), surface, **view)
-        size = ((spacing + pixel) / state["extent"][:, None]).log()
+        size = ((spacing + pixel) / state["box"].extent[:, None]).log()
         q = self.layer(tokens["vertex"] + read, self.pos_embed(torch.cat([torch.tanh(geo.p.detach()), size], -1)))
 
         p = geo.p.detach()
@@ -212,7 +201,7 @@ class PointLayer(nn.Module):
         surface = prev.unflatten(state["shape"]).gaussians()
         read = self.lifter(tokens["face"], surface, surface, **view)  # the surface's Gaussians, hidden by its far side
         centre = torch.tanh(geo.p.detach()[:, mesh.faces].mean(2))
-        size = (geo.sigma.detach() / state["extent"][:, None]).log()
+        size = (geo.sigma.detach() / state["box"].extent[:, None]).log()
         t = self.layer(tokens["face"] + read, self.pos_embed(torch.cat([centre, size], -1)))
         point, look = self.shape(t), self.look(t)
         offset = self.reach * torch.tanh(point[..., :3])
@@ -250,28 +239,24 @@ class ObjectDecoder(nn.Module):
         colours: torch.Tensor,
         frame: SceneFrame,
         features: torch.Tensor,
-    ) -> tuple[list[Object], dict[str, torch.Tensor]]:
+    ) -> tuple[list[Object], Box]:
         """Slots (B, K, C), presence (B, K), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch,
-        surface, points] (B, K, ...); the box {"anchor_init", "anchor", "extent"} (B, K, ...)."""
+        surface, points], the box (B, K, ...)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, extent = self.region(slots, anchor_init, ray)
         state = {
-            "anchor": anchor,
-            "extent": extent,
+            "box": self.region(slots, anchor_init, ray),
             "colour": colour[:, None],
             "presence": presence.flatten(),
             "shape": (b, n_slots),
         }
-        box["anchor"] = anchor.unflatten(0, (b, n_slots))
-        box["extent"] = extent.unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch, tokens = self.sketch_layer(slots, self.mesh, state, frame)
         surface, tokens = self.surface_layer(sketch, tokens, self.mesh, state, view)
         points = self.point_layer(surface, tokens, self.mesh, state, view)
-        return [stage.unflatten(state["shape"]) for stage in (sketch, surface, points)], box
+        stages = [stage.unflatten(state["shape"]) for stage in (sketch, surface, points)]
+        return stages, state["box"].unflatten(state["shape"])
