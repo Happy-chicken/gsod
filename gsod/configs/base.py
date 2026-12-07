@@ -15,7 +15,7 @@ class LossConfig:
     ssim: float = 0.2  # 1 - SSIM
     late_start: float = 0.3  # box and opacity from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
-    opacity: float = 0.01  # binary entropy of the object opacities (opaque or gone, no haze)
+    opacity: float = 0.01  # mean object opacity, parents and children (only what the views need stays opaque)
 
 
 @dataclass

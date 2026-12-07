@@ -3,7 +3,7 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_parents), each with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * binary entropy of the object opacities,
+        + box * mean object box half size + opacity * mean opacity of the parents and children,
           both from late_start of training on
 """
 
@@ -41,13 +41,11 @@ def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -
     return (num / den).mean()
 
 
-def opacity_entropy(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
-    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean binary entropy of the
-    opacities before presence, slots weighted by presence: low when every Gaussian is opaque or
-    gone, high for a haze of half-transparent ones."""
-    o = (opacity / presence[..., None].clamp_min(1e-6)).clamp(1e-6, 1 - 1e-6)
-    entropy = -(o * o.log() + (1 - o) * (1 - o).log()).mean(-1)  # (B, K-1)
-    return (presence * entropy).sum() / presence.sum().clamp_min(1e-6)
+def opacity_l1(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
+    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean opacity before presence, slots
+    weighted by presence: presses every Gaussian down, so only those the views need stay opaque (3DGS-MCMC)."""
+    o = opacity / presence[..., None].clamp_min(1e-6)
+    return (presence * o.mean(-1)).sum() / presence.sum().clamp_min(1e-6)
 
 
 class GSODLoss(nn.Module):
@@ -80,8 +78,8 @@ class GSODLoss(nn.Module):
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs["extent"].mean()
                 weights["box"] = cfg.box
-            if cfg.opacity > 0:  # opaque or gone: no half-transparent haze
-                terms["opacity"] = opacity_entropy(outputs["opacity"], outputs["presence"])
+            if cfg.opacity > 0:  # useful Gaussians opaque, useless ones (hidden, unseen) transparent
+                terms["opacity"] = opacity_l1(outputs["opacity"], outputs["presence"])
                 weights["opacity"] = cfg.opacity
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}

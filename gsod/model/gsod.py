@@ -165,7 +165,8 @@ class GSODModel(nn.Module):
 
         out = self.render(objects.to_world(frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
-        out["opacity"] = objects.opacity  # (B, K-1, G): the object Gaussians', for the opacity loss
+        # (B, K-1, G_parents + G_children), for the opacity loss: the parents' opacity also drives the split.
+        out["opacity"] = torch.cat([earlier[-1].opacity, objects.opacity], -1)
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
