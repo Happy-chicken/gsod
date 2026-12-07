@@ -89,28 +89,35 @@ def init_attention_anchor(
 
 
 class RegionHead(nn.Module):
-    """Slot -> the box: anchor = anchor_init + shift along / across view 0's
-    ray, half sizes; in units of BOX_INIT, zero at first (a box of half side
-    BOX_INIT at anchor_init)."""
+    """Slots and their attention -> their boxes: anchor = anchor_init + shift along / across view 0's
+    ray, half sizes; in units of BOX_INIT, zero at first (a box of half side BOX_INIT at anchor_init)."""
 
-    def __init__(self, z_dim: int):
+    def __init__(self, z_dim: int, image_size: tuple[int, int]):
         super().__init__()
+        self.image_size = tuple(image_size)
         self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
         with torch.no_grad():
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
 
-    def forward(
-        self, slots: torch.Tensor, anchor_init: torch.Tensor, ray: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """slots (K, C), anchor_init, ray (K, 3) -> anchor on the floor (K, 2), half sizes (K, 3)."""
-        raw = self.mlp(slots)
+    def forward(self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> ObjectBox:
+        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's SceneFrames
+        -> the boxes, slots flattened; scene frame."""
+        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
+        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
+        anchor_init = anchor_init.flatten(0, 1)
+        raw = self.mlp(slots.flatten(0, 1))
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
         shift = BOX_INIT * raw[:, :2]
-        anchor = anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across
-        extent = BOX_INIT * torch.exp(raw[:, 2:])
-        return anchor, extent
+        return ObjectBox(
+            anchor_init=anchor_init,
+            anchor=anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across,
+            extent=BOX_INIT * torch.exp(raw[:, 2:]),
+            colour=colour.flatten(0, 1),
+            presence=(attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
+            shape=tuple(slots.shape[:2]),
+        )
 
 
 class ObjectHead(nn.Module):
@@ -216,11 +223,10 @@ class ObjectDecoder(nn.Module):
         image_size: tuple[int, int],
     ):
         super().__init__()
-        self.image_size = tuple(image_size)
         d = int(hidden_dim)
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
-        self.region = RegionHead(z_dim)
+        self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
@@ -241,20 +247,9 @@ class ObjectDecoder(nn.Module):
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the parents, the children (the final ones)]; the boxes; scene frame."""
-        b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
-        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
-        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
-        anchor, extent = self.region(slots, anchor_init, ray)
-        box = ObjectBox(
-            anchor_init=anchor_init,
-            anchor=anchor,
-            extent=extent,
-            colour=colour,
-            presence=(attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
-            shape=(b, n_slots),
-        )
+        box = self.region(slots, attn, colours, frame)
+        slots = slots.flatten(0, 1)
         view = View0(image=image, features=features, attn=attn.unflatten(2, (side, side)), frame=frame)
 
         q = self.sketch_layer(self.queries, slots)
