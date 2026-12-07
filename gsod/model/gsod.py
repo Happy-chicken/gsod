@@ -78,20 +78,20 @@ class GSODModel(nn.Module):
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
-        -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the pose
+        -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
         {"extent" (B, K-1, 3, box half sizes, scene frame), "anchor", "anchor_init" (B, K-1, 3) world, "presence",
         "surface_offset" (B, K-1), "sketch_mesh", "surface_mesh" (B, K-1, V, 3) world vertices}."""
-        stages, pose = self.obj_decoder(slots, attn, colours, frame, self.pixel_encoder(image))
-        pose = {
-            "extent": pose["extent"],
-            "anchor": points_to_world(F.pad(pose["anchor"], (0, 1)), frame),  # on the floor
-            "anchor_init": points_to_world(pose["anchor_init"], frame),
-            "presence": pose["presence"],
-            "surface_offset": pose["surface_offset"],
-            "sketch_mesh": points_to_world(pose["sketch_mesh"], frame),
-            "surface_mesh": points_to_world(pose["surface_mesh"], frame),
+        stages, box = self.obj_decoder(slots, attn, colours, frame, self.pixel_encoder(image))
+        box = {
+            "extent": box["extent"],
+            "anchor": points_to_world(F.pad(box["anchor"], (0, 1)), frame),  # on the floor
+            "anchor_init": points_to_world(box["anchor_init"], frame),
+            "presence": box["presence"],
+            "surface_offset": box["surface_offset"],
+            "sketch_mesh": points_to_world(box["sketch_mesh"], frame),
+            "surface_mesh": points_to_world(box["surface_mesh"], frame),
         }
-        return stages, pose
+        return stages, box
 
     def decode_background(
         self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
@@ -156,7 +156,7 @@ class GSODModel(nn.Module):
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None) -> dict:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and poses."""
+        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
@@ -165,11 +165,11 @@ class GSODModel(nn.Module):
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        stages, pose = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
+        stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
         *earlier, objects = stages  # the sketch, each surface step; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, **pose)  # attn (B, K, s*s); extent, anchor, anchor_init, presence
+        out.update(attn=attn, **box)  # attn (B, K, s*s); extent, anchor, anchor_init, presence
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         views = AUX_VIEWS if self.training else cam2world.shape[1]
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses: one splat for them all.

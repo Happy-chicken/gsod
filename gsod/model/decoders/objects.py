@@ -30,7 +30,7 @@ from gsod.utils.geometry import camera_directions, quat_mul, quat_rotate
 AREA_FULL = 0.006
 # Icosphere level: 162 vertices, 320 faces (Gaussians).
 MESH_LEVEL = 2
-# Initial ellipsoid half axis (units of R); its share of its box's half sizes.
+# Initial box half side (units of R); the initial ellipsoid's share of the box's half sizes.
 BOX_INIT = 0.25
 ELLIPSOID_FILL = 0.75
 # SurfaceLayer iterations (shared weights; each reads view 0 again and moves up to an edge).
@@ -256,12 +256,12 @@ class ObjectDecoder(nn.Module):
         features: torch.Tensor,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         """Slots (B, K, C), attention (B, K, N), token colours (B, N, 3), view 0 -> [sketch, each surface
-        step, points] Gaussians (B, K, F, ...); pose (anchor_init, anchor, extent, presence, surface_offset, meshes)."""
+        step, points] Gaussians (B, K, F, ...); box (anchor_init, anchor, extent, presence, surface_offset, meshes)."""
         b, n_slots = slots.shape[:2]
         side = math.isqrt(attn.shape[-1])
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1)  # camera -> anchor_init
-        pose = {"anchor_init": anchor_init}
+        box = {"anchor_init": anchor_init}
         slots, anchor_init, ray, colour = (x.flatten(0, 1) for x in (slots, anchor_init, ray, colour))
         anchor, extent = self.region(slots, anchor_init, ray)
         state = {
@@ -271,9 +271,9 @@ class ObjectDecoder(nn.Module):
             "presence": (attn.detach().mean(-1).flatten() / AREA_FULL).clamp(max=1.0),
             "shape": (b, n_slots),
         }
-        pose["anchor"] = anchor.unflatten(0, (b, n_slots))
-        pose["extent"] = extent.unflatten(0, (b, n_slots))
-        pose["presence"] = state["presence"].unflatten(0, (b, n_slots))
+        box["anchor"] = anchor.unflatten(0, (b, n_slots))
+        box["extent"] = extent.unflatten(0, (b, n_slots))
+        box["presence"] = state["presence"].unflatten(0, (b, n_slots))
         view = {"features": features, "attn": attn.unflatten(2, (side, side)), "frame": frame}
 
         sketch, tokens = self.sketch_layer(slots, self.mesh, state, frame)
@@ -286,7 +286,7 @@ class ObjectDecoder(nn.Module):
         with torch.no_grad():
             off, weight = normal.abs(), points.appearance.opacity
             offset = (weight * off).sum(-1) / weight.sum(-1).clamp_min(1e-6)
-            pose["surface_offset"] = offset.unflatten(0, (b, n_slots))
-        pose["sketch_mesh"] = sketch.geometry.verts.detach().unflatten(0, (b, n_slots))
-        pose["surface_mesh"] = surface.geometry.verts.detach().unflatten(0, (b, n_slots))
-        return [unflatten_slots(stage.gaussians(), state) for stage in surfaces + [points]], pose
+            box["surface_offset"] = offset.unflatten(0, (b, n_slots))
+        box["sketch_mesh"] = sketch.geometry.verts.detach().unflatten(0, (b, n_slots))
+        box["surface_mesh"] = surface.geometry.verts.detach().unflatten(0, (b, n_slots))
+        return [unflatten_slots(stage.gaussians(), state) for stage in surfaces + [points]], box
