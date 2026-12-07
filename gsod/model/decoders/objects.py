@@ -11,8 +11,8 @@
                 sketch: G of them from the slot alone (a SketchLayer: learned
                 queries modulated by the slot, then self-attention, FFN). The
                 parents: a
-                RefineLayer (each Gaussian cross-attends to its own slot's view-0
-                tokens, then self-attention, FFN); the head moves them by
+                RefineLayer (each Gaussian reads its own slot's pixels in view 0
+                around itself, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
 4. Relocate   CHILDREN_PER_PARENT x G children shared among the parents by opacity (systematic
                 resampling, as 3DGS-MCMC's relocation): transparent parents (hidden, unseen: the
