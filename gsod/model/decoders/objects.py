@@ -27,8 +27,8 @@ from gsod.structures.mesh import Mesh
 from gsod.structures.object import LOOK, Appearance, Geometry, Object
 from gsod.utils.geometry import camera_directions, quat_mul, quat_rotate
 
-# Icosphere level: 162 vertices, 320 faces (Gaussians).
-MESH_LEVEL = 2
+# Icosphere level: 642 vertices, 1280 faces (Gaussians).
+MESH_LEVEL = 3
 # Initial box half side (units of R); the initial ellipsoid's share of the box's half sizes.
 BOX_INIT = 0.25
 ELLIPSOID_FILL = 0.75
@@ -36,7 +36,7 @@ ELLIPSOID_FILL = 0.75
 N_HEADS = 4
 REGION_HIDDEN = 64
 # Max SurfaceLayer step per axis, units of the vertex's mean edge (box coordinates).
-SURFACE_REACH = 3.0
+SURFACE_REACH = 6.0
 # Max offset of a point-level Gaussian from its face, units of sigma: in-plane (2), normal (1).
 REACH = (2.0, 2.0, 1.0)
 # The identity rotation, wxyz.

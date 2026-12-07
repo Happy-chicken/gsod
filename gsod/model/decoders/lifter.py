@@ -1,7 +1,7 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's U-Net) x its
-slot's ownership x self-visibility (0 behind its own object's surface)."""
+slot's ownership x the Gaussian's self-visibility (0 if its centre is behind its own object's surface)."""
 
 from __future__ import annotations
 
@@ -118,11 +118,12 @@ class PixelLifter(nn.Module):
         points = points.flatten(2, 3).unflatten(0, shape)  # (B, K, G, h*per_head, 3)
         samples = sample_own_pixels(points, attn, features, frame, self.image_size)
         samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 1)
-        # Hidden behind its own object if an occluder is in front by more than its Gaussian's largest scale.
-        near = g["scale"].amax(-1)[:, :, None].expand(-1, -1, points.shape[3]).unflatten(0, shape)
+        # Hidden behind its own object if an occluder is in front of its centre by more than its largest scale;
+        # its points share that (one test per Gaussian, not per point: 20x cheaper).
+        near = g["scale"].amax(-1).unflatten(0, shape)  # (B, K, G)
         hide = {name: occluders[name].detach() for name in ("mu", "scale", "quat")}
-        seen = self_visibility(points.detach().flatten(2, 3), near.flatten(2, 3), hide, frame)  # (B, K, G*h*per_head)
-        seen = (seen > VISIBLE).to(samples.dtype).flatten(0, 1).view(*samples.shape[:-1], 1)
+        seen = self_visibility(g["mu"].unflatten(0, shape), near, hide, frame)  # (B, K, G)
+        seen = (seen > VISIBLE).to(samples.dtype).flatten(0, 1)[:, :, None, None, None]  # (B*K, G, 1, 1, 1)
         x = samples[..., -1:] * seen * samples[..., :-1]
         w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection
         values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)
