@@ -16,13 +16,13 @@ from torch import nn
 
 from gsod.model.layers import logit, positional_encoding, shift_colour
 from gsod.structures import Gaussians, SceneFrame
+from gsod.structures.boxes import FLOOR_THICKNESS
 
 ANCHOR_SIDE = 10
 GAUSSIANS_PER_ANCHOR = 64
 FLOOR_HALF = 3.0  # past view 0's camera
 _SPACING = 2.0 * FLOOR_HALF / ANCHOR_SIDE
 _PE_BANDS = 8
-BACKGROUND_THICKNESS = 0.005
 FLOOR_OPACITY_INIT = 0.95
 # Per Gaussian: offset (2), log size (2), opacity, rgb residual (3), sh1 (9).
 _N_OUT = 17
@@ -81,7 +81,7 @@ class BackgroundDecoder(nn.Module):
         n = n_anchor * GAUSSIANS_PER_ANCHOR
         return Gaussians(
             mu=torch.cat([xy, torch.zeros_like(xy[..., :1])], -1).reshape(b, n, 3),
-            scale=torch.cat([size, torch.full_like(size[..., :1], BACKGROUND_THICKNESS)], -1).reshape(b, n, 3),
+            scale=torch.cat([size, torch.full_like(size[..., :1], FLOOR_THICKNESS)], -1).reshape(b, n, 3),
             quat=xy.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(b, n, -1),
             opacity=torch.sigmoid(raw[..., 4]).reshape(b, n),
             rgb=rgb.reshape(b, n, 3),

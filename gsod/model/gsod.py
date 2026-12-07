@@ -10,7 +10,7 @@ batch of scenes at once.
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
 
-Decoders work in view 0's scene frame (utils/geometry.py). Slot 0 is the
+Decoders work in view 0's scene frame (structures/frame.py). Slot 0 is the
 background.
 """
 
@@ -21,11 +21,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.decoders.objects import box_corners
 from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.structures import Gaussians, SceneFrame
-from gsod.utils.geometry import default_intrinsics, points_to_world, scene_frame, to_world
+from gsod.utils.geometry import default_intrinsics
 from gsod.utils.splatter import splat
 
 # Views the earlier stages' renders (the sketch, the parents) cover in training: view 0 and the next
@@ -86,8 +85,8 @@ class GSODModel(nn.Module):
         stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         return stages, {
             "extent": box.per_scene(box.extent),
-            "box": points_to_world(box.per_scene(box_corners(box.anchor, box.extent)), frame),
-            "anchor_init": points_to_world(box.per_scene(box.anchor_init), frame),
+            "box": frame.points_to_world(box.per_scene(box.corners())),
+            "anchor_init": frame.points_to_world(box.per_scene(box.anchor_init)),
             "presence": box.per_scene(box.presence),
         }
 
@@ -96,7 +95,7 @@ class GSODModel(nn.Module):
     ) -> Gaussians:
         """Background slots (B, C), attention (B, s*s), token colours
         (B, s*s, 3) -> world floor Gaussians (B, M, ...)."""
-        return to_world(self.bg_decoder(bg_slot, attn, colours, frame), frame, rotate=False)
+        return self.bg_decoder(bg_slot, attn, colours, frame).to_world(frame, rotate=False)
 
     @staticmethod
     def merge(objects: Gaussians, floor: Gaussians) -> Gaussians:
@@ -156,7 +155,7 @@ class GSODModel(nn.Module):
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO
-        frame = scene_frame(cam2world[:, 0], intrinsics[:, 0], self.image_size)
+        frame = SceneFrame.from_view0(cam2world[:, 0], intrinsics[:, 0], self.image_size)
         bg_slot, slots, attn = self.slot_attention(tokens)
         small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
@@ -164,12 +163,12 @@ class GSODModel(nn.Module):
         stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
         *earlier, objects = stages  # the sketch, the parents; the children
 
-        out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
+        out = self.render(objects.to_world(frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
         out["opacity"] = objects.opacity  # (B, K-1, G): the object Gaussians', for the opacity loss
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
         # Each earlier stage's render (B, stages, V', 3, H, W), for the aux losses.
-        out["rgb_aux"] = torch.stack([splat(self.merge(to_world(g, frame), floor), *cams)["rgb"] for g in earlier], 1)
+        out["rgb_aux"] = torch.stack([splat(self.merge(g.to_world(frame), floor), *cams)["rgb"] for g in earlier], 1)
         return out

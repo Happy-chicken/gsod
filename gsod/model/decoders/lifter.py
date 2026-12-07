@@ -10,9 +10,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.occlusion import transmittance
 from gsod.structures import Gaussians, SceneFrame, View0
-from gsod.utils.geometry import project, quat_rotate, sphere_directions, view0_pixels
+from gsod.utils.geometry import quat_rotate, sphere_directions
 
 N_POINTS = 4  # learned points per head, besides the centre
 
@@ -21,7 +20,7 @@ def pixel_colours(mu: torch.Tensor, image: torch.Tensor, frame: SceneFrame) -> t
     """Scene-frame points (B, N, 3), view-0 image (B, 3, H, W) -> its colour at each point's
     view-0 pixel (B, N, 3), bilinear; the border colour outside the image."""
     h, w = image.shape[-2:]
-    grid = ((view0_pixels(mu, frame) + 0.5) / image.new_tensor([w, h]) * 2 - 1)[:, :, None]  # (B, N, 1, 2)
+    grid = ((frame.pixels(mu.detach()) + 0.5) / image.new_tensor([w, h]) * 2 - 1)[:, :, None]  # (B, N, 1, 2)
     return F.grid_sample(image, grid, align_corners=False, padding_mode="border")[..., 0].transpose(1, 2)
 
 
@@ -33,9 +32,9 @@ def sample_own_pixels(
     0 outside the image."""
     b, k, g, m = points.shape[:4]
     h, w = image_size
-    size, frame = points.new_tensor([w, h]), view.frame
+    size = points.new_tensor([w, h])
     # Projected with their gradient (to the learned offsets; the Gaussians come in detached).
-    uv = project((points.flatten(1, 3) - frame.origin[:, None]) @ frame.rot, frame.intrinsics)
+    uv = view.frame.pixels(points.flatten(1, 3))
     grid = (uv.unflatten(1, (k * g, m)) + 0.5) / size * 2 - 1  # (B, N, M, 2)
 
     def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
@@ -75,7 +74,7 @@ class PixelLifter(nn.Module):
         h, shape, per_head = self.n_heads, gaussians.mu.shape[:2], N_POINTS + 1
         # Self-occlusion: light from each centre to view 0's camera through the slot's other Gaussians.
         to_camera = F.normalize(view.frame.origin.repeat_interleave(shape[1], 0)[:, None] - g.mu, dim=-1)
-        visible = transmittance(g, to_camera[:, :, None])[..., 0].unflatten(0, shape)  # (B, K, G)
+        visible = g.transmittance(to_camera[:, :, None])[..., 0].unflatten(0, shape)  # (B, K, G)
         local = self.to_offsets(q).unflatten(-1, (h, N_POINTS, 3))
         local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre: (B*K, G, h, per_head, 3)
         quat = g.quat[:, :, None, None].expand(*local.shape[:-1], 4)

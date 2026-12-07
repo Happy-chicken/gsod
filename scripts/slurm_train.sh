@@ -42,7 +42,7 @@ FAIL=0
 for d in $DATASETS; do
     if wait ${PID[$d]}; then
         echo "$d: training done, exporting"
-        python -m gsod.utils.io --dataset $d --checkpoint $BASE/$d --scenes 5 \
+        python -m gsod.eval.export --dataset $d --checkpoint $BASE/$d --scenes 5 \
             >> $BASE/$d/train.log 2>&1 || { echo "$d: export FAILED"; FAIL=1; }
     else
         echo "$d: training FAILED (see $BASE/$d/train.log)"; FAIL=1

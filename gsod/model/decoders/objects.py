@@ -37,12 +37,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
+from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter, pixel_colours
-from gsod.model.decoders.occlusion import transmittance
 from gsod.model.layers import mlp, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
-from gsod.utils.geometry import camera_directions, pixel_size, quat_rotate, sphere_directions
+from gsod.utils.geometry import camera_directions, quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
@@ -87,18 +86,6 @@ def init_attention_anchor(
     # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
     p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
     return p @ points, p @ colours
-
-
-def box_corners(anchor: torch.Tensor, extent: torch.Tensor) -> torch.Tensor:
-    """Anchor on the floor (..., 2), half sizes (..., 3) -> 8 corners (..., 8, 3);
-    0-3 bottom, 4-7 top, both counter-clockwise."""
-    sx = anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
-    sy = anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
-    top = anchor.new_tensor([0.0] * 4 + [1.0] * 4)
-    x = anchor[..., None, 0] + sx * extent[..., None, 0]
-    y = anchor[..., None, 1] + sy * extent[..., None, 1]
-    z = 2.0 * top * extent[..., None, 2]
-    return torch.stack([x, y, z], -1)
 
 
 class RegionHead(nn.Module):
@@ -152,7 +139,7 @@ class ObjectHead(nn.Module):
         mu, p = self.position(raw[..., 0:3], box, prev)
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
         base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else box.colour[:, None]
-        pixel = pixel_size(flat, frame).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
+        pixel = frame.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
         unit = box.extent.mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
 
         gaussians = Gaussians(
@@ -168,23 +155,13 @@ class ObjectHead(nn.Module):
     def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
         p = raw if prev is None else prev + raw
-        t = torch.tanh(p)  # position in the box, [-1, 1]^3
-        xy = box.anchor[:, None] + box.extent[:, None, :2] * t[..., :2]
-        # Height: the box's [0, 2 ez], kept above the floor's Gaussians.
-        lo = BACKGROUND_THICKNESS
-        hi = (2.0 * box.extent[:, 2])[:, None, None]
-        mu = torch.cat([xy, lo + (hi - lo) * 0.5 * (t[..., 2:] + 1.0)], -1)
-        return mu, p
+        return box.point_at(torch.tanh(p)), p
 
 
 def box_coordinates(mu: torch.Tensor, box: ObjectBox) -> torch.Tensor:
     """Centres (B*K, N, 3) -> their box coordinates before tanh (ObjectHead.position's inverse),
     kept just inside the box."""
-    t_xy = (mu[..., :2] - box.anchor[:, None]) / box.extent[:, None, :2]
-    lo = BACKGROUND_THICKNESS
-    hi = (2.0 * box.extent[:, 2])[:, None, None]
-    t_z = 2.0 * (mu[..., 2:] - lo) / (hi - lo) - 1.0
-    return torch.atanh(torch.cat([t_xy, t_z], -1).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
+    return torch.atanh(box.coordinates(mu).clamp(-1.0 + 1e-4, 1.0 - 1e-4))
 
 
 class TransformerLayer(nn.Module):
@@ -313,7 +290,7 @@ class ObjectDecoder(nn.Module):
         (B*K, G', ...): opacity x light from the best look direction, through the slot's other parents."""
         flat = parents.map(lambda v: v.flatten(0, 1))
         dirs = self.looks.expand(*flat.mu.shape[:2], -1, -1)
-        score = flat.opacity.detach() * transmittance(flat.detach(), dirs).amax(-1)  # (B*K, G)
+        score = flat.opacity.detach() * flat.detach().transmittance(dirs).amax(-1)  # (B*K, G)
         keep = score.topk(int(q.shape[1] * KEEP_FRACTION), dim=1).indices
 
         def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, G', ...)

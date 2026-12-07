@@ -7,8 +7,6 @@ import torch
 
 from gsod.structures import Gaussians
 
-# Degree-0 real SH constant (gsplat / 3DGS).
-SH_C0 = 0.28209479177387814
 FAR = 100.0
 EPS2D = 0.3
 
@@ -36,7 +34,7 @@ def splat(
     quat = gaussians.quat.float().contiguous()
     opacity = gaussians.opacity.float().contiguous()
     if features is None:
-        colors, sh_degree = sh_coefficients(gaussians)
+        colors, sh_degree = gaussians.sh_coefficients()
     else:
         colors, sh_degree = features.float().contiguous(), None
 
@@ -72,11 +70,3 @@ def splat(
         return {"features": rendered, "alpha": alpha}
     return {"rgb": rendered[..., :3, :, :], "depth": rendered[..., 3:4, :, :], "alpha": alpha}
 
-
-def sh_coefficients(gaussians: Gaussians) -> tuple[torch.Tensor, int | None]:
-    """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3)."""
-    rgb = gaussians.rgb.float()
-    if gaussians.sh1 is None:
-        return rgb.contiguous(), None
-    dc = (rgb - 0.5) / SH_C0
-    return torch.cat([dc[..., None, :], gaussians.sh1.float()], -2).contiguous(), 1
