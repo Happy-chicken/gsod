@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.encoders import SharedEncoder
+from gsod.model.encoders import DinoEncoder, UNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.structures import Gaussians, SceneFrame
 from gsod.utils.geometry import default_intrinsics
@@ -51,12 +51,12 @@ class GSODModel(nn.Module):
         super().__init__()
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
+        self.input_size = input_size
         self.focal_ratio = tuple(focal_ratio)  # the default camera, for views without their own K
         self.near = near
 
-        # View 0 -> slot attention's tokens and the pixel features the object decoder reads.
-        self.encoder = SharedEncoder(z_dim, input_size)
-        self.token_side = self.encoder.token_side
+        self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
+        self.pixel_encoder = UNetEncoder(z_dim)  # view 0's pixel features, for the object decoder's PixelLifter reads
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
@@ -68,22 +68,21 @@ class GSODModel(nn.Module):
             "SlotAttention": self.slot_attention,
             "ObjDecoder": self.obj_decoder,
             "BgDecoder": self.bg_decoder,
+            "PixelEncoder": self.pixel_encoder,
         }
 
+    def encode(self, images: torch.Tensor) -> torch.Tensor:
+        """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""
+        return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
+
     def decode_objects(
-        self,
-        slots: torch.Tensor,
-        attn: torch.Tensor,
-        colours: torch.Tensor,
-        frame: SceneFrame,
-        image: torch.Tensor,
-        pixels: torch.Tensor,
+        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
     ) -> tuple[list[Gaussians], dict[str, torch.Tensor]]:
-        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0 and its pixel
-        features (B, C, H', W') -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
+        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
+        -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the box
         {"extent" (B, K-1, 3, scene frame), "box" (B, K-1, 8, 3) world corners, "anchor_init"
         (B, K-1, 3) world, "presence" (B, K-1)}."""
-        stages, box = self.obj_decoder(slots, attn, colours, frame, image, pixels)
+        stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         return stages, {
             "extent": box.per_scene(box.extent),
             "box": frame.points_to_world(box.per_scene(box.corners())),
@@ -155,14 +154,13 @@ class GSODModel(nn.Module):
         the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
-        features, pixels = self.encoder(images[:, 0])
-        tokens = features.flatten(2).transpose(1, 2)  # (B, s*s, C)
+        tokens = self.encode(images[:, 0])  # DINO
         frame = SceneFrame.from_view0(cam2world[:, 0], intrinsics[:, 0], self.image_size)
         bg_slot, slots, attn = self.slot_attention(tokens)
-        small = F.interpolate(images[:, 0], size=self.token_side, mode="area")  # (B, 3, s, s)
+        small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0], pixels)
+        stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
         *earlier, objects = stages  # the sketch, the parents; the children
 
         out = self.render(objects.to_world(frame), floor, cam2world, intrinsics)

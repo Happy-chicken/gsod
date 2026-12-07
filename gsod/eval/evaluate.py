@@ -106,7 +106,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     def np_(x):
         return x.detach().float().cpu().numpy()
 
-    side = model.token_side
+    side = model.input_size
     gt = item.get("masks")
     attn = np_(result["attn"])
     count = attn[1:].sum(-1)

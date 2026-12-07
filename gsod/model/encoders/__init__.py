@@ -1,3 +1,4 @@
-from gsod.model.encoders.shared import SharedEncoder
+from gsod.model.encoders.dinov2 import DinoEncoder
+from gsod.model.encoders.unet import UNetEncoder
 
-__all__ = ["SharedEncoder"]
+__all__ = ["DinoEncoder", "UNetEncoder"]
