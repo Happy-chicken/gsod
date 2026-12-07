@@ -14,7 +14,10 @@
                 RefineLayer (each Gaussian reads its own slot's pixels in view 0
                 around itself, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
-4. Split      each parent -> SPLIT children, one parent sigma out along fixed
+4. Prune      only the KEEP_FRACTION most visible parents (opacity x light from the best of
+                LOOK_DIRECTIONS over the upper hemisphere, through the slot's other Gaussians)
+                go on: those inside the object, hidden from every side, and faint ones go.
+5. Split      each kept parent -> SPLIT children, one parent sigma out along fixed
                 directions (q: the parent's + a child embedding); then the
                 children's stage, the same way; colour from view 0's pixels.
 
@@ -36,14 +39,17 @@ from torch import nn
 
 from gsod.model.decoders.background import BACKGROUND_THICKNESS, FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter, pixel_colours
+from gsod.model.decoders.occlusion import transmittance
 from gsod.model.layers import mlp, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 from gsod.utils.geometry import camera_directions, pixel_size, quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Children per parent in the split.
-SPLIT = 4
+# Fraction of parents kept for the split; children per kept parent (4 x the parents in all).
+KEEP_FRACTION, SPLIT = 0.5, 8
+# Directions over the upper hemisphere a parent may be seen from, for the prune.
+LOOK_DIRECTIONS = 8
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -261,6 +267,7 @@ class ObjectDecoder(nn.Module):
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
         self.child_embed = nn.Parameter(torch.randn(SPLIT, d) * 0.1)
         self.register_buffer("dirs", sphere_directions(SPLIT), persistent=False)
+        self.register_buffer("looks", sphere_directions(2 * LOOK_DIRECTIONS)[:LOOK_DIRECTIONS], persistent=False)
         self.child_layer = RefineLayer(z_dim, d, image_size)
         self.child_head = ObjectHead(d, residual=True, pixel_colour=True)
 
@@ -296,16 +303,29 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, frame, image)
         q = self.parent_layer(q, p, sketch, box, view)
         parents, p = self.parent_head(q, box, frame, image, p)
-        q, p, at = self.split(q, parents.map(lambda v: v.flatten(0, 1)), box)
+        q, p, at = self.split(*self.prune(q, parents), box)
         q = self.child_layer(q, p, at, box, view)
         children, _ = self.child_head(q, box, frame, image, p)
         return [sketch, parents, children], box
 
+    def prune(self, q: torch.Tensor, parents: Gaussians) -> tuple[torch.Tensor, Gaussians]:
+        """Parents' q (B*K, G, d), Gaussians (B, K, G, ...) -> those of the G * KEEP_FRACTION most visible,
+        (B*K, G', ...): opacity x light from the best look direction, through the slot's other parents."""
+        flat = parents.map(lambda v: v.flatten(0, 1))
+        dirs = self.looks.expand(*flat.mu.shape[:2], -1, -1)
+        score = flat.opacity.detach() * transmittance(flat.detach(), dirs).amax(-1)  # (B*K, G)
+        keep = score.topk(int(q.shape[1] * KEEP_FRACTION), dim=1).indices
+
+        def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, G', ...)
+            return v.gather(1, keep.view(*keep.shape, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))
+
+        return take(q), flat.map(take)
+
     def split(
         self, q: torch.Tensor, parents: Gaussians, box: ObjectBox
     ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
-        """Parents' q (B*K, G, d), Gaussians (B*K, G, ...) -> the children's q, p (B*K, G*SPLIT, ...)
-        and where they first read (B, K, G*SPLIT, ...): one parent sigma out along the fixed directions;
+        """Kept parents' q (B*K, G', d), Gaussians (B*K, G', ...) -> the children's q, p (B*K, G'*SPLIT, ...)
+        and where they first read (B, K, G'*SPLIT, ...): one parent sigma out along the fixed directions;
         child j of parent g at g*SPLIT + j."""
         q = (q[:, :, None] + self.child_embed).flatten(1, 2)
         parent = parents.map(lambda v: v.repeat_interleave(SPLIT, 1))
@@ -315,7 +335,7 @@ class ObjectDecoder(nn.Module):
         p = box_coordinates(mu, box).detach()
         at = Gaussians(
             mu=self.child_head.position(torch.zeros_like(p), box, p)[0],
-            scale=parent.scale / math.sqrt(SPLIT),  # as their scale unit (box / sqrt(N))
+            scale=parent.scale / math.sqrt(KEEP_FRACTION * SPLIT),  # as their scale unit (box / sqrt(N))
             quat=parent.quat,
             opacity=parent.opacity,
         )
