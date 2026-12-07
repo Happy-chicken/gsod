@@ -26,3 +26,12 @@ class Box:
         xy = self.anchor[:, None] + self.extent[:, None, :2] * t[..., :2]
         hi = 2.0 * self.extent[:, None, 2:]
         return torch.cat([xy, floor + (hi - floor) * 0.5 * (t[..., 2:] + 1.0)], -1)
+
+    def corners(self) -> torch.Tensor:
+        """-> the 8 corners (..., 8, 3): 0-3 bottom, 4-7 top, both counter-clockwise."""
+        sx = self.anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
+        sy = self.anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
+        top = self.anchor.new_tensor([0.0] * 4 + [1.0] * 4)
+        x = self.anchor[..., None, 0] + sx * self.extent[..., None, 0]
+        y = self.anchor[..., None, 1] + sy * self.extent[..., None, 1]
+        return torch.stack([x, y, 2.0 * top * self.extent[..., None, 2]], -1)

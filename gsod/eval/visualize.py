@@ -52,17 +52,22 @@ def _gray(hw: np.ndarray) -> np.ndarray:
     return np.repeat(g[..., None], 3, axis=-1)
 
 
-def draw_anchors(
+# Box corners: 0-3 bottom, 4-7 top.
+BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+
+
+def draw_boxes(
     image: np.ndarray,
-    anchor: np.ndarray,
+    box: np.ndarray,
     anchor_init: np.ndarray,
     cam2world: np.ndarray,
     intrinsics: np.ndarray,
     slots: list[int],
 ) -> np.ndarray:
-    """Image (H, W, 3), world anchor, anchor_init (K-1, 3), the view's cam2world and K -> the image with
-    slot k's anchor_init (ring) and anchor (dot) in its mask colour."""
-    points = np.stack([anchor_init, anchor], 1)  # (K-1, 2, 3)
+    """Image (H, W, 3), world box corners (K-1, 8, 3), anchor_init (K-1, 3), the view's cam2world and K ->
+    the image with slot k's box in its mask colour, anchor_init (ring), anchor (dot)."""
+    anchor = box[:, :4].mean(1, keepdims=True)  # bottom centre
+    points = np.concatenate([box, anchor_init[:, None], anchor], 1)  # (K-1, 10, 3)
     # Project (pinhole, pixel centres at integers).
     world2cam = np.linalg.inv(cam2world)
     cam = points @ world2cam[:3, :3].T + world2cam[:3, 3]
@@ -75,7 +80,9 @@ def draw_anchors(
             continue
         p = [tuple(xy) for xy in uv[k - 1]]
         colour = tuple(int(c) for c in PALETTE[(k - 1) % len(PALETTE)])
-        (x, y), (a, b) = p
+        for i, j in BOX_EDGES:
+            draw.line([p[i], p[j]], fill=colour)
+        (x, y), (a, b) = p[8], p[9]
         draw.ellipse([x - 3, y - 3, x + 3, y + 3], outline=colour)  # anchor_init
         draw.ellipse([a - 2, b - 2, a + 2, b + 2], fill=colour, outline=(255, 255, 255))  # anchor
     return np.asarray(canvas)
@@ -93,10 +100,10 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
 
     def view(v: int) -> dict[str, Tiles]:
         foreground = _rgb(rec["fg_rgb"][v])
-        if "anchor" in rec:  # slots that draw something; ring = anchor_init, dot = anchor
+        if "box" in rec:  # boxes of the slots that draw something; ring = anchor_init, dot = anchor
             shown = [row["slot"] for row in rows if row["role"] != "empty"]
-            foreground = draw_anchors(
-                foreground, rec["anchor"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
+            foreground = draw_boxes(
+                foreground, rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
             )
         images = [
             (_rgb(rec["target"][v]), "input"),

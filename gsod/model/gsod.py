@@ -87,12 +87,12 @@ class GSODModel(nn.Module):
         image: torch.Tensor,
     ) -> tuple[list[Object], dict[str, torch.Tensor]]:
         """slots, presence (B, K-1), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0 -> each
-        stage (scene frame, B, K-1, ...), the points last; the box {"extent" (B, K-1, 3, scene frame), "anchor",
-        "anchor_init" (B, K-1, 3) world}."""
+        stage (scene frame, B, K-1, ...), the points last; the box {"extent" (B, K-1, 3, scene frame), "box"
+        (B, K-1, 8, 3) world corners, "anchor_init" (B, K-1, 3) world}."""
         stages, box = self.obj_decoder(slots, presence, attn, colours, frame, self.pixel_encoder(image))
         return stages, {
             "extent": box.extent,
-            "anchor": points_to_world(F.pad(box.anchor, (0, 1)), frame),  # on the floor
+            "box": points_to_world(box.corners(), frame),
             "anchor_init": points_to_world(box.anchor_init, frame),
         }
 
@@ -188,7 +188,7 @@ class GSODModel(nn.Module):
         *earlier, objects = [stage.gaussians() for stage in stages]  # the sketch, the surface; the points
 
         out = self.render(to_world(objects, frame), floor, cam2world, intrinsics)
-        out.update(attn=attn, presence=presence, **box)  # attn (B, K, s*s); extent, anchor, anchor_init
+        out.update(attn=attn, presence=presence, **box)  # attn (B, K, s*s); extent, box, anchor_init
         out["opacity"] = objects["opacity"]  # (B, K-1, G): the object Gaussians', for the opacity loss
         if not self.training:
             out.update(self.describe(stages, frame))
