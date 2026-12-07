@@ -1,10 +1,12 @@
-"""Find the op whose backward first goes non-finite, on a checkpoint that already NaNs (anomaly detection):
+"""Find where a checkpoint that NaNs first goes non-finite: the forward's first module with finite inputs and a
+non-finite output, the raw head outputs and Gaussian ranges, then the backward (anomaly detection):
     python -m gsod.eval.nan_probe --dataset room_diverse --checkpoint checkpoints/<run> --suffix epoch_10
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import traceback
 from pathlib import Path
 
@@ -19,25 +21,37 @@ from gsod.model.losses import GSODLoss
 PROGRESS = 0.1  # splatter and late losses still off, as when the NaNs started
 
 
-def gaussian_stats(name: str, g, cam2world: torch.Tensor) -> str:
-    """World Gaussians (B, ..., 3) -> their scale range, view-0 camera z range, opacity range."""
-    mu = g.mu.flatten(1, -2)
-    z = ((mu - cam2world[:, None, :3, 3]) * cam2world[:, None, :3, 2]).sum(-1)
-    s, o = g.scale.flatten(), g.opacity.flatten()
-    return (
-        f"{name}: scale [{s.min():.3g}, {s.max():.3g}], view-0 z [{z.min():.3g}, {z.max():.3g}], "
-        f"opacity [{o.min():.3g}, {o.max():.3g}], finite {bool(torch.isfinite(mu).all() and torch.isfinite(s).all())}"
-    )
+def tensors(x) -> list[torch.Tensor]:
+    """Every tensor in x (tensors, tuples, lists, dicts, dataclasses)."""
+    if isinstance(x, torch.Tensor):
+        return [x]
+    if isinstance(x, (tuple, list)):
+        return [t for v in x for t in tensors(v)]
+    if isinstance(x, dict):
+        return [t for v in x.values() for t in tensors(v)]
+    if dataclasses.is_dataclass(x):
+        return [t for f in dataclasses.fields(x) for t in tensors(getattr(x, f.name))]
+    return []
+
+
+def finite(x) -> bool:
+    return all(bool(torch.isfinite(t).all()) for t in tensors(x) if t.is_floating_point())
+
+
+def span(name: str, t: torch.Tensor) -> str:
+    """name [min, max] over the finite values, and how many are not finite."""
+    ok = t[torch.isfinite(t)]
+    rng = f"[{ok.min():.3g}, {ok.max():.3g}]" if ok.numel() else "[-]"
+    return f"{name} {rng} non-finite {int((~torch.isfinite(t)).sum())}/{t.numel()}"
 
 
 def main() -> None:
-    """A few training-like steps with anomaly detection; the first non-finite backward's op and traceback."""
+    """One batch: forward with hooks (where non-finite values start), then backward with anomaly detection."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--dataset", choices=list(DATASETS), required=True)
     parser.add_argument("--checkpoint", required=True, help="run directory")
     parser.add_argument("--suffix", default="epoch_10")
     parser.add_argument("--data", default=None, help="dataset root")
-    parser.add_argument("--batches", type=int, default=20)
     args = parser.parse_args()
 
     device = torch.device("cuda")
@@ -45,35 +59,50 @@ def main() -> None:
     model = load_model(cfg, args.checkpoint, args.suffix, device).train()
     model.anneal(PROGRESS)
     model.slot_attention.anneal(10**9)  # no slot noise
-    criterion = GSODLoss(cfg.loss)
+    for name, net in model.networks().items():
+        print(f"params {name}: finite {finite(list(net.parameters()))}")
+
+    origins, raws, stages = [], {}, {}
+
+    def hook(name):
+        def check(module, inputs, output):
+            if finite(inputs) and not finite(output):
+                origins.append(f"{name} ({type(module).__name__})")
+
+        return check
+
+    for name, module in model.named_modules():
+        if name:
+            module.register_forward_hook(hook(name))
+    dec = model.obj_decoder
+    for name, mlp in (("sketch", dec.sketch_head.mlp), ("refine", dec.refine_head.mlp), ("region", dec.region.mlp)):
+        mlp.register_forward_hook(lambda m, i, o, name=name: raws.__setitem__(name, o.detach()))
+    dec.register_forward_hook(lambda m, i, o: stages.update(sketch=o[0][0], refined=o[0][1], box=o[1]))
+
     dataset = make_dataset(cfg, args.data or cfg.data_root, "train")
-    loader = DataLoader(dataset, batch_size=cfg.batch_scenes, shuffle=True)
+    item = next(iter(DataLoader(dataset, batch_size=cfg.batch_scenes, shuffle=True)))
+    images, cams, ks = (item[k].to(device) for k in ("images", "cam2world", "intrinsics"))
+    outputs = model(images, cams, ks)
 
-    caught = {}
-    render = model.render
+    print("modules with finite inputs and a non-finite output, in call order (inner first):")
+    for origin in origins[:10]:
+        print("  ", origin)
+    print(span("sketch head raw xyz", raws["sketch"][..., 0:3]), "|", span("log scale", raws["sketch"][..., 3:6]))
+    print(span("refine head raw xyz", raws["refine"][..., 0:3]), "|", span("log scale", raws["refine"][..., 3:6]))
+    print(span("region raw (shift 2, log extent 3)", raws["region"]))
+    print(span("box extent", stages["box"].extent))
+    for name in ("sketch", "refined"):
+        g = stages[name]
+        print(f"{name}: {span('scale', g.scale)} | {span('mu', g.mu)} | {span('opacity', g.opacity)}")
 
-    def catch(objects, background, cam2world, intrinsics, *rest):
-        caught.update(objects=objects, cam2world=cam2world)
-        return render(objects, background, cam2world, intrinsics, *rest)
-
-    model.render = catch
-    for i, item in enumerate(loader):
-        if i == args.batches:
-            print(f"no non-finite gradient in {args.batches} batches")
-            break
-        images, cams, ks = (item[k].to(device) for k in ("images", "cam2world", "intrinsics"))
-        model.zero_grad(set_to_none=True)
-        try:
-            with torch.autograd.detect_anomaly(check_nan=True):
-                loss = criterion(model(images, cams, ks), images, PROGRESS)[0]
-                loss.backward()
-        except RuntimeError:
-            print(f"batch {i}: non-finite backward")
-            print(gaussian_stats("refined", caught["objects"], caught["cam2world"][:, 0]))
-            traceback.print_exc()  # the anomaly warning above it names the op's forward
-            break
-        stats = gaussian_stats("refined", caught["objects"], cams[:, 0])
-        print(f"batch {i}: loss {float(loss):.4f}, grads finite; {stats}")
+    loss = GSODLoss(cfg.loss)(outputs, images, PROGRESS)[0]
+    print(f"loss {float(loss):.4f}")
+    try:
+        with torch.autograd.detect_anomaly(check_nan=True):
+            loss.backward()
+        print("backward finite")
+    except RuntimeError:
+        traceback.print_exc()
 
 
 if __name__ == "__main__":
