@@ -31,7 +31,7 @@ class BaseConfig:
 
     # --- optimisation (ramps as fractions of training)
     epochs: int = 100
-    batch_scenes: int = 2  # scenes per step
+    batch_scenes: int = 4  # scenes per step
     lr: float = 3e-4  # warm-up, then cosine to lr_final * lr
     lr_warmup: float = 0.06
     lr_final: float = 0.02
