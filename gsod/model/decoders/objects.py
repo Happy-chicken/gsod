@@ -19,8 +19,8 @@
                 cell, kept in its cell, about a cell wide, faint at first (GRID_OPACITY). Every place
                 in the box has a Gaussian, so the views can grow shape anywhere.
 
-As SlotLifter: colour from the slot alone (a ColourField of the slot and the box coordinates; view 0's
-pixels only shape where Gaussians are and how opaque).
+Colour: the slot's colour + a residual from the Gaussian's feature; no pixel copied (view 0's pixels reach
+it only through what the feature read).
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -40,7 +40,7 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import FFN_RATIO, ColourField, TransformerLayer, logit, mlp, positional_encoding
+from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -113,28 +113,28 @@ class RegionHead(nn.Module):
 
 
 class ObjectHead(nn.Module):
-    """Gaussian feature -> one Gaussian's shape (where, how big, how opaque); its colour from the ColourField."""
+    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied)."""
 
     def __init__(self, d_model: int, residual: bool = False, opacity: float = 0.5):
         """residual: the position starts where the previous stage left it; opacity: at first."""
         super().__init__()
-        self.mlp = mlp(d_model, d_model, 11)
+        self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
             out = self.mlp[-1]
             if residual:
                 out.weight[:3].zero_()
             out.weight[3:].mul_(0.1)
+            out.weight[14:].zero_()  # view-independent at first
             out.bias.zero_()
             out.bias[6] = 1.0  # identity quaternion (wxyz)
             out.bias[10] = logit(opacity)
 
     def forward(
-        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, colour: ColourField, slots: torch.Tensor, prev=None
+        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None
     ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B*K, G, d), the colour field and slots (B*K, C), prev (see position) -> Gaussians (B, K, G, ...), p."""
+        """feat (B*K, G, d), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
-        mu, p, t = self.position(raw[..., 0:3], box, prev)
-        rgb, sh1 = colour(slots, t, box.colour)  # the slot's colour + a residual
+        mu, p = self.position(raw[..., 0:3], box, prev)
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
         pixel = frame.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
 
@@ -143,16 +143,15 @@ class ObjectHead(nn.Module):
             scale=pixel + self.unit(box, mu.shape[1]) * torch.exp(raw[..., 3:6]),
             quat=F.normalize(raw[..., 6:10], dim=-1),
             opacity=torch.sigmoid(raw[..., 10]) * box.presence[:, None],
-            rgb=rgb,
-            sh1=sh1,
+            rgb=shift_colour(box.colour[:, None], raw[..., 11:14]),  # the slot's colour + a residual
+            sh1=raw[..., 14:23].unflatten(-1, (3, 3)),
         )
         return gaussians.map(box.per_scene), p
 
     def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None):
-        """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them, box coordinates."""
+        """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
         p = raw if prev is None else prev + raw
-        t = torch.tanh(p)
-        return box.point_at(t), p, t
+        return box.point_at(torch.tanh(p)), p
 
     def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
         """-> the scale unit (B*K, 1, 1): G Gaussians tile the box."""
@@ -173,9 +172,9 @@ class GridHead(ObjectHead):
         super().__init__(d_model, residual=True, opacity=GRID_OPACITY)
 
     def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
-        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates (twice)."""
+        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
         t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
-        return box.point_at(t), t, t
+        return box.point_at(t), t
 
     def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
         """-> half a cell along each axis (B*K, 1, 3)."""
@@ -278,7 +277,6 @@ class ObjectDecoder(nn.Module):
         self.d = d
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
         self.region = RegionHead(z_dim, image_size)
-        self.colour = ColourField(z_dim, d)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
@@ -305,13 +303,13 @@ class ObjectDecoder(nn.Module):
         view = View0(image=image, features=features, attn=attn.unflatten(2, (side, side)), frame=frame)
 
         q = self.sketch_layer(self.queries, slots)
-        sketch, p = self.sketch_head(q, box, frame, self.colour, slots)
+        sketch, p = self.sketch_head(q, box, frame)
         q = self.refine_layer(q, p, sketch, box, view)
-        refine, p_refine = self.refine_head(q, box, frame, self.colour, slots, p)
+        refine, p_refine = self.refine_head(q, box, frame, p)
         cells = self.grid_cells(box)
         q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[:, None]
         q_grid = self.grid_layer(q_grid, self.grid, cells, box, view, q, torch.tanh(p_refine), refine)
-        grid, _ = self.grid_head(q_grid, box, frame, self.colour, slots, self.grid)
+        grid, _ = self.grid_head(q_grid, box, frame, self.grid)
         return [sketch, refine, grid], box
 
     def grid_cells(self, box: ObjectBox) -> Gaussians:
