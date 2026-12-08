@@ -19,8 +19,7 @@
                 parents (hidden, unseen: the opacity loss) get none. A parent's r-th child:
                 ceil(r / CHILD_DIRECTIONS) parent sigmas out along a fixed direction, in box
                 coordinates before tanh (r = 0 on the parent); q: the parent's + a rank embedding.
-                Then the children's stage, point by point (a ChildLayer: the read, then an FFN; no
-                attention between them, so there can be many); colour from view 0's pixels.
+                Then the children's stage, the same way; colour from view 0's pixels.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
@@ -40,7 +39,7 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import FFN_RATIO, TransformerLayer, mlp, shift_colour
+from gsod.model.layers import TransformerLayer, mlp, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 from gsod.utils.geometry import quat_rotate, sphere_directions
 
@@ -208,26 +207,6 @@ class RefineLayer(nn.Module):
         return self.layer(q, self.pos_embed(torch.cat([torch.tanh(p), size], -1).detach()))
 
 
-class ChildLayer(nn.Module):
-    """RefineLayer point by point: q + what each child reads of its own slot in view 0 (PixelLifter), then an
-    FFN on it and where the child is (box coordinates, size against the box); no attention between children."""
-
-    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
-        super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
-        self.norm = nn.LayerNorm(d)
-        self.ffn = mlp(d, FFN_RATIO * d, d, act=nn.GELU)
-
-    def forward(
-        self, q: torch.Tensor, p: torch.Tensor, gaussians: Gaussians, box: ObjectBox, view: View0
-    ) -> torch.Tensor:
-        """As RefineLayer.forward: q (B*K, M, d), p (B*K, M, 3), the Gaussians (B, K, M, ...) -> q (B*K, M, d)."""
-        q = q + self.lifter(q, gaussians, view)
-        size = (gaussians.scale.flatten(0, 1) / box.extent[:, None]).log()
-        return q + self.ffn(self.norm(q) + self.pos_embed(torch.cat([torch.tanh(p), size], -1).detach()))
-
-
 class ObjectDecoder(nn.Module):
     """Object slots -> Gaussians, scene frame."""
 
@@ -247,7 +226,7 @@ class ObjectDecoder(nn.Module):
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
         self.child_embed = nn.Parameter(torch.randn(CHILD_DIRECTIONS, d) * 0.1)
         self.register_buffer("dirs", sphere_directions(CHILD_DIRECTIONS), persistent=False)
-        self.child_layer = ChildLayer(z_dim, d, image_size)
+        self.child_layer = RefineLayer(z_dim, d, image_size)
         self.child_head = ObjectHead(d, residual=True, pixel_colour=True)
 
     def forward(
