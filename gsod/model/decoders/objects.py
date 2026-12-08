@@ -40,13 +40,11 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
+from gsod.model.layers import FFN_RATIO, ColourField, TransformerLayer, logit, mlp, positional_encoding
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# ColourField: hidden layers (SlotLifter's colour MLP's), frequency bands of the box coordinates.
-COLOUR_LAYERS, COLOUR_PE_BANDS = 4, 6
 # Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
 # GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
 GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
@@ -114,28 +112,6 @@ class RegionHead(nn.Module):
         )
 
 
-class ColourField(nn.Module):
-    """Slots (B*K, C), box coordinates (B*K, G, 3) -> colour (the slot's + a residual) and SH1 (B*K, G, ...):
-    from the slot and where the Gaussian is alone, not from view 0's pixels (SlotLifter's colour MLP)."""
-
-    def __init__(self, z_dim: int, d: int):
-        super().__init__()
-        layers, d_in = [], z_dim + 3 + 6 * COLOUR_PE_BANDS
-        for _ in range(COLOUR_LAYERS):
-            layers += [nn.Linear(d_in, d), nn.ReLU(True)]
-            d_in = d
-        self.net = nn.Sequential(*layers, nn.Linear(d, 12))  # colour residual (3), SH1 (9)
-        with torch.no_grad():
-            self.net[-1].weight.mul_(0.1)
-            self.net[-1].weight[3:].zero_()  # view-independent at first
-            self.net[-1].bias.zero_()
-
-    def forward(self, slots: torch.Tensor, t: torch.Tensor, box: ObjectBox) -> tuple[torch.Tensor, torch.Tensor]:
-        pe = positional_encoding(t.detach().flatten(0, 1), COLOUR_PE_BANDS).unflatten(0, t.shape[:2])
-        raw = self.net(torch.cat([slots[:, None].expand(-1, t.shape[1], -1), pe], -1))
-        return shift_colour(box.colour[:, None], raw[..., :3]), raw[..., 3:].unflatten(-1, (3, 3))
-
-
 class ObjectHead(nn.Module):
     """Gaussian feature -> one Gaussian's shape (where, how big, how opaque); its colour from the ColourField."""
 
@@ -158,7 +134,7 @@ class ObjectHead(nn.Module):
         """feat (B*K, G, d), the colour field and slots (B*K, C), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
         mu, p, t = self.position(raw[..., 0:3], box, prev)
-        rgb, sh1 = colour(slots, t, box)
+        rgb, sh1 = colour(slots, t, box.colour)  # the slot's colour + a residual
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
         pixel = frame.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
 
