@@ -3,8 +3,8 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_refine), each with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * mean opacity of the refine and the grid,
-          both from late_start of training on
+        + box * mean object box half size + opacity * mean opacity of the refine and the grid
+        + entropy * their mean binary opacity entropy, all three from late_start of training on
 """
 
 from __future__ import annotations
@@ -48,6 +48,14 @@ def opacity_l1(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
     return (presence * o.mean(-1)).sum() / presence.sum().clamp_min(1e-6)
 
 
+def opacity_entropy(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
+    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean binary entropy of the opacities before
+    presence, slots weighted by presence: low when each Gaussian is opaque or gone, high for half-transparent ones."""
+    o = (opacity / presence[..., None].clamp_min(1e-6)).clamp(1e-6, 1 - 1e-6)
+    entropy = -(o * o.log() + (1 - o) * (1 - o).log()).mean(-1)  # (B, K-1)
+    return (presence * entropy).sum() / presence.sum().clamp_min(1e-6)
+
+
 class GSODLoss(nn.Module):
     def __init__(self, cfg: LossConfig):
         super().__init__()
@@ -81,6 +89,9 @@ class GSODLoss(nn.Module):
             if cfg.opacity > 0:  # useful Gaussians opaque, useless ones (hidden, unseen) transparent
                 terms["opacity"] = opacity_l1(outputs["opacity"], outputs["presence"])
                 weights["opacity"] = cfg.opacity
+            if cfg.entropy > 0:  # opaque or gone: thin parts solid, not a faint haze the masks miss
+                terms["entropy"] = opacity_entropy(outputs["opacity"], outputs["presence"])
+                weights["entropy"] = cfg.entropy
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
