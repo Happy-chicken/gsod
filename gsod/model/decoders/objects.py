@@ -14,8 +14,8 @@
                 around itself, with its slot's ownership as an input, not a gate; then self-attention,
                 FFN); the head moves them by a residual on the box coordinates before tanh.
 4. Fill       FILL_N new Gaussians where the refine is missing: of a FILL_SIDE^3 grid of candidates
-                in the box, those with the largest ownership (their view-0 pixel) x (1 - refine
-                coverage), no gradient. q from the point (position, depth against its slot's refine
+                in the box, FILL_N at random among those the refine does not cover (coverage below
+                COVERED), no gradient. q from the point (position, depth against its slot's refine
                 surface in view 0) and the slot; a FillLayer (reads view 0, cross-attends to the
                 slot's refine Gaussians, FFN); a FillHead: within FILL_JITTER spacings of the point,
                 faint at first. The final Gaussians: the refine's and the fill's together.
@@ -59,6 +59,8 @@ REGION_HIDDEN = 64
 # opacity at first; frequency bands of its position encoding; near plane of the refine surface render.
 FILL_SIDE, FILL_N, FILL_JITTER, FILL_OPACITY, FILL_PE_BANDS = 12, 128, 1.0, 0.05, 4
 SURFACE_NEAR = 1e-3
+# Refine coverage at which a candidate counts as taken; eval's fixed candidate order: index x this, mod 1.
+COVERED, GOLDEN = 0.9, (math.sqrt(5.0) - 1.0) / 2.0
 
 
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
@@ -333,7 +335,7 @@ class ObjectDecoder(nn.Module):
         q = self.refine_layer(q, p, sketch, box, view)
         refine, p = self.refine_head(q, box, frame, p)
 
-        t = self.choose_fill(refine, box, view)
+        t = self.choose_fill(refine, box)
         at = self.fill_points(t, box)
         alpha, depth = view0_sample(self.surface_maps(refine, frame), at.mu, frame, self.image_size).unbind(-1)
         z = frame.to_camera(at.mu.flatten(1, 2))[..., 2].reshape(alpha.shape)
@@ -344,15 +346,18 @@ class ObjectDecoder(nn.Module):
         fill, _ = self.fill_head(q_fill, box, frame, t)
         return [sketch, refine, Gaussians.cat([refine, fill], 2)], box
 
-    def choose_fill(self, refine: Gaussians, box: ObjectBox, view: View0) -> torch.Tensor:
-        """Refine Gaussians (B, K, G, ...) -> box coordinates (B*K, FILL_N, 3) of the candidates with the largest
-        ownership (their view-0 pixel) x (1 - refine coverage); no gradient."""
+    def choose_fill(self, refine: Gaussians, box: ObjectBox) -> torch.Tensor:
+        """Refine Gaussians (B, K, G, ...) -> box coordinates (B*K, FILL_N, 3) of FILL_N candidates the refine
+        does not cover, at random in training, in a fixed spread-out order in eval (covered ones only if
+        too few are free); no gradient."""
         with torch.no_grad():
             t = self.candidates.expand(box.extent.shape[0], -1, -1)
-            points = box.point_at(t)
-            free = 1 - coverage(points, refine.map(lambda v: v.flatten(0, 1)), box.presence)
-            own = view0_sample(view.attn.flatten(0, 1)[:, None], box.per_scene(points), view.frame, self.image_size)
-            index = (own[..., 0] * free).topk(FILL_N, dim=-1).indices
+            covered = coverage(box.point_at(t), refine.map(lambda v: v.flatten(0, 1)), box.presence) >= COVERED
+            if self.training:
+                keys = torch.rand(covered.shape, device=t.device)
+            else:
+                keys = (torch.arange(t.shape[1], device=t.device) * GOLDEN).frac().expand(covered.shape)
+            index = (keys - covered.to(keys.dtype)).topk(FILL_N, dim=-1).indices  # free ones first
             return t.gather(1, index[..., None].expand(-1, -1, 3))
 
     def fill_points(self, t: torch.Tensor, box: ObjectBox) -> Gaussians:
