@@ -1,4 +1,4 @@
-"""The image encoder, for slot attention and the lifter: SlotLifter's ResUNet (ResNet34 to layer3, two up-steps)."""
+"""Pixel encoder for the lifter: SlotLifter's (IBRNet's) ResUNet, ResNet34 cut after layer3, two up-steps."""
 
 from __future__ import annotations
 

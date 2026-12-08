@@ -21,7 +21,7 @@ class LossConfig:
 @dataclass
 class BaseConfig:
     # --- model
-    input_size: int = 64  # slot attention's token grid side (the encoder's features resized)
+    input_size: int = 64  # encoder input side
     z_dim: int = 64
     num_slots: int = 6  # background + K-1 objects
     attn_iter: int = 3
