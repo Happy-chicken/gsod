@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
-from gsod.model.encoders import DinoEncoder, UNetEncoder
+from gsod.model.encoders import DinoEncoder, ResUNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.structures import Gaussians, SceneFrame
 from gsod.utils.geometry import default_intrinsics
@@ -56,7 +56,7 @@ class GSODModel(nn.Module):
         self.near = near
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
-        self.pixel_encoder = UNetEncoder(z_dim)  # view 0's pixel features, for the object decoder's PixelLifter reads
+        self.pixel_encoder = ResUNetEncoder(z_dim)  # view 0's pixel features (H/4), for the PixelLifter reads
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim, image_size)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
