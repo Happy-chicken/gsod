@@ -25,7 +25,7 @@ class BaseConfig:
     z_dim: int = 64
     num_slots: int = 6  # background + K-1 objects
     attn_iter: int = 3
-    gaussians_per_slot: int = 128  # parents; 4x as many children, shared by the live ones
+    gaussians_per_slot: int = 128  # parents; 16x as many children, shared by the live ones
     decoder_hidden_dim: int = 128
     near: float = 0.1
 
