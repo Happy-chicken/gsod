@@ -3,7 +3,7 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_parents), each with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * mean opacity of the parents and the grid,
+        + box * mean object box half size + opacity * mean opacity of the parents and children,
           both from late_start of training on
 """
 
