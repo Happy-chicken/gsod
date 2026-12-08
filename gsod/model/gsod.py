@@ -121,6 +121,11 @@ class GSODModel(nn.Module):
         cams = (cam2world, self.image_size, intrinsics, self.near)
         out = splat(every, *cams)
         image = out["rgb"]
+        result = {}
+        if self.training:  # each pixel's object weight (B, V, H, W), with gradient, for the pixel entropy
+            ones, zeros = every.mu.new_ones(b, n_obj * n_gauss, 1), every.mu.new_zeros(b, floor.mu.shape[1], 1)
+            is_object = torch.cat([ones, zeros], 1)  # objects first, as merge puts them
+            result["object_alpha"] = splat(every, *cams, features=is_object)["features"][:, :, 0]
 
         # Decomposition from the same blending (no gradient): per-slot weights
         # (0 = floor and uncovered) and per-object colour contributions.
@@ -140,7 +145,7 @@ class GSODModel(nn.Module):
             slot_rgb = parts[:, :, n_obj + 1 :].unflatten(2, (n_obj, 3))
             bg_rgb = splat(floor.detach(), *cams)["rgb"]
 
-        return {
+        return result | {
             "rgb": image,  # (B, V, 3, H, W)
             "fg_rgb": slot_rgb.sum(2),
             "slot_rgb": slot_rgb,  # (B, V, K-1, 3, H, W)

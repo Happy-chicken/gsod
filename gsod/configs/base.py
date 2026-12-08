@@ -16,7 +16,7 @@ class LossConfig:
     late_start: float = 0.3  # box, opacity and entropy from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity, refine and grid (only what the views need stays opaque)
-    entropy: float = 0.01  # their binary entropy (each opaque or gone, no half-transparent haze)
+    entropy: float = 0.01  # binary entropy of each pixel's object weight (all object or all background)
 
 
 @dataclass
