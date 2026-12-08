@@ -4,8 +4,8 @@ batch of scenes at once.
     encode / slot attention   view 0 -> background slot + K-1 object slots
     decode_objects            object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
-                              (slot alone), the parents (reading view 0), the children
-                              (16x the parents, shared by the live ones)
+                              (slot alone), the parents (reading view 0), the grid
+                              (a Gaussian per cell of a grid tiling the box)
     decode_background         background slot -> flat Gaussians on the floor
     render                    all Gaussians blended together; masks from the
                               same blending; the earlier stages rendered for the aux losses
@@ -47,7 +47,7 @@ class GSODModel(nn.Module):
         near: float,
     ):
         """num_slots: K, the background slot included; gaussians_per_slot: parents per slot
-        (CHILDREN_PER_PARENT = 16 times as many Gaussians in the end)."""
+        (GRID_SIDE^3 grid Gaussians per slot in the end)."""
         super().__init__()
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
@@ -161,11 +161,11 @@ class GSODModel(nn.Module):
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
-        *earlier, objects = stages  # the sketch, the parents; the children
+        *earlier, objects = stages  # the sketch, the parents; the grid
 
         out = self.render(objects.to_world(frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
-        # (B, K-1, G_parents + G_children), for the opacity loss: the parents' opacity also drives the split.
+        # (B, K-1, G_parents + G_grid), for the opacity loss.
         out["opacity"] = torch.cat([earlier[-1].opacity, objects.opacity], -1)
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:

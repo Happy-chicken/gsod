@@ -15,7 +15,7 @@ class LossConfig:
     ssim: float = 0.2  # 1 - SSIM
     late_start: float = 0.3  # box and opacity from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
-    opacity: float = 0.01  # mean object opacity, parents and children (only what the views need stays opaque)
+    opacity: float = 0.01  # mean object opacity, parents and grid (only what the views need stays opaque)
 
 
 @dataclass
@@ -25,7 +25,7 @@ class BaseConfig:
     z_dim: int = 64
     num_slots: int = 6  # background + K-1 objects
     attn_iter: int = 3
-    gaussians_per_slot: int = 128  # parents; 16x as many children, shared by the live ones
+    gaussians_per_slot: int = 128  # parents; then GRID_SIDE^3 grid Gaussians
     decoder_hidden_dim: int = 128
     near: float = 0.1
 

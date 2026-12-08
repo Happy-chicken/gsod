@@ -14,19 +14,16 @@
                 RefineLayer (each Gaussian reads its own slot's pixels in view 0
                 around itself, then self-attention, FFN); the head moves them by
                 a residual on the box coordinates before tanh.
-4. Relocate   CHILDREN_PER_PARENT x G children shared evenly among the live parents (opacity
-                before presence above DEAD_OPACITY; as 3DGS-MCMC, only the dead are moved): dead
-                parents (hidden, unseen: the opacity loss) get none. A parent's r-th child:
-                ceil(r / CHILD_DIRECTIONS) parent sigmas out along a fixed direction, in box
-                coordinates before tanh (r = 0 on the parent); q: the parent's + a rank embedding.
-                Then the children's stage: a ChildLayer (each child reads view 0 as above, then
-                cross-attends to its slot's parents, not to the other children: linear in their
-                number), FFN; colour from view 0's pixels.
+4. Grid       GRID_SIDE^3 cells tiling the box (SlotLifter's sample points, but fixed in the box):
+                q from the cell's position and the slot; a GridLayer (each cell reads view 0 as
+                above, then cross-attends to its slot's parents), FFN; a GridHead: one Gaussian per
+                cell, kept in its cell, about a cell wide, faint at first (GRID_OPACITY); colour from
+                view 0's pixels. Every place in the box has a Gaussian, so the views can grow shape anywhere.
 
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
 Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussian scale =
-one view-0 pixel + box mean half size / sqrt(G) x exp(raw) (G Gaussians tile the box).
+one view-0 pixel + box mean half size / sqrt(G) x exp(raw) (G Gaussians tile the box); the grid's: a cell.
 Opacity = sigmoid(raw) x presence (attention area / AREA_FULL, at most 1, no gradient):
 the attention decides whether a slot shows.
 """
@@ -41,16 +38,14 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import FFN_RATIO, TransformerLayer, mlp, shift_colour
+from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
-from gsod.utils.geometry import quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Children per parent on average; directions a parent's children go out along (shells past that).
-CHILDREN_PER_PARENT, CHILD_DIRECTIONS = 16, 8
-# Opacity (before presence) at or below which a parent is dead and gets no children (3DGS-MCMC's).
-DEAD_OPACITY = 0.005
+# Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
+# GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
+GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -126,9 +121,9 @@ class RegionHead(nn.Module):
 class ObjectHead(nn.Module):
     """Gaussian feature -> one Gaussian."""
 
-    def __init__(self, d_model: int, residual: bool = False, pixel_colour: bool = False):
+    def __init__(self, d_model: int, residual: bool = False, pixel_colour: bool = False, opacity: float = 0.5):
         """residual: the position starts where the previous stage left it; pixel_colour: base colour
-        view 0's pixel under each Gaussian (the children), else the slot's."""
+        view 0's pixel under each Gaussian (the grid), else the slot's; opacity: at first."""
         super().__init__()
         self.pixel_colour = pixel_colour
         self.mlp = mlp(d_model, d_model, 23)
@@ -140,6 +135,7 @@ class ObjectHead(nn.Module):
             out.weight[14:].zero_()  # view-independent at first
             out.bias.zero_()
             out.bias[6] = 1.0  # identity quaternion (wxyz)
+            out.bias[10] = logit(opacity)
 
     def forward(
         self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, image: torch.Tensor, prev=None
@@ -150,11 +146,10 @@ class ObjectHead(nn.Module):
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
         base = pixel_colours(flat, image, frame).reshape(mu.shape) if self.pixel_colour else box.colour[:, None]
         pixel = frame.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
-        unit = box.extent.mean(-1)[:, None, None] / math.sqrt(mu.shape[1])  # G Gaussians tile the box
 
         gaussians = Gaussians(
             mu=mu,
-            scale=pixel + unit * torch.exp(raw[..., 3:6]),
+            scale=pixel + self.unit(box, mu.shape[1]) * torch.exp(raw[..., 3:6]),
             quat=F.normalize(raw[..., 6:10], dim=-1),
             opacity=torch.sigmoid(raw[..., 10]) * box.presence[:, None],
             rgb=shift_colour(base, raw[..., 11:14]),  # slot (or pixel) colour + a residual
@@ -166,6 +161,33 @@ class ObjectHead(nn.Module):
         """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
         p = raw if prev is None else prev + raw
         return box.point_at(torch.tanh(p)), p
+
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+        """-> the scale unit (B*K, 1, 1): G Gaussians tile the box."""
+        return box.extent.mean(-1)[:, None, None] / math.sqrt(g)
+
+
+def box_grid(side: int) -> torch.Tensor:
+    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
+    c = (torch.arange(side) + 0.5) / side * 2 - 1
+    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
+
+
+class GridHead(ObjectHead):
+    """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
+    first, faint (GRID_OPACITY), colour from view 0's pixel."""
+
+    def __init__(self, d_model: int):
+        super().__init__(d_model, residual=True, pixel_colour=True, opacity=GRID_OPACITY)
+
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
+        t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
+        return box.point_at(t), t
+
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+        """-> half a cell along each axis (B*K, 1, 3)."""
+        return box.half_spans()[:, None] / GRID_SIDE
 
 
 class SketchLayer(nn.Module):
@@ -205,24 +227,24 @@ class RefineLayer(nn.Module):
         """q (B*K, G, d); where the Gaussians start: p (B*K, G, 3), box coordinates before tanh, and
         the Gaussians (B, K, G, ...) -> q (B*K, G, d)."""
         q = q + self.lifter(q, gaussians, view)
-        return self.layer(q, self.pos_embed(position_input(p, gaussians, box)))
+        return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
 
 
-def position_input(p: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
-    """Box coordinates before tanh p (B*K, G, 3), the Gaussians (B, K, G, ...) -> [tanh(p), log(scale / box
-    half size)] (B*K, G, 6), no gradient: what the position embeddings see."""
+def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
+    """Box coordinates t (B*K, G, 3), the Gaussians (B, K, G, ...) -> [t, log(scale / box half size)]
+    (B*K, G, 6), no gradient: what the position embeddings see."""
     size = (gaussians.scale.flatten(0, 1) / box.extent[:, None]).log()
-    return torch.cat([torch.tanh(p), size], -1).detach()
+    return torch.cat([t.expand_as(size), size], -1).detach()
 
 
-class ChildLayer(nn.Module):
-    """q + what each child reads of its own slot in view 0 (PixelLifter) -> cross-attention to the slot's
-    parents (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of children."""
+class GridLayer(nn.Module):
+    """q + what each cell reads of its own slot in view 0 (PixelLifter) -> cross-attention to the slot's
+    parents (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of cells."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # children's and parents' positions alike
+        self.pos_embed = mlp(6, d, d)  # cells' and parents' positions alike
         self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
         self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
         self.norm_mlp = nn.LayerNorm(d)
@@ -231,20 +253,20 @@ class ChildLayer(nn.Module):
     def forward(
         self,
         q: torch.Tensor,
-        p: torch.Tensor,
+        t: torch.Tensor,
         gaussians: Gaussians,
         box: ObjectBox,
         view: View0,
         parents_q: torch.Tensor,
-        parents_p: torch.Tensor,
+        parents_t: torch.Tensor,
         parents: Gaussians,
     ) -> torch.Tensor:
-        """Children: q (B*K, M, d), p (B*K, M, 3), where they first read (B, K, M, ...); their parents' q, p
-        (B*K, G, ...) and Gaussians (B, K, G, ...) -> the children's q (B*K, M, d)."""
+        """Cells: q (B*K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
+        parents' q (B*K, G, d), t (B*K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B*K, M, d)."""
         q = q + self.lifter(q, gaussians, view)
         h, kv = self.norm_q(q), self.norm_kv(parents_q)
-        pos = self.pos_embed(position_input(p, gaussians, box))
-        pos_parents = self.pos_embed(position_input(parents_p, parents, box))
+        pos = self.pos_embed(position_input(t, gaussians, box))
+        pos_parents = self.pos_embed(position_input(parents_t, parents, box))
         q = q + self.cross_attn(h + pos, kv + pos_parents, kv, need_weights=False)[0]
         return q + self.mlp(self.norm_mlp(q))
 
@@ -266,10 +288,11 @@ class ObjectDecoder(nn.Module):
         self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
-        self.child_embed = nn.Parameter(torch.randn(CHILD_DIRECTIONS, d) * 0.1)
-        self.register_buffer("dirs", sphere_directions(CHILD_DIRECTIONS), persistent=False)
-        self.child_layer = ChildLayer(z_dim, d, image_size)
-        self.child_head = ObjectHead(d, residual=True, pixel_colour=True)
+        self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
+        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
+        self.grid_slot = nn.Linear(z_dim, d)
+        self.grid_layer = GridLayer(z_dim, d, image_size)
+        self.grid_head = GridHead(d)
 
     def forward(
         self,
@@ -282,7 +305,7 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[Gaussians], ObjectBox]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the parents, the children (the final ones)]; the boxes; scene frame."""
+        [the sketch, the parents, the grid (the final ones)]; the boxes; scene frame."""
         side = math.isqrt(attn.shape[-1])
         box = self.region(slots, attn, colours, frame)
         slots = slots.flatten(0, 1)
@@ -292,47 +315,18 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, frame, image)
         q = self.parent_layer(q, p, sketch, box, view)
         parents, p_parents = self.parent_head(q, box, frame, image, p)
-        q_children, p, at = self.relocate(q, p_parents, parents, box)
-        q_children = self.child_layer(q_children, p, at, box, view, q, p_parents, parents)
-        children, _ = self.child_head(q_children, box, frame, image, p)
-        return [sketch, parents, children], box
+        cells = self.grid_cells(box)
+        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[:, None]
+        q_grid = self.grid_layer(q_grid, self.grid, cells, box, view, q, torch.tanh(p_parents), parents)
+        grid, _ = self.grid_head(q_grid, box, frame, image, self.grid)
+        return [sketch, parents, grid], box
 
-    def relocate(
-        self, q: torch.Tensor, p: torch.Tensor, parents: Gaussians, box: ObjectBox
-    ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
-        """Parents' q (B*K, G, d), p (B*K, G, 3), Gaussians (B, K, G, ...) -> the children's q, p
-        (B*K, M, ...) and where they first read (B, K, M, ...), M = CHILDREN_PER_PARENT x G: shared evenly
-        by the live parents, a parent's children together; no gradient through who gets how many."""
-        flat = parents.map(lambda v: v.flatten(0, 1))
-        n, g = flat.opacity.shape
-        m = CHILDREN_PER_PARENT * g
-        opacity = flat.opacity.detach() / box.presence[:, None].clamp_min(1e-6)  # before presence
-        weight = (opacity > DEAD_OPACITY).to(opacity.dtype)
-        weight = torch.where(weight.sum(1, keepdim=True) > 0, weight, torch.ones_like(weight))  # all dead: even
-        cdf = (weight / weight.sum(1, keepdim=True)).cumsum(1)  # (B*K, G)
-        u = (torch.arange(m, device=cdf.device, dtype=cdf.dtype) + 0.5) / m  # (M,)
-        # By counting, not searchsorted (inductor fails to fuse its bucketize into the next LayerNorm):
-        # child j's parent = #(cdf < u_j), sorted; a parent's first child = #(u <= the cdf before it).
-        parent = (cdf[:, None] < u[:, None]).sum(-1).clamp(max=g - 1)  # (B*K, M)
-        first = (u <= F.pad(cdf[:, :-1], (1, 0))[..., None]).sum(-1)  # (B*K, G)
-        rank = torch.arange(m, device=cdf.device) - first.gather(1, parent)  # r-th child of its parent
-
-        def take(v: torch.Tensor) -> torch.Tensor:  # (B*K, G, ...) -> (B*K, M, ...)
-            return v.gather(1, parent.view(n, m, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))
-
-        q = take(q) + self.child_embed[rank % CHILD_DIRECTIONS]
-        # r-th child: ceil(r / CHILD_DIRECTIONS) parent sigmas out along direction (r - 1) mod CHILD_DIRECTIONS.
-        shell = torch.div(rank + CHILD_DIRECTIONS - 1, CHILD_DIRECTIONS, rounding_mode="floor")
-        local = self.dirs[(rank - 1) % CHILD_DIRECTIONS] * shell[..., None]
-        scale, quat = take(flat.scale), take(flat.quat)
-        offset = quat_rotate(quat, scale * local) / box.half_spans()[:, None]
-        # Where the children start, no gradient (as Deformable DETR's reference points between layers):
-        # offset before tanh, so a child saturates no more than its parent.
-        p = (take(p) + offset).detach()
-        at = Gaussians(
-            mu=box.point_at(torch.tanh(p)),
-            scale=scale / math.sqrt(CHILDREN_PER_PARENT),  # as their scale unit (box / sqrt(N))
-            quat=quat,
-            opacity=take(flat.opacity),
-        )
-        return q, p, at.map(box.per_scene)
+    def grid_cells(self, box: ObjectBox) -> Gaussians:
+        """-> a Gaussian per cell (B, K, M, ...): at its centre, half a cell wide, where the cells first read."""
+        t = self.grid.expand(box.extent.shape[0], -1, -1)
+        return Gaussians(
+            mu=box.point_at(t),
+            scale=(box.half_spans()[:, None] / GRID_SIDE).expand_as(t),
+            quat=t.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(*t.shape[:2], 4),
+            opacity=t.new_ones(t.shape[:2]),
+        ).map(box.per_scene)
