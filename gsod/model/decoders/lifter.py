@@ -1,7 +1,7 @@
 """PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's ResUNet) and
-rgb, gated by its slot's ownership: it reads only its own slot's pixels."""
+rgb and its slot's ownership there (an input, not a gate: it sees every pixel)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, 
 
 
 class PixelLifter(nn.Module):
-    """q -> what each Gaussian reads of its own slot in view 0 (to add to q)."""
+    """q -> what each Gaussian reads of view 0 (to add to q)."""
 
     def __init__(self, z_dim: int, d: int, n_heads: int, image_size: tuple[int, int]):
         super().__init__()
@@ -43,7 +43,7 @@ class PixelLifter(nn.Module):
         # those and the centre.
         self.to_offsets = nn.Linear(d, n_heads * N_POINTS * 3)
         self.to_weights = nn.Linear(d, n_heads * (N_POINTS + 1))
-        # Each point's [ownership x (features, rgb), ownership, offset] -> its value, d / n_heads per head
+        # Each point's [features, rgb, ownership, offset] -> its value, d / n_heads per head
         # (the offset's embedding, linear too, merged in: which side of the Gaussian it was read on).
         self.value = nn.Linear(z_dim + 7, d)
         self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
@@ -65,8 +65,7 @@ class PixelLifter(nn.Module):
         points = g.mu[:, :, None, None] + quat_rotate(quat, g.scale[:, :, None, None] * local)
         samples = sample_own_pixels(points.flatten(2, 3).unflatten(0, shape), view, self.image_size)
         samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 4)
-        own = samples[..., -1:]
-        x = torch.cat([own * samples[..., :-1], own, local], -1)
+        x = torch.cat([samples, local], -1)
         w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection
         values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)
         weights = self.to_weights(q).unflatten(-1, (h, per_head)).softmax(-1)  # (B*K, G, h, per_head)

@@ -3,7 +3,7 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_refine), each with the same weight as the final one (DETR's aux losses)
-        + box * mean object box half size + opacity * mean opacity of the refine and the grid
+        + box * mean object box half size + opacity * mean opacity of the refine
         + entropy * mean binary entropy of each pixel's object weight, all three from late_start of training on
 """
 
