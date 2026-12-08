@@ -55,6 +55,8 @@ COLOUR_LAYERS, COLOUR_PE_BANDS = 4, 6
 # Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
 # GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
 GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
+# The grid stage on or off (off: the parents are the final Gaussians).
+GRID = False
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -314,11 +316,12 @@ class ObjectDecoder(nn.Module):
         self.register_buffer("lift_drop", torch.tensor(LIFT_DROP), persistent=False)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.parent_layer, self.parent_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
-        self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
-        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
-        self.grid_slot = nn.Linear(z_dim, d)
-        self.grid_layer = GridLayer(z_dim, d, image_size)
-        self.grid_head = GridHead(d)
+        if GRID:
+            self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
+            self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
+            self.grid_slot = nn.Linear(z_dim, d)
+            self.grid_layer = GridLayer(z_dim, d, image_size)
+            self.grid_head = GridHead(d)
 
     def forward(
         self,
@@ -331,7 +334,7 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[Gaussians], ObjectBox]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the parents, the grid (the final ones)]; the boxes; scene frame."""
+        [the sketch, the parents, the grid (if GRID)], the final ones last; the boxes; scene frame."""
         side = math.isqrt(attn.shape[-1])
         box = self.region(slots, attn, colours, frame)
         slots = slots.flatten(0, 1)
@@ -341,6 +344,8 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, frame, self.colour, slots)
         q = self.parent_layer(q, p, sketch, box, view, self.lift_keep(q))
         parents, p_parents = self.parent_head(q, box, frame, self.colour, slots, p)
+        if not GRID:
+            return [sketch, parents], box
         cells = self.grid_cells(box)
         q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[:, None]
         keep = self.lift_keep(q_grid)

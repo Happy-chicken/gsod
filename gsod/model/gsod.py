@@ -167,12 +167,12 @@ class GSODModel(nn.Module):
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
         stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0], features)
-        *earlier, objects = stages  # the sketch, the parents; the grid
+        *earlier, objects = stages  # the sketch[, the parents]; the final ones (the grid or the parents)
 
         out = self.render(objects.to_world(frame), floor, cam2world, intrinsics)
         out.update(attn=attn, **box)  # attn (B, K, s*s); extent, box, anchor_init, presence
-        # (B, K-1, G_parents + G_grid), for the opacity loss.
-        out["opacity"] = torch.cat([earlier[-1].opacity, objects.opacity], -1)
+        # (B, K-1, G_parents [+ G_grid]), for the opacity loss.
+        out["opacity"] = torch.cat([g.opacity for g in stages[1:]], -1)  # all but the sketch's
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
