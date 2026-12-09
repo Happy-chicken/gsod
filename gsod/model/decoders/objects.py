@@ -10,14 +10,14 @@
 3. Stages     a layer and an ObjectHead -> Gaussians inside the box. The
                 sketch: G of them from the slot alone (a SketchLayer: learned
                 queries modulated by the slot, then self-attention, FFN). The
-                refine: a RefineLayer (each Gaussian reads view 0's pixels
-                around itself, with its slot's ownership as an input, not a gate; then self-attention,
-                FFN); the head moves them by a residual on the box coordinates before tanh.
-4. Densify    a split score s per refine Gaussian (from its q); DENSE_PARENTS parents drawn by it (Gumbel
-                top-k in training, top-k in eval), each split into DENSE_CHILDREN children: q = the
-                parent's + its seed's embedding; a DensifyLayer (reads view 0, self-attention among one
-                parent's children, FFN); a DensifyHead: within DENSE_REACH of the parent's sigmas, in its
-                frame. The final Gaussians: the refine's, parents x (1 - s), and the children x s.
+                refine: a RefineLayer (each Gaussian reads view 0's pixels around itself, with its
+                slot's ownership as an input, not a gate; then self-attention, FFN); the head moves
+                them by a residual on the box coordinates before tanh.
+4. Grid       GRID_SIDE^3 cells tiling the box (SlotLifter's sample points, but fixed in the box):
+                q from the cell's position and the slot; a GridLayer (each cell reads view 0 as
+                above, then cross-attends to its slot's refine Gaussians), FFN; a GridHead: one Gaussian per
+                cell, kept in its cell, about a cell wide, faint at first (GRID_OPACITY). Every place
+                in the box has a Gaussian, so the views can grow shape anywhere.
 
 Colour: the slot's colour + a residual from the Gaussian's feature; no pixel copied (view 0's pixels reach
 it only through what the feature read).
@@ -25,7 +25,7 @@ it only through what the feature read).
 Each stage its own parameters and its own render (DETR's decoder layers and aux losses).
 
 Box sizes and shifts unbounded; BOX_INIT only sets where they start. Gaussian scale =
-one view-0 pixel + box mean half size / sqrt(G) x exp(raw) (G Gaussians tile the box).
+one view-0 pixel + box mean half size / sqrt(G) x exp(raw) (G Gaussians tile the box); the grid's: a cell.
 Opacity = sigmoid(raw) x presence (attention area / AREA_FULL, at most 1, no gradient):
 the attention decides whether a slot shows.
 """
@@ -33,7 +33,6 @@ the attention decides whether a slot shows.
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -41,12 +40,14 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import TransformerLayer, logit, mlp, shift_colour
+from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
-from gsod.utils.geometry import quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
+# Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
+# GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
+GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -54,10 +55,6 @@ QUERY_STD = 2.0
 # Transformer: heads, the sketch's layers; RegionHead MLP width.
 N_HEADS, N_SKETCH_LAYERS = 4, 2
 REGION_HIDDEN = 64
-# Densify: parents split per slot; children per parent; how far a child may sit from its parent (the parent's
-# sigmas); where children start (fraction of that, along spread directions); the split score at first (low:
-# the final Gaussians start as the refine's).
-DENSE_PARENTS, DENSE_CHILDREN, DENSE_REACH, DENSE_SEED, SPLIT_INIT = 32, 16, 1.5, 0.5, 0.1
 
 
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
@@ -143,7 +140,7 @@ class ObjectHead(nn.Module):
 
         gaussians = Gaussians(
             mu=mu,
-            scale=pixel + self.unit(box, mu.shape[1], prev) * torch.exp(raw[..., 3:6]),
+            scale=pixel + self.unit(box, mu.shape[1]) * torch.exp(raw[..., 3:6]),
             quat=F.normalize(raw[..., 6:10], dim=-1),
             opacity=torch.sigmoid(raw[..., 10]) * box.presence[:, None],
             rgb=shift_colour(box.colour[:, None], raw[..., 11:14]),  # the slot's colour + a residual
@@ -156,32 +153,32 @@ class ObjectHead(nn.Module):
         p = raw if prev is None else prev + raw
         return box.point_at(torch.tanh(p)), p
 
-    def unit(self, box: ObjectBox, g: int, prev=None) -> torch.Tensor:
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
         """-> the scale unit (B*K, 1, 1): G Gaussians tile the box."""
         return box.extent.mean(-1)[:, None, None] / math.sqrt(g)
 
 
-class DensifyHead(ObjectHead):
-    """A child's feature -> its Gaussian: in its parent's frame, within DENSE_REACH of its sigmas; its size over
-    cbrt(DENSE_CHILDREN) at first."""
+def box_grid(side: int) -> torch.Tensor:
+    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
+    c = (torch.arange(side) + 0.5) / side * 2 - 1
+    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
+
+
+class GridHead(ObjectHead):
+    """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
+    first, faint (GRID_OPACITY)."""
 
     def __init__(self, d_model: int):
-        super().__init__(d_model, residual=True)
+        super().__init__(d_model, residual=True, opacity=GRID_OPACITY)
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: tuple[Gaussians, torch.Tensor]):
-        """prev: the parents (B*K, N, ...), the seeds (N, 3) before tanh -> centres (B*K, N, 3), parent frame."""
-        parent, seeds = prev
-        local = DENSE_REACH * torch.tanh(seeds + raw)
-        return parent.mu + quat_rotate(parent.quat, parent.scale * local), local
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
+        t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
+        return box.point_at(t), t
 
-    def unit(self, box: ObjectBox, g: int, prev=None) -> torch.Tensor:
-        """-> the parents' sizes over cbrt(DENSE_CHILDREN) (B*K, N, 3)."""
-        return prev[0].scale / DENSE_CHILDREN ** (1 / 3)
-
-
-def take(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-    """x (B*K, G, ...), index (B*K, N) -> x at index along dim 1 (B*K, N, ...)."""
-    return x.gather(1, index.view(*index.shape, *[1] * (x.dim() - 2)).expand(*index.shape, *x.shape[2:]))
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+        """-> half a cell along each axis (B*K, 1, 3)."""
+        return box.half_spans()[:, None] / GRID_SIDE
 
 
 class SketchLayer(nn.Module):
@@ -231,25 +228,38 @@ def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> tor
     return torch.cat([t.expand_as(size), size], -1).detach()
 
 
-class DensifyLayer(nn.Module):
-    """Children: their parents' q + their seeds' embedding + what each reads of view 0 (PixelLifter) -> a
-    TransformerLayer among one parent's children (seeds embedded in queries and keys)."""
+class GridLayer(nn.Module):
+    """q + what each cell reads of view 0 (PixelLifter) -> cross-attention to the slot's
+    refine Gaussians (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of cells."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(3, d, d)  # a seed, parent frame
-        self.layer = TransformerLayer(d, N_HEADS)
+        self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
+        self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
+        self.norm_mlp = nn.LayerNorm(d)
+        self.mlp = mlp(d, FFN_RATIO * d, d, act=nn.GELU)
 
-    def forward(self, q: torch.Tensor, local: torch.Tensor, gaussians: Gaussians, view: View0) -> torch.Tensor:
-        """Parents' q (B*K, P, d), seeds (M, 3) parent frame, the children there (B, K, P*M, ...) -> the
-        children's q (B*K, P*M, d)."""
-        pos = self.pos_embed(local)  # (M, d)
-        q = (q[:, :, None] + pos).flatten(1, 2)
+    def forward(
+        self,
+        q: torch.Tensor,
+        t: torch.Tensor,
+        gaussians: Gaussians,
+        box: ObjectBox,
+        view: View0,
+        refine_q: torch.Tensor,
+        refine_t: torch.Tensor,
+        refine: Gaussians,
+    ) -> torch.Tensor:
+        """Cells: q (B*K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
+        refine stage's q (B*K, G, d), t (B*K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B*K, M, d)."""
         q = q + self.lifter(q, gaussians, view)
-        families = q.unflatten(1, (-1, DENSE_CHILDREN)).flatten(0, 1)  # (B*K*P, M, d)
-        families = self.layer(families, pos.expand_as(families))
-        return families.unflatten(0, (q.shape[0], -1)).flatten(1, 2)
+        h, kv = self.norm_q(q), self.norm_kv(refine_q)
+        pos = self.pos_embed(position_input(t, gaussians, box))
+        pos_refine = self.pos_embed(position_input(refine_t, refine, box))
+        q = q + self.cross_attn(h + pos, kv + pos_refine, kv, need_weights=False)[0]
+        return q + self.mlp(self.norm_mlp(q))
 
 
 class ObjectDecoder(nn.Module):
@@ -269,12 +279,11 @@ class ObjectDecoder(nn.Module):
         self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
-        self.split = mlp(d, d, 1)  # a refine Gaussian's q -> its split score (logit)
-        with torch.no_grad():
-            self.split[-1].bias.fill_(logit(SPLIT_INIT))
-        seeds = math.atanh(DENSE_SEED) * sphere_directions(DENSE_CHILDREN)  # children's seeds, before tanh
-        self.register_buffer("seeds", seeds, persistent=False)
-        self.densify_layer, self.densify_head = DensifyLayer(z_dim, d, image_size), DensifyHead(d)
+        self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
+        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
+        self.grid_slot = nn.Linear(z_dim, d)
+        self.grid_layer = GridLayer(z_dim, d, image_size)
+        self.grid_head = GridHead(d)
 
     def forward(
         self,
@@ -287,7 +296,7 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[Gaussians], ObjectBox]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the refine, the densified refine (the final ones)]; the boxes; scene frame."""
+        [the sketch, the refine, the grid (the final ones)]; the boxes; scene frame."""
         side = math.isqrt(attn.shape[-1])
         box = self.region(slots, attn, colours, frame)
         slots = slots.flatten(0, 1)
@@ -296,31 +305,19 @@ class ObjectDecoder(nn.Module):
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, frame)
         q = self.refine_layer(q, p, sketch, box, view)
-        refine, _ = self.refine_head(q, box, frame, p)
-        return [sketch, refine, self.densify(q, refine, box, frame, view)], box
+        refine, p_refine = self.refine_head(q, box, frame, p)
+        cells = self.grid_cells(box)
+        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[:, None]
+        q_grid = self.grid_layer(q_grid, self.grid, cells, box, view, q, torch.tanh(p_refine), refine)
+        grid, _ = self.grid_head(q_grid, box, frame, self.grid)
+        return [sketch, refine, grid], box
 
-    def densify(self, q: torch.Tensor, refine: Gaussians, box: ObjectBox, frame: SceneFrame, view: View0) -> Gaussians:
-        """Refine q (B*K, G, d), Gaussians (B, K, G, ...) -> the final Gaussians (B, K, G + P*M, ...): the drawn
-        parents x (1 - s), their children x s (s their split score)."""
-        flat = refine.map(lambda v: v.flatten(0, 1))
-        score = self.split(q)[..., 0]  # (B*K, G)
-        keys = score.detach()
-        if self.training:  # Gumbel top-k: parents drawn by their score, without replacement
-            keys = keys - torch.log(-torch.log(torch.rand_like(keys).clamp_min(1e-9)))
-        index = keys.topk(DENSE_PARENTS, dim=-1).indices
-        s = torch.sigmoid(take(score, index))  # (B*K, P)
-        family = index.repeat_interleave(DENSE_CHILDREN, 1)  # each child's parent (B*K, P*M)
-        parent = flat.map(lambda v: take(v, family))
-        seeds = self.seeds.repeat(DENSE_PARENTS, 1)  # (P*M, 3)
-        local = DENSE_REACH * torch.tanh(seeds)
-        at = Gaussians(  # where the children read: at their seeds, their size at first
-            mu=parent.mu + quat_rotate(parent.quat, parent.scale * local),
-            scale=parent.scale / DENSE_CHILDREN ** (1 / 3),
-            quat=parent.quat,
-            opacity=torch.ones_like(parent.opacity),
+    def grid_cells(self, box: ObjectBox) -> Gaussians:
+        """-> a Gaussian per cell (B, K, M, ...): at its centre, half a cell wide, where the cells first read."""
+        t = self.grid.expand(box.extent.shape[0], -1, -1)
+        return Gaussians(
+            mu=box.point_at(t),
+            scale=(box.half_spans()[:, None] / GRID_SIDE).expand_as(t),
+            quat=t.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(*t.shape[:2], 4),
+            opacity=t.new_ones(t.shape[:2]),
         ).map(box.per_scene)
-        q_child = self.densify_layer(take(q, index), local[:DENSE_CHILDREN], at, view)
-        children, _ = self.densify_head(q_child, box, frame, (parent, seeds))
-        children.opacity = children.opacity * box.per_scene(s.repeat_interleave(DENSE_CHILDREN, 1))
-        fade = box.per_scene(torch.ones_like(flat.opacity).scatter(1, index, 1 - s))
-        return Gaussians.cat([replace(refine, opacity=refine.opacity * fade), children], 2)
