@@ -38,19 +38,29 @@ class Gaussians:
         names = [f.name for f in fields(Gaussians) if getattr(parts[0], f.name) is not None]
         return Gaussians(**{name: torch.cat([getattr(p, name) for p in parts], dim) for name in names})
 
-    def to_world(self, frame: SceneFrame, rotate: bool = True) -> Gaussians:
-        """Scene frame (B, ..., per-Gaussian dims) -> world: positions moved, sizes scaled, orientations
-        and SH turned by the frame's yaw (unless rotate=False)."""
+    def to_world(self, frame: SceneFrame) -> Gaussians:
+        """Scene frame (B, ..., per-Gaussian dims) -> world: orientations and SH turned by the frame's yaw,
+        then placed as aligned_to_world."""
         lead = self.mu.shape[1:-1]  # e.g. (M,) or (slots, G)
         out = self.map(lambda v: v.flatten(1, len(lead)))  # (B, M, ...)
-        if rotate:
-            quat = yaw_quat(frame.yaw).to(out.quat.dtype)[..., None, :].expand_as(out.quat)
-            out.quat = quat_mul(quat, out.quat)
-            if out.sh1 is not None:
-                out.sh1 = rotate_sh1(out.sh1, yaw_matrix(frame.yaw))
-        out.mu = frame.points_to_world(out.mu, rotate)
+        quat = yaw_quat(frame.yaw).to(out.quat.dtype)[..., None, :].expand_as(out.quat)
+        out.quat = quat_mul(quat, out.quat)
+        if out.sh1 is not None:
+            out.sh1 = rotate_sh1(out.sh1, yaw_matrix(frame.yaw))
+        out.mu = frame.points_to_world(out.mu)
         out.scale = out.scale * frame.scale.to(out.scale.dtype)[..., None, None]
         return out.map(lambda v: v.unflatten(1, lead))
+
+    def aligned_to_world(self, frame: SceneFrame) -> Gaussians:
+        """World-aligned scene-frame Gaussians (B, M, ...; the floor's) -> world: moved and scaled, not turned."""
+        return Gaussians(
+            mu=frame.aligned_to_world(self.mu),
+            scale=self.scale * frame.scale.to(self.scale.dtype)[..., None, None],
+            quat=self.quat,
+            opacity=self.opacity,
+            rgb=self.rgb,
+            sh1=self.sh1,
+        )
 
     def sh_coefficients(self) -> tuple[torch.Tensor, int | None]:
         """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3); the SH degree."""

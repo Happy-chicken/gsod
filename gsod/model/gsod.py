@@ -95,7 +95,7 @@ class GSODModel(nn.Module):
     ) -> Gaussians:
         """Background slots (B, C), attention (B, s*s), token colours
         (B, s*s, 3) -> world floor Gaussians (B, M, ...)."""
-        return self.bg_decoder(bg_slot, attn, colours, frame).to_world(frame, rotate=False)
+        return self.bg_decoder(bg_slot, attn, colours, frame).aligned_to_world(frame)
 
     @staticmethod
     def merge(objects: Gaussians, floor: Gaussians) -> Gaussians:

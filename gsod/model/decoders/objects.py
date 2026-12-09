@@ -113,21 +113,24 @@ class RegionHead(nn.Module):
 
 
 class ObjectHead(nn.Module):
-    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied)."""
+    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). The sketch's: its
+    position from the feature alone."""
 
-    def __init__(self, d_model: int, residual: bool = False, opacity: float = 0.5):
-        """residual: the position starts where the previous stage left it; opacity: at first."""
+    opacity = 0.5  # at first
+
+    def __init__(self, d_model: int):
         super().__init__()
         self.mlp = mlp(d_model, d_model, 23)
         with torch.no_grad():
-            out = self.mlp[-1]
-            if residual:
-                out.weight[:3].zero_()
-            out.weight[3:].mul_(0.1)
-            out.weight[14:].zero_()  # view-independent at first
-            out.bias.zero_()
-            out.bias[6] = 1.0  # identity quaternion (wxyz)
-            out.bias[10] = logit(opacity)
+            self.init_output(self.mlp[-1])
+
+    def init_output(self, out: nn.Linear) -> None:
+        """The output layer at first: small, identity rotation, view-independent, opacity self.opacity."""
+        out.weight[3:].mul_(0.1)
+        out.weight[14:].zero_()  # view-independent at first
+        out.bias.zero_()
+        out.bias[6] = 1.0  # identity quaternion (wxyz)
+        out.bias[10] = logit(self.opacity)
 
     def forward(
         self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None
@@ -148,10 +151,9 @@ class ObjectHead(nn.Module):
         )
         return gaussians.map(box.per_scene), p
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None):
-        """Box coordinates before tanh: raw, or prev + raw (refine) -> centres (B*K, G, 3), them."""
-        p = raw if prev is None else prev + raw
-        return box.point_at(torch.tanh(p)), p
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: None):
+        """raw: box coordinates before tanh (B*K, G, 3) -> centres (B*K, G, 3), raw."""
+        return box.point_at(torch.tanh(raw)), raw
 
     def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
         """-> the scale unit (B*K, 1, 1): G Gaussians tile the box."""
@@ -164,12 +166,25 @@ def box_grid(side: int) -> torch.Tensor:
     return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
 
 
-class GridHead(ObjectHead):
+class RefineHead(ObjectHead):
+    """The refine's head: moves the previous stage's Gaussians by a residual on their box coordinates before
+    tanh (none at first)."""
+
+    def init_output(self, out: nn.Linear) -> None:
+        super().init_output(out)
+        out.weight[:3].zero_()  # where the previous stage left them at first
+
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+        """prev: the previous stage's p (B*K, G, 3) -> centres (B*K, G, 3), prev + raw."""
+        p = prev + raw
+        return box.point_at(torch.tanh(p)), p
+
+
+class GridHead(RefineHead):
     """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
     first, faint (GRID_OPACITY)."""
 
-    def __init__(self, d_model: int):
-        super().__init__(d_model, residual=True, opacity=GRID_OPACITY)
+    opacity = GRID_OPACITY
 
     def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
         """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
@@ -278,7 +293,7 @@ class ObjectDecoder(nn.Module):
         self.queries = nn.Parameter(torch.randn(int(gaussians_per_slot), d) * QUERY_STD)
         self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
-        self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
+        self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
         self.grid_slot = nn.Linear(z_dim, d)

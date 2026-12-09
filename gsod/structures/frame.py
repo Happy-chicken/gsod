@@ -68,10 +68,13 @@ class SceneFrame(NamedTuple):
         k = self.intrinsics
         return depth / (k[:, 0, 0] * k[:, 1, 1]).sqrt()[:, None]
 
-    def points_to_world(self, points: torch.Tensor, rotate: bool = True) -> torch.Tensor:
-        """Scene-frame points (B, ..., 3) -> world; rotate=False for world-aligned ones (the floor)."""
+    def points_to_world(self, points: torch.Tensor) -> torch.Tensor:
+        """Scene-frame points (B, ..., 3) -> world: turned by the frame's yaw, then placed."""
+        flat = points.flatten(1, -2) @ yaw_matrix(self.yaw).to(points.dtype).mT  # (B, M, 3)
+        return self.aligned_to_world(flat.view(points.shape))
+
+    def aligned_to_world(self, points: torch.Tensor) -> torch.Tensor:
+        """World-aligned scene-frame points (B, ..., 3; the floor's) -> world: scaled and moved, not turned."""
         flat = points.flatten(1, -2)  # (B, M, 3)
-        if rotate:
-            flat = flat @ yaw_matrix(self.yaw).to(points.dtype).mT
         flat = flat * self.scale.to(points.dtype)[..., None, None] + self.centre.to(points.dtype)[..., None, :]
         return flat.view(points.shape)
