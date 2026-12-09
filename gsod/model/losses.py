@@ -56,6 +56,12 @@ def pixel_entropy(object_alpha: torch.Tensor) -> torch.Tensor:
     return -(o * o.log() + (1 - o) * (1 - o).log()).mean()
 
 
+def _photometric(rendered: torch.Tensor, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Renders and targets (B, V, 3, H, W) in [0, 1] -> MSE (in [-1, 1]), 1 - SSIM over every view."""
+    rendered, images = rendered.flatten(0, -4), images.flatten(0, -4)
+    return F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0), 1.0 - ssim(rendered, images)
+
+
 class GSODLoss(nn.Module):
     def __init__(self, cfg: LossConfig):
         super().__init__()
@@ -67,19 +73,13 @@ class GSODLoss(nn.Module):
         """progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
-        views = images  # (B, V, 3, H, W)
-        rendered, images = outputs.render.rgb.flatten(0, -4), images.flatten(0, -4)  # every view of every scene
-        terms = {
-            "recon": F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0),
-            "ssim": 1.0 - ssim(rendered, images),
-        }
+        mse, dssim = _photometric(outputs.render.rgb, images)
+        terms = {"recon": mse, "ssim": dssim}
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        target = views[:, : outputs.rgb_aux.shape[2]].flatten(0, -4)  # the views they cover (first V')
+        covered = images[:, : outputs.rgb_aux.shape[2]]  # the views the earlier stages cover (first V')
         for name, render in zip(("aux_sketch", "aux_refine"), outputs.rgb_aux.unbind(1)):
-            pre = render.flatten(0, -4)
-            terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
-                1.0 - ssim(pre, target)
-            )
+            mse, dssim = _photometric(render, covered)
+            terms[name] = cfg.recon * mse + cfg.ssim * dssim
             weights[name] = 1.0
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units

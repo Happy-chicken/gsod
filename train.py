@@ -92,18 +92,10 @@ class GSODTraining(L.LightningModule):
             self._validate(0)  # the untrained model, as a baseline
 
     def training_step(self, item: dict, batch_idx: int) -> torch.Tensor:
-        images, cams, ks = item["images"], item["cam2world"], item["intrinsics"]  # (B, V, ...)
-        n_views = images.shape[1]
-        orders = []
-        for _ in range(images.shape[0]):  # view 0: a random view of each scene; the others shuffled
-            ref = self.rng.randrange(n_views)
-            others = [i for i in range(n_views) if i != ref]
-            self.rng.shuffle(others)
-            orders.append([ref] + others)
-        orders = torch.tensor(orders, device=images.device)
-        images = torch.stack([x[o] for x, o in zip(images, orders)])
-        cams = torch.stack([x[o] for x, o in zip(cams, orders)])
-        ks = torch.stack([x[o] for x, o in zip(ks, orders)])
+        n_scenes, n_views = item["images"].shape[:2]
+        orders = torch.tensor([self._view_order(n_views) for _ in range(n_scenes)], device=item["images"].device)
+        scenes = torch.arange(n_scenes, device=orders.device)[:, None]
+        images, cams, ks = (item[key][scenes, orders] for key in ("images", "cam2world", "intrinsics"))  # (B, V, ...)
         # Batches seen. Noise annealed by scenes seen.
         step = (self.start_epoch + self.current_epoch) * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
@@ -113,6 +105,13 @@ class GSODTraining(L.LightningModule):
         for name, value in terms.items():
             self.log(f"train/{name}", value, prog_bar=name == "recon", batch_size=1)
         return loss
+
+    def _view_order(self, n_views: int) -> list[int]:
+        """View 0: a random view of the scene; the others shuffled."""
+        ref = self.rng.randrange(n_views)
+        others = [i for i in range(n_views) if i != ref]
+        self.rng.shuffle(others)
+        return [ref, *others]
 
     def on_before_optimizer_step(self, optimizer) -> None:
         """Clip the model's gradients; log the norm before clipping (one GPU op, no sync)."""

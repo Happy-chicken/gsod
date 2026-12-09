@@ -99,16 +99,15 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
     gt = rec["gt"]
 
     def view(v: int) -> dict[str, Tiles]:
-        foreground = _rgb(rec["fg_rgb"][v])
-        if "box" in rec:  # boxes of the slots that draw something; ring = anchor_init, dot = anchor
-            shown = [row["slot"] for row in rows if row["role"] != "empty"]
-            foreground = draw_boxes(
-                foreground, rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
-            )
+        # Boxes of the slots that draw something; ring = anchor_init, dot = anchor.
+        shown = [row["slot"] for row in rows if row["role"] != "empty"]
+        foreground = draw_boxes(
+            _rgb(rec["fg_rgb"][v]), rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
+        )
         images = [
             (_rgb(rec["target"][v]), "input"),
             (_rgb(rec["rgb"][v]), "render"),
-            *([(_rgb(rec["rgb_pre"][v]), "render before refine")] if rec.get("rgb_pre") is not None else []),
+            (_rgb(rec["rgb_pre"][v]), "render before refine"),
             (foreground, "foreground"),
             (_rgb(rec["bg_rgb"][v]), "background"),
         ]

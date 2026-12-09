@@ -19,8 +19,7 @@ import torch
 import wandb
 from torch.utils.data import Subset
 
-from gsod.configs import DATASETS, config_for, run_config, split_root
-from gsod.data_loader import make_dataset
+from gsod.configs import DATASETS
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
     RECONSTRUCTION_KEYS,
@@ -28,6 +27,7 @@ from gsod.eval.evaluate import (
     SLOT_COLUMNS,
     collect,
     evaluate,
+    load_run,
     slot_table,
 )
 from gsod.eval.visualize import (
@@ -38,7 +38,6 @@ from gsod.eval.visualize import (
     wandb_images,
     wandb_slot_table,
 )
-from gsod.model import load_model
 from gsod.utils.io import latest_run_dir
 
 IMAGE_SCENES = 16
@@ -60,18 +59,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    cfg = config_for(args.dataset)
-    data_root = split_root(cfg, args.split, args.data)
-    checkpoint = args.checkpoint or latest_run_dir(cfg.dataset_mode)
+    checkpoint = args.checkpoint or latest_run_dir(args.dataset)
     if checkpoint is None:
         raise FileNotFoundError("no timestamped checkpoint found; pass --checkpoint explicitly")
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA testing requested but torch.cuda.is_available() is False")
     device = torch.device("cuda")
 
-    cfg = run_config(cfg, Path(checkpoint))
-    model = load_model(cfg, checkpoint, args.suffix, device)
-    dataset = make_dataset(cfg, data_root, args.split, load_masks=True)
+    model, dataset = load_run(args.dataset, checkpoint, args.suffix, args.split, args.data, device, load_masks=True)
     if args.scenes is not None and args.scenes < len(dataset):
         dataset = Subset(dataset, range(args.scenes))
     result = evaluate(model, dataset, device, IMAGE_SCENES)
@@ -90,10 +85,10 @@ def main() -> None:
 
     # Worst NV-ARI first (scenes without GT last).
     scenes = sorted(result.per_scene, key=lambda r: (math.isnan(r["nv_ari"]), r["nv_ari"]))
-    worst = {}
-    for row in scenes[:WORST_SCENES]:
-        rec = collect(model, dataset[row["index"]], device)
-        worst.update(scene_images(rec, slot_table(rec), prefix="worst_"))
+    worst_recs = (collect(model, dataset[row["index"]], device) for row in scenes[:WORST_SCENES])
+    worst = {
+        key: tiles for rec in worst_recs for key, tiles in scene_images(rec, slot_table(rec), prefix="worst_").items()
+    }
 
     run = wandb.init(
         project=WANDB_PROJECT,

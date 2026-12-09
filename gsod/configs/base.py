@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 
-from gsod.utils.io import default_out_dir
+
+def default_out_dir(tag: str) -> str:
+    """checkpoints/<tag>_<local date and time>, e.g. checkpoints/clevr567_20261022_143000."""
+    return str(Path("checkpoints") / f"{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
 
 
 @dataclass

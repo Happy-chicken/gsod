@@ -10,6 +10,8 @@ import math
 
 import torch
 
+GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))  # radians; Fibonacci / sunflower spirals
+
 # Cameras: K, pixels <-> rays.
 
 
@@ -79,7 +81,7 @@ def sphere_directions(n: int) -> torch.Tensor:
     i = torch.arange(n, dtype=torch.float32) + 0.5
     z = 1.0 - 2.0 * i / n
     r = (1.0 - z**2).sqrt()
-    angle = i * math.pi * (3.0 - math.sqrt(5.0))
+    angle = i * GOLDEN_ANGLE
     return torch.stack([r * angle.cos(), r * angle.sin(), z], -1)
 
 

@@ -65,6 +65,11 @@ N_HEADS, N_SKETCH_LAYERS = 4, 2
 REGION_HIDDEN = 64
 
 
+# ObjectHead's output per Gaussian: box position before tanh (3), log scale (3), wxyz quaternion (4), opacity
+# logit, rgb residual (3), sh1 (9).
+_POS, _SCALE, _QUAT, _OPACITY, _RGB, _SH1 = slice(0, 3), slice(3, 6), slice(6, 10), 10, slice(11, 14), slice(14, 23)
+_N_OUT = _SH1.stop
+
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
 _ANCHOR_SHARPNESS = 2.0
 
@@ -126,38 +131,40 @@ class ObjectHead(nn.Module):
 
     def __init__(self, d_model: int):
         super().__init__()
-        self.mlp = mlp(d_model, d_model, 23)
+        self.mlp = mlp(d_model, d_model, _N_OUT)
         with torch.no_grad():
             self.init_output(self.mlp[-1])
 
     def init_output(self, out: nn.Linear) -> None:
         """The output layer at first: small, identity rotation, view-independent, opacity self.opacity."""
-        out.weight[3:].mul_(0.1)
-        out.weight[14:].zero_()  # view-independent at first
+        out.weight[_POS.stop :].mul_(0.1)
+        out.weight[_SH1].zero_()  # view-independent at first
         out.bias.zero_()
-        out.bias[6] = 1.0  # identity quaternion (wxyz)
-        out.bias[10] = logit(self.opacity)
+        out.bias[_QUAT.start] = 1.0  # identity quaternion (wxyz)
+        out.bias[_OPACITY] = logit(self.opacity)
 
     def forward(
-        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None
+        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev: torch.Tensor | None = None
     ) -> tuple[Gaussians, torch.Tensor]:
         """feat (B*K, G, d), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
-        mu, p = self.position(raw[..., 0:3], box, prev)
+        mu, p = self.position(raw[..., _POS], box, prev)
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
         pixel = frame.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
 
         gaussians = Gaussians(
             mu=mu,
-            scale=pixel + self.unit(box, mu.shape[1]) * torch.exp(raw[..., 3:6]),
-            quat=F.normalize(raw[..., 6:10], dim=-1),
-            opacity=torch.sigmoid(raw[..., 10]) * box.presence[:, None],
-            rgb=shift_colour(box.colour[:, None], raw[..., 11:14]),  # the slot's colour + a residual
-            sh1=raw[..., 14:23].unflatten(-1, (3, 3)),
+            scale=pixel + self.unit(box, mu.shape[1]) * torch.exp(raw[..., _SCALE]),
+            quat=F.normalize(raw[..., _QUAT], dim=-1),
+            opacity=torch.sigmoid(raw[..., _OPACITY]) * box.presence[:, None],
+            rgb=shift_colour(box.colour[:, None], raw[..., _RGB]),  # the slot's colour + a residual
+            sh1=raw[..., _SH1].unflatten(-1, (3, 3)),
         )
         return gaussians.map(box.per_scene), p
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: None):
+    def position(
+        self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """raw: box coordinates before tanh (B*K, G, 3) -> centres (B*K, G, 3), raw."""
         return box.point_at(torch.tanh(raw)), raw
 
@@ -178,9 +185,9 @@ class RefineHead(ObjectHead):
 
     def init_output(self, out: nn.Linear) -> None:
         super().init_output(out)
-        out.weight[:3].zero_()  # where the previous stage left them at first
+        out.weight[_POS].zero_()  # where the previous stage left them at first
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """prev: the previous stage's p (B*K, G, 3) -> centres (B*K, G, 3), prev + raw."""
         p = prev + raw
         return box.point_at(torch.tanh(p)), p
@@ -192,7 +199,7 @@ class GridHead(RefineHead):
 
     opacity = GRID_OPACITY
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
         t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
         return box.point_at(t), t

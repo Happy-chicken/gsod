@@ -13,13 +13,17 @@ Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
 
+from gsod.configs import config_for, run_config, split_root
+from gsod.data_loader import MultiViewScenes, make_dataset
 from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
 from gsod.eval.visualize import Tiles, scene_images
+from gsod.model import load_model
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import ssim
 from gsod.structures import ModelOutput
@@ -47,6 +51,8 @@ SLOT_COLUMNS = (
 )
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
+# Share of a slot's view-0 pixels on GT objects for it to be an object (else haze).
+ON_OBJECTS = 0.5
 # An object slot owning fewer view-0 pixels than this draws nothing.
 MIN_SLOT_PIXELS = 20
 
@@ -63,12 +69,27 @@ def _lpips(device: torch.device):
     return _LPIPS[device]
 
 
+def load_run(
+    dataset_mode: str,
+    checkpoint: str | Path,
+    suffix: str,
+    split: str,
+    data: str | None,
+    device: torch.device,
+    load_masks: bool = False,
+) -> tuple[GSODModel, MultiViewScenes]:
+    """A run's model (its config.json's model fields) with its saved weights, and the split's dataset."""
+    cfg = run_config(config_for(dataset_mode), Path(checkpoint))
+    model = load_model(cfg, checkpoint, suffix, device)
+    return model, make_dataset(cfg, split_root(cfg, split, data), split, load_masks=load_masks)
+
+
 @dataclass
 class Evaluation:
-    metrics: dict[str, float] = field(default_factory=dict)
-    per_scene: list[dict] = field(default_factory=list)
-    slots: list[dict] = field(default_factory=list)
-    images: dict[str, Tiles] = field(default_factory=dict)
+    metrics: dict[str, float]
+    per_scene: list[dict]
+    slots: list[dict]
+    images: dict[str, Tiles]
 
 
 @torch.no_grad()
@@ -76,17 +97,24 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0)
     """Every scene once; images of the first n_images."""
     was_training = model.training
     model.eval()
-    out = Evaluation()
-    for i in range(len(dataset)):
+
+    def score(i: int) -> tuple[list[dict], dict, dict[str, Tiles]]:
+        """Scene i -> its slot rows, metrics row, images (none past n_images)."""
         rec = collect(model, dataset[i], device)
         if rec["scene"] < 0:
             rec["scene"] = i
         rows = slot_table(rec)
-        out.slots.extend(rows)
-        out.per_scene.append({"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)})
-        if i < n_images:
-            out.images.update(scene_images(rec, rows))
-    out.metrics = {key: _nanmean([s[key] for s in out.per_scene]) for key in METRIC_KEYS}
+        images = scene_images(rec, rows) if i < n_images else {}
+        return rows, {"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)}, images
+
+    scored = [score(i) for i in range(len(dataset))]
+    per_scene = [scene for _, scene, _ in scored]
+    out = Evaluation(
+        metrics={key: _nanmean([s[key] for s in per_scene]) for key in METRIC_KEYS},
+        per_scene=per_scene,
+        slots=[row for rows, _, _ in scored for row in rows],
+        images={key: tiles for _, _, images in scored for key, tiles in images.items()},
+    )
     model.train(was_training)
     return out
 
@@ -194,7 +222,7 @@ def slot_table(rec: dict) -> list[dict]:
             row["role"] = "draws"
             if gt is not None:
                 labels = gt[0][pixels]
-                if (labels > 0).mean() >= 0.5:
+                if (labels > 0).mean() >= ON_OBJECTS:
                     obj = int(np.bincount(labels[labels > 0]).argmax())
                     target = gt[0] == obj
                     row["gt_object"] = obj
@@ -220,15 +248,13 @@ def slot_table(rec: dict) -> list[dict]:
 
 def object_recall(gt: np.ndarray, labels: np.ndarray) -> float:
     """Share of GT objects one slot owns >= OBJECT_FOUND of."""
-    found = []
-    for o in np.unique(gt):
-        if o == 0:
-            continue
-        own = labels[gt == o]
-        own = own[own > 0]
-        best = np.bincount(own).max() if own.size else 0
-        found.append(best >= OBJECT_FOUND * (gt == o).sum())
-    return float(np.mean(found)) if found else NAN
+
+    def found(o: int) -> bool:
+        own = labels[(gt == o) & (labels > 0)]
+        return (np.bincount(own).max() if own.size else 0) >= OBJECT_FOUND * (gt == o).sum()
+
+    objects = [o for o in np.unique(gt) if o != 0]
+    return float(np.mean([found(o) for o in objects])) if objects else NAN
 
 
 def _nanmean(values) -> float:
