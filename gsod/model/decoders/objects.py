@@ -13,12 +13,11 @@
                 refine: a RefineLayer (each Gaussian reads view 0's pixels
                 around itself, with its slot's ownership as an input, not a gate; then self-attention,
                 FFN); the head moves them by a residual on the box coordinates before tanh.
-4. Fill       FILL_N new Gaussians where the refine is missing: of a FILL_SIDE^3 grid of candidates
-                in the box, FILL_N at random among those the refine does not cover (coverage below
-                COVERED), no gradient. q from the point (position, depth against its slot's refine
-                surface in view 0) and the slot; a FillLayer (reads view 0, cross-attends to the
-                slot's refine Gaussians, FFN); a FillHead: within FILL_JITTER spacings of the point,
-                faint at first. The final Gaussians: the refine's and the fill's together.
+4. Densify    a split score s per refine Gaussian (from its q); DENSE_PARENTS parents drawn by it (Gumbel
+                top-k in training, top-k in eval), each split into DENSE_CHILDREN children: q = the
+                parent's + its seed's embedding; a DensifyLayer (reads view 0, self-attention among one
+                parent's children, FFN); a DensifyHead: within DENSE_REACH of the parent's sigmas, in its
+                frame. The final Gaussians: the refine's, parents x (1 - s), and the children x s.
 
 Colour: the slot's colour + a residual from the Gaussian's feature; no pixel copied (view 0's pixels reach
 it only through what the feature read).
@@ -34,6 +33,7 @@ the attention decides whether a slot shows.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -41,10 +41,9 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
+from gsod.model.layers import TransformerLayer, logit, mlp, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
-from gsod.utils.geometry import quat_rotate
-from gsod.utils.splatter import splat
+from gsod.utils.geometry import quat_rotate, sphere_directions
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
@@ -55,12 +54,10 @@ QUERY_STD = 2.0
 # Transformer: heads, the sketch's layers; RegionHead MLP width.
 N_HEADS, N_SKETCH_LAYERS = 4, 2
 REGION_HIDDEN = 64
-# Fill: candidates per box side; new Gaussians per slot; how far one may move (candidate spacings); its
-# opacity at first; frequency bands of its position encoding; near plane of the refine surface render.
-FILL_SIDE, FILL_N, FILL_JITTER, FILL_OPACITY, FILL_PE_BANDS = 12, 128, 1.0, 0.05, 4
-SURFACE_NEAR = 1e-3
-# Refine coverage at which a candidate counts as taken; eval's fixed candidate order: index x this, mod 1.
-COVERED, GOLDEN = 0.9, (math.sqrt(5.0) - 1.0) / 2.0
+# Densify: parents split per slot; children per parent; how far a child may sit from its parent (the parent's
+# sigmas); where children start (fraction of that, along spread directions); the split score at first (low:
+# the final Gaussians start as the refine's).
+DENSE_PARENTS, DENSE_CHILDREN, DENSE_REACH, DENSE_SEED, SPLIT_INIT = 32, 16, 1.5, 0.5, 0.1
 
 
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
@@ -146,7 +143,7 @@ class ObjectHead(nn.Module):
 
         gaussians = Gaussians(
             mu=mu,
-            scale=pixel + self.unit(box, mu.shape[1]) * torch.exp(raw[..., 3:6]),
+            scale=pixel + self.unit(box, mu.shape[1], prev) * torch.exp(raw[..., 3:6]),
             quat=F.normalize(raw[..., 6:10], dim=-1),
             opacity=torch.sigmoid(raw[..., 10]) * box.presence[:, None],
             rgb=shift_colour(box.colour[:, None], raw[..., 11:14]),  # the slot's colour + a residual
@@ -159,53 +156,32 @@ class ObjectHead(nn.Module):
         p = raw if prev is None else prev + raw
         return box.point_at(torch.tanh(p)), p
 
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+    def unit(self, box: ObjectBox, g: int, prev=None) -> torch.Tensor:
         """-> the scale unit (B*K, 1, 1): G Gaussians tile the box."""
         return box.extent.mean(-1)[:, None, None] / math.sqrt(g)
 
 
-class FillHead(ObjectHead):
-    """A fill feature -> its Gaussian: within FILL_JITTER candidate spacings of its point, about a spacing wide
-    and faint (FILL_OPACITY) at first."""
+class DensifyHead(ObjectHead):
+    """A child's feature -> its Gaussian: in its parent's frame, within DENSE_REACH of its sigmas; its size over
+    cbrt(DENSE_CHILDREN) at first."""
 
     def __init__(self, d_model: int):
-        super().__init__(d_model, residual=True, opacity=FILL_OPACITY)
+        super().__init__(d_model, residual=True)
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
-        """prev: the points (B*K, N, 3), box coordinates -> centres (B*K, N, 3), box coordinates."""
-        t = prev + FILL_JITTER * 2 / FILL_SIDE * torch.tanh(raw)
-        return box.point_at(t), t
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: tuple[Gaussians, torch.Tensor]):
+        """prev: the parents (B*K, N, ...), the seeds (N, 3) before tanh -> centres (B*K, N, 3), parent frame."""
+        parent, seeds = prev
+        local = DENSE_REACH * torch.tanh(seeds + raw)
+        return parent.mu + quat_rotate(parent.quat, parent.scale * local), local
 
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
-        """-> half a candidate spacing along each axis (B*K, 1, 3)."""
-        return box.half_spans()[:, None] / FILL_SIDE
-
-
-def box_grid(side: int) -> torch.Tensor:
-    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
-    c = (torch.arange(side) + 0.5) / side * 2 - 1
-    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
+    def unit(self, box: ObjectBox, g: int, prev=None) -> torch.Tensor:
+        """-> the parents' sizes over cbrt(DENSE_CHILDREN) (B*K, N, 3)."""
+        return prev[0].scale / DENSE_CHILDREN ** (1 / 3)
 
 
-def coverage(points: torch.Tensor, gaussians: Gaussians, presence: torch.Tensor) -> torch.Tensor:
-    """Points (B*K, M, 3), each slot's Gaussians (B*K, G, ...), presence (B*K) -> how much they cover each
-    point (B*K, M): 1 - prod(1 - opacity x density), opacity before presence."""
-    diff = points[:, :, None] - gaussians.mu[:, None]  # (B*K, M, G, 3)
-    inverse = (gaussians.quat * gaussians.quat.new_tensor([1.0, -1.0, -1.0, -1.0]))[:, None].expand(*diff.shape[:3], 4)
-    local = quat_rotate(inverse, diff) / gaussians.scale[:, None]
-    alpha = (gaussians.opacity / presence[:, None].clamp_min(1e-6)).clamp(max=1 - 1e-4)
-    density = torch.exp(-0.5 * local.square().sum(-1))
-    return 1 - torch.log1p(-alpha[:, None] * density).sum(-1).exp()
-
-
-def view0_sample(maps: torch.Tensor, points: torch.Tensor, frame: SceneFrame, image_size) -> torch.Tensor:
-    """Per-slot maps over view 0 (B*K, C, h, w), scene-frame points (B, K, N, 3) -> the maps at their view-0
-    pixels (B*K, N, C), bilinear; 0 outside the image."""
-    b, k, n = points.shape[:3]
-    h, w = image_size
-    uv = frame.pixels(points.flatten(1, 2)).reshape(b * k, n, 2)
-    grid = ((uv + 0.5) / uv.new_tensor([w, h]) * 2 - 1)[:, :, None]
-    return F.grid_sample(maps, grid, align_corners=False)[..., 0].transpose(1, 2)
+def take(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """x (B*K, G, ...), index (B*K, N) -> x at index along dim 1 (B*K, N, ...)."""
+    return x.gather(1, index.view(*index.shape, *[1] * (x.dim() - 2)).expand(*index.shape, *x.shape[2:]))
 
 
 class SketchLayer(nn.Module):
@@ -255,38 +231,25 @@ def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> tor
     return torch.cat([t.expand_as(size), size], -1).detach()
 
 
-class FillLayer(nn.Module):
-    """q + what each fill point reads of view 0 (PixelLifter) -> cross-attention to the slot's refine Gaussians
-    (positions embedded in queries and keys) -> FFN; pre-norm."""
+class DensifyLayer(nn.Module):
+    """Children: their parents' q + their seeds' embedding + what each reads of view 0 (PixelLifter) -> a
+    TransformerLayer among one parent's children (seeds embedded in queries and keys)."""
 
     def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
-        self.pos_embed = mlp(6, d, d)  # fill points' and refine Gaussians' positions alike
-        self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
-        self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d)
-        self.mlp = mlp(d, FFN_RATIO * d, d, act=nn.GELU)
+        self.pos_embed = mlp(3, d, d)  # a seed, parent frame
+        self.layer = TransformerLayer(d, N_HEADS)
 
-    def forward(
-        self,
-        q: torch.Tensor,
-        t: torch.Tensor,
-        gaussians: Gaussians,
-        box: ObjectBox,
-        view: View0,
-        refine_q: torch.Tensor,
-        refine_t: torch.Tensor,
-        refine: Gaussians,
-    ) -> torch.Tensor:
-        """Fill points: q (B*K, N, d), t (B*K, N, 3) box coordinates, Gaussians there (B, K, N, ...); the refine's
-        q (B*K, G, d), t (B*K, G, 3), Gaussians (B, K, G, ...) -> the fill points' q (B*K, N, d)."""
+    def forward(self, q: torch.Tensor, local: torch.Tensor, gaussians: Gaussians, view: View0) -> torch.Tensor:
+        """Parents' q (B*K, P, d), seeds (M, 3) parent frame, the children there (B, K, P*M, ...) -> the
+        children's q (B*K, P*M, d)."""
+        pos = self.pos_embed(local)  # (M, d)
+        q = (q[:, :, None] + pos).flatten(1, 2)
         q = q + self.lifter(q, gaussians, view)
-        h, kv = self.norm_q(q), self.norm_kv(refine_q)
-        pos = self.pos_embed(position_input(t, gaussians, box))
-        pos_refine = self.pos_embed(position_input(refine_t, refine, box))
-        q = q + self.cross_attn(h + pos, kv + pos_refine, kv, need_weights=False)[0]
-        return q + self.mlp(self.norm_mlp(q))
+        families = q.unflatten(1, (-1, DENSE_CHILDREN)).flatten(0, 1)  # (B*K*P, M, d)
+        families = self.layer(families, pos.expand_as(families))
+        return families.unflatten(0, (q.shape[0], -1)).flatten(1, 2)
 
 
 class ObjectDecoder(nn.Module):
@@ -306,12 +269,12 @@ class ObjectDecoder(nn.Module):
         self.region = RegionHead(z_dim, image_size)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), ObjectHead(d, residual=True)
-        self.image_size = tuple(image_size)
-        self.register_buffer("candidates", box_grid(FILL_SIDE), persistent=False)
-        # A fill point's [position encoding, refine alpha and depth against it there] -> its q, with the slot's.
-        self.fill_query = mlp(3 + 6 * FILL_PE_BANDS + 2, d, d)
-        self.fill_slot = nn.Linear(z_dim, d)
-        self.fill_layer, self.fill_head = FillLayer(z_dim, d, image_size), FillHead(d)
+        self.split = mlp(d, d, 1)  # a refine Gaussian's q -> its split score (logit)
+        with torch.no_grad():
+            self.split[-1].bias.fill_(logit(SPLIT_INIT))
+        seeds = math.atanh(DENSE_SEED) * sphere_directions(DENSE_CHILDREN)  # children's seeds, before tanh
+        self.register_buffer("seeds", seeds, persistent=False)
+        self.densify_layer, self.densify_head = DensifyLayer(z_dim, d, image_size), DensifyHead(d)
 
     def forward(
         self,
@@ -324,7 +287,7 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[Gaussians], ObjectBox]:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
         SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the refine, the refine's and the fill's together (the final ones)]; the boxes; scene frame."""
+        [the sketch, the refine, the densified refine (the final ones)]; the boxes; scene frame."""
         side = math.isqrt(attn.shape[-1])
         box = self.region(slots, attn, colours, frame)
         slots = slots.flatten(0, 1)
@@ -333,52 +296,31 @@ class ObjectDecoder(nn.Module):
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, frame)
         q = self.refine_layer(q, p, sketch, box, view)
-        refine, p = self.refine_head(q, box, frame, p)
+        refine, _ = self.refine_head(q, box, frame, p)
+        return [sketch, refine, self.densify(q, refine, box, frame, view)], box
 
-        t = self.choose_fill(refine, box)
-        at = self.fill_points(t, box)
-        alpha, depth = view0_sample(self.surface_maps(refine, frame), at.mu, frame, self.image_size).unbind(-1)
-        z = frame.to_camera(at.mu.flatten(1, 2))[..., 2].reshape(alpha.shape)
-        behind = (alpha * z - depth) / box.extent.mean(-1)[:, None]  # alpha x (its depth - the surface's), box units
-        point = torch.cat([positional_encoding(t, FILL_PE_BANDS), alpha[..., None], behind[..., None]], -1)
-        q_fill = self.fill_query(point) + self.fill_slot(slots)[:, None]
-        q_fill = self.fill_layer(q_fill, t, at, box, view, q, torch.tanh(p), refine)
-        fill, _ = self.fill_head(q_fill, box, frame, t)
-        return [sketch, refine, Gaussians.cat([refine, fill], 2)], box
-
-    def choose_fill(self, refine: Gaussians, box: ObjectBox) -> torch.Tensor:
-        """Refine Gaussians (B, K, G, ...) -> box coordinates (B*K, FILL_N, 3) of FILL_N candidates the refine
-        does not cover, at random in training, in a fixed spread-out order in eval (covered ones only if
-        too few are free); no gradient."""
-        with torch.no_grad():
-            t = self.candidates.expand(box.extent.shape[0], -1, -1)
-            covered = coverage(box.point_at(t), refine.map(lambda v: v.flatten(0, 1)), box.presence) >= COVERED
-            if self.training:
-                keys = torch.rand(covered.shape, device=t.device)
-            else:
-                keys = (torch.arange(t.shape[1], device=t.device) * GOLDEN).frac().expand(covered.shape)
-            index = (keys - covered.to(keys.dtype)).topk(FILL_N, dim=-1).indices  # free ones first
-            return t.gather(1, index[..., None].expand(-1, -1, 3))
-
-    def fill_points(self, t: torch.Tensor, box: ObjectBox) -> Gaussians:
-        """Box coordinates (B*K, N, 3) -> a Gaussian at each (B, K, N, ...), half a spacing wide: where they read."""
-        return Gaussians(
-            mu=box.point_at(t),
-            scale=(box.half_spans()[:, None] / FILL_SIDE).expand_as(t),
-            quat=t.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(*t.shape[:2], 4),
-            opacity=t.new_ones(t.shape[:2]),
+    def densify(self, q: torch.Tensor, refine: Gaussians, box: ObjectBox, frame: SceneFrame, view: View0) -> Gaussians:
+        """Refine q (B*K, G, d), Gaussians (B, K, G, ...) -> the final Gaussians (B, K, G + P*M, ...): the drawn
+        parents x (1 - s), their children x s (s their split score)."""
+        flat = refine.map(lambda v: v.flatten(0, 1))
+        score = self.split(q)[..., 0]  # (B*K, G)
+        keys = score.detach()
+        if self.training:  # Gumbel top-k: parents drawn by their score, without replacement
+            keys = keys - torch.log(-torch.log(torch.rand_like(keys).clamp_min(1e-9)))
+        index = keys.topk(DENSE_PARENTS, dim=-1).indices
+        s = torch.sigmoid(take(score, index))  # (B*K, P)
+        family = index.repeat_interleave(DENSE_CHILDREN, 1)  # each child's parent (B*K, P*M)
+        parent = flat.map(lambda v: take(v, family))
+        seeds = self.seeds.repeat(DENSE_PARENTS, 1)  # (P*M, 3)
+        local = DENSE_REACH * torch.tanh(seeds)
+        at = Gaussians(  # where the children read: at their seeds, their size at first
+            mu=parent.mu + quat_rotate(parent.quat, parent.scale * local),
+            scale=parent.scale / DENSE_CHILDREN ** (1 / 3),
+            quat=parent.quat,
+            opacity=torch.ones_like(parent.opacity),
         ).map(box.per_scene)
-
-    @torch.compiler.disable
-    def surface_maps(self, refine: Gaussians, frame: SceneFrame) -> torch.Tensor:
-        """Refine Gaussians (B, K, G, ...) -> each slot's in view 0 (B*K, 2, H, W): [alpha, alpha x camera
-        depth]; no gradient."""
-        g = refine.detach()
-        b, k, n = g.mu.shape[:3]
-        z = frame.to_camera(g.mu.flatten(1, 2))[..., 2:].reshape(b * k, n, 1)
-        cam2scene = torch.zeros(b, 4, 4, device=z.device, dtype=z.dtype)
-        cam2scene[:, :3, :3], cam2scene[:, :3, 3], cam2scene[:, 3, 3] = frame.rot, frame.origin, 1.0
-        cams = cam2scene.repeat_interleave(k, 0)[:, None]  # (B*K, 1, 4, 4)
-        ks = frame.intrinsics.repeat_interleave(k, 0)[:, None]
-        out = splat(g.map(lambda v: v.flatten(0, 1)), cams, self.image_size, ks, SURFACE_NEAR, features=z)
-        return torch.cat([out["alpha"][:, 0], out["features"][:, 0]], 1)
+        q_child = self.densify_layer(take(q, index), local[:DENSE_CHILDREN], at, view)
+        children, _ = self.densify_head(q_child, box, frame, (parent, seeds))
+        children.opacity = children.opacity * box.per_scene(s.repeat_interleave(DENSE_CHILDREN, 1))
+        fade = box.per_scene(torch.ones_like(flat.opacity).scatter(1, index, 1 - s))
+        return Gaussians.cat([replace(refine, opacity=refine.opacity * fade), children], 2)
