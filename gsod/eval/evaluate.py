@@ -51,6 +51,8 @@ SLOT_COLUMNS = (
 )
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
+# Share of a slot's view-0 pixels on GT objects for it to be an object (else haze).
+ON_OBJECTS = 0.5
 # An object slot owning fewer view-0 pixels than this draws nothing.
 MIN_SLOT_PIXELS = 20
 
@@ -213,7 +215,7 @@ def slot_table(rec: dict) -> list[dict]:
             row["role"] = "draws"
             if gt is not None:
                 labels = gt[0][pixels]
-                if (labels > 0).mean() >= 0.5:
+                if (labels > 0).mean() >= ON_OBJECTS:
                     obj = int(np.bincount(labels[labels > 0]).argmax())
                     target = gt[0] == obj
                     row["gt_object"] = obj
