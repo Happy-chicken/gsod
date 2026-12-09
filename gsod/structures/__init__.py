@@ -1,4 +1,7 @@
-"""Data structures: what the algorithms pass around, no algorithms."""
+"""Data structures: what the algorithms pass around, no algorithms.
+
+Tensor shapes are in the annotations (Shaped[Tensor, "..."]): B scenes, V views, K slots (BK: B*K flattened),
+G Gaussians per slot, N / M points, H W image, s token grid side, C / D / d channels; "..." any leading dims."""
 
 from gsod.structures.boxes import ObjectBox
 from gsod.structures.frame import SceneFrame

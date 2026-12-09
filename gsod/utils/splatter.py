@@ -4,8 +4,10 @@ scenes): Gaussians -> rgb, alpha, depth in all views, any leading batch dims."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Annotated as Shaped
 
 import torch
+from torch import Tensor
 
 from gsod.structures import Gaussians
 
@@ -15,25 +17,29 @@ EPS2D = 0.3
 
 @dataclass
 class Splatted:
-    """rgb (..., V, 3, H, W), depth (..., V, 1, H, W; premultiplied by alpha), alpha (..., V, 1, H, W)."""
+    """rgb, depth (premultiplied by alpha), alpha; leading dims as the cameras'."""
 
-    rgb: torch.Tensor
-    depth: torch.Tensor
-    alpha: torch.Tensor
+    rgb: Shaped[Tensor, "... V 3 H W"]
+    depth: Shaped[Tensor, "... V 1 H W"]
+    alpha: Shaped[Tensor, "... V 1 H W"]
 
 
 @dataclass
 class SplattedFeatures:
-    """features (..., V, D, H, W), alpha (..., V, 1, H, W)."""
+    """features, alpha; leading dims as the cameras'."""
 
-    features: torch.Tensor
-    alpha: torch.Tensor
+    features: Shaped[Tensor, "... V D H W"]
+    alpha: Shaped[Tensor, "... V 1 H W"]
 
 
 def splat(
-    gaussians: Gaussians, cam2world: torch.Tensor, image_size: tuple[int, int], intrinsics: torch.Tensor, near: float
+    gaussians: Gaussians,
+    cam2world: Shaped[Tensor, "... V 4 4"],
+    image_size: tuple[int, int],
+    intrinsics: Shaped[Tensor, "... V 3 3"],
+    near: float,
 ) -> Splatted:
-    """Gaussians (..., N, .), cam2world and K (..., V, 4, 4 / 3, 3) -> their colours, depth and alpha."""
+    """Gaussians (leading dims ..., N) seen from cam2world with K -> their colours, depth and alpha."""
     colors, sh_degree = gaussians.sh_coefficients()
     rendered, alpha = _rasterize(gaussians, cam2world, image_size, intrinsics, near, colors, sh_degree, "RGB+D")
     return Splatted(rgb=rendered[..., :3, :, :], depth=rendered[..., 3:4, :, :], alpha=alpha)
@@ -41,21 +47,23 @@ def splat(
 
 def splat_features(
     gaussians: Gaussians,
-    cam2world: torch.Tensor,
+    cam2world: Shaped[Tensor, "... V 4 4"],
     image_size: tuple[int, int],
-    intrinsics: torch.Tensor,
+    intrinsics: Shaped[Tensor, "... V 3 3"],
     near: float,
-    features: torch.Tensor,
+    features: Shaped[Tensor, "... N D"],
 ) -> SplattedFeatures:
-    """As splat, with features (..., N, D) in place of colours -> them blended, and alpha."""
+    """As splat, with features in place of colours -> them blended, and alpha."""
     rendered, alpha = _rasterize(
         gaussians, cam2world, image_size, intrinsics, near, features.float().contiguous(), None, "RGB"
     )
     return SplattedFeatures(features=rendered, alpha=alpha)
 
 
-def _rasterize(gaussians, cam2world, image_size, intrinsics, near, colors, sh_degree, mode):
-    """gsplat's rasterization -> rendered channels (..., V, C, H, W), alpha (..., V, 1, H, W)."""
+def _rasterize(
+    gaussians, cam2world, image_size, intrinsics, near, colors, sh_degree, mode
+) -> tuple[Shaped[Tensor, "... V C H W"], Shaped[Tensor, "... V 1 H W"]]:
+    """gsplat's rasterization -> rendered channels, alpha."""
     if not gaussians.mu.is_cuda:
         raise RuntimeError("splat needs CUDA tensors; this project requires CUDA")
 

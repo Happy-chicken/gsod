@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
+from typing import Annotated as Shaped
 
 import torch
+from torch import Tensor
 
 from gsod.structures.frame import SceneFrame
 from gsod.utils.geometry import quat_mul, rotate_sh1, yaw_matrix, yaw_quat
@@ -15,15 +17,15 @@ SH_C0 = 0.28209479177387814  # degree-0 real SH constant (gsplat / 3DGS)
 
 @dataclass
 class Gaussians:
-    """Centres mu (..., 3), std devs along their axes scale (..., 3), wxyz unit rotations quat (..., 4),
-    opacity (...); colour rgb (..., 3) in [0, 1] and degree-1 SH sh1 (..., 3, 3), where there is one."""
+    """Centres mu, std devs along their axes scale, wxyz unit rotations quat, opacity; colour rgb in [0, 1]
+    and degree-1 SH sh1, where there is one. Leading dims "..." shared, e.g. (B, K, G) or (B, N)."""
 
-    mu: torch.Tensor
-    scale: torch.Tensor
-    quat: torch.Tensor
-    opacity: torch.Tensor
-    rgb: torch.Tensor | None = None
-    sh1: torch.Tensor | None = None
+    mu: Shaped[Tensor, "... 3"]
+    scale: Shaped[Tensor, "... 3"]
+    quat: Shaped[Tensor, "... 4"]
+    opacity: Shaped[Tensor, "..."]
+    rgb: Shaped[Tensor, "... 3"] | None = None
+    sh1: Shaped[Tensor, "... 3 3"] | None = None
 
     def map(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Gaussians:
         """fn applied to every attribute there is (on the leading dims they share)."""
@@ -39,7 +41,7 @@ class Gaussians:
         return Gaussians(**{name: torch.cat([getattr(p, name) for p in parts], dim) for name in names})
 
     def to_world(self, frame: SceneFrame) -> Gaussians:
-        """Scene frame (B, ..., per-Gaussian dims) -> world: orientations and SH turned by the frame's yaw,
+        """Scene frame (leading dims B, ...) -> world: orientations and SH turned by the frame's yaw,
         then placed as aligned_to_world."""
         lead = self.mu.shape[1:-1]  # e.g. (M,) or (slots, G)
         out = self.map(lambda v: v.flatten(1, len(lead)))  # (B, M, ...)
@@ -52,7 +54,7 @@ class Gaussians:
         return out.map(lambda v: v.unflatten(1, lead))
 
     def aligned_to_world(self, frame: SceneFrame) -> Gaussians:
-        """World-aligned scene-frame Gaussians (B, M, ...; the floor's) -> world: moved and scaled, not turned."""
+        """World-aligned scene-frame Gaussians (leading dims B, M; the floor's) -> world: moved and scaled."""
         return Gaussians(
             mu=frame.aligned_to_world(self.mu),
             scale=self.scale * frame.scale.to(self.scale.dtype)[..., None, None],
@@ -62,8 +64,8 @@ class Gaussians:
             sh1=self.sh1,
         )
 
-    def sh_coefficients(self) -> tuple[torch.Tensor, int | None]:
-        """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3); the SH degree."""
+    def sh_coefficients(self) -> tuple[Shaped[Tensor, "... 3"] | Shaped[Tensor, "... 4 3"], int | None]:
+        """gsplat colours: rgb, or with sh1 SH coefficients; the SH degree."""
         rgb = self.rgb.float()
         if self.sh1 is None:
             return rgb.contiguous(), None

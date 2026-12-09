@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Annotated as Shaped
 
-import torch
+from torch import Tensor
 
 from gsod.structures.frame import SceneFrame
 
 
 @dataclass
 class View0:
-    """image (B, 3, H, W), its pixel features (B, C, H', W'), the object slots' attention (B, K, s, s),
-    its SceneFrames."""
+    """image, its pixel features (H/4), the object slots' attention, its SceneFrames."""
 
-    image: torch.Tensor
-    features: torch.Tensor
-    attn: torch.Tensor
+    image: Shaped[Tensor, "B 3 H W"]
+    features: Shaped[Tensor, "B C h w"]
+    attn: Shaped[Tensor, "B K s s"]
     frame: SceneFrame

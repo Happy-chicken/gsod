@@ -5,9 +5,11 @@ rgb and its slot's ownership there (an input, not a gate: it sees every pixel)."
 
 from __future__ import annotations
 
+from typing import Annotated as Shaped
+
 import torch
 import torch.nn.functional as F
-from torch import nn
+from torch import Tensor, nn
 
 from gsod.structures import Gaussians, View0
 from gsod.utils.geometry import quat_rotate, sphere_directions
@@ -15,9 +17,11 @@ from gsod.utils.geometry import quat_rotate, sphere_directions
 N_POINTS = 4  # learned points per head, besides the centre
 
 
-def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, int]) -> torch.Tensor:
-    """Each Gaussian's scene-frame points (B, K, G, M, 3), view 0 -> at each point's view-0 pixel:
-    [features, rgb, its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
+def sample_own_pixels(
+    points: Shaped[Tensor, "B K G M 3"], view: View0, image_size: tuple[int, int]
+) -> Shaped[Tensor, "B K G M C+4"]:
+    """Each Gaussian's scene-frame points, view 0 -> at each point's view-0 pixel: [features, rgb, its slot's
+    ownership]; 0 outside the image."""
     b, k, g, m = points.shape[:4]
     h, w = image_size
     size = points.new_tensor([w, h])
@@ -25,7 +29,7 @@ def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, 
     uv = view.frame.pixels(points.flatten(1, 3))
     grid = (uv.unflatten(1, (k * g, m)) + 0.5) / size * 2 - 1  # (B, N, M, 2)
 
-    def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
+    def sample(x: Shaped[Tensor, "B C h w"]) -> Shaped[Tensor, "B N M C"]:
         return F.grid_sample(x, grid, align_corners=False).permute(0, 2, 3, 1)
 
     own_slot = torch.arange(k, device=points.device).repeat_interleave(g)  # slot of each Gaussian
@@ -55,8 +59,8 @@ class PixelLifter(nn.Module):
             self.out.weight.zero_()
             self.out.bias.zero_()
 
-    def forward(self, q: torch.Tensor, gaussians: Gaussians, view: View0) -> torch.Tensor:
-        """q (B*K, G, d), the Gaussians it reads at (B, K, G, ...), view 0 -> (B*K, G, d)."""
+    def forward(self, q: Shaped[Tensor, "BK G d"], gaussians: Gaussians, view: View0) -> Shaped[Tensor, "BK G d"]:
+        """q, the Gaussians it reads at (leading dims B, K, G), view 0 -> what each reads."""
         g = gaussians.detach().map(lambda v: v.flatten(0, 1))  # no gradient to them
         h, shape, per_head = self.n_heads, gaussians.mu.shape[:2], N_POINTS + 1
         local = self.to_offsets(q).unflatten(-1, (h, N_POINTS, 3))

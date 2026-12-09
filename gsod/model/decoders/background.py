@@ -10,9 +10,10 @@ read per pixel, so the background cannot copy an object. World-aligned.
 from __future__ import annotations
 
 import math
+from typing import Annotated as Shaped
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 
 from gsod.model.layers import logit, positional_encoding, shift_colour
 from gsod.structures import Gaussians, SceneFrame
@@ -28,15 +29,15 @@ FLOOR_OPACITY_INIT = 0.95
 _N_OUT = 17
 
 
-def _anchors() -> torch.Tensor:
-    """(A, 3) anchor centres on the floor."""
+def _anchors() -> Shaped[Tensor, "A 3"]:
+    """Anchor centres on the floor."""
     lin = torch.linspace(-FLOOR_HALF + 0.5 * _SPACING, FLOOR_HALF - 0.5 * _SPACING, ANCHOR_SIDE)
     y, x = torch.meshgrid(lin, lin, indexing="ij")
     return torch.stack([x.flatten(), y.flatten(), torch.zeros(x.numel())], -1)
 
 
-def _cell_pattern() -> torch.Tensor:
-    """(G, 2) initial offsets: a sunflower pattern filling one cell."""
+def _cell_pattern() -> Shaped[Tensor, "G 2"]:
+    """Initial offsets: a sunflower pattern filling one cell."""
     i = torch.arange(GAUSSIANS_PER_ANCHOR, dtype=torch.float32) + 0.5
     r = 0.5 * _SPACING * (i / GAUSSIANS_PER_ANCHOR).sqrt()
     angle = i * math.pi * (3.0 - math.sqrt(5.0))
@@ -62,9 +63,14 @@ class BackgroundDecoder(nn.Module):
         self.register_buffer("anchors", _anchors(), persistent=False)
         self.register_buffer("pattern", _cell_pattern(), persistent=False)
 
-    def forward(self, latent: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> Gaussians:
-        """latent (B, C), background attention (B, N), token colours (B, N, 3),
-        view 0's SceneFrames -> Gaussians (B, A*G, ...)."""
+    def forward(
+        self,
+        latent: Shaped[Tensor, "B C"],
+        attn: Shaped[Tensor, "B N"],
+        colours: Shaped[Tensor, "B N 3"],
+        frame: SceneFrame,
+    ) -> Gaussians:
+        """Background slot, its attention, token colours, view 0's SceneFrames -> floor Gaussians (B, A*G)."""
         b = latent.shape[0]
         mean = (attn[..., None] * colours).sum(-2) / attn.sum(-1, keepdim=True).clamp_min(1e-6)  # (B, 3)
         yaw = frame.yaw
