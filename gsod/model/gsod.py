@@ -16,11 +16,9 @@ background.
 
 from __future__ import annotations
 
-from typing import Annotated as Shaped
-
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, ResUNetEncoder
@@ -73,20 +71,15 @@ class GSODModel(nn.Module):
             "PixelEncoder": self.pixel_encoder,
         }
 
-    def encode(self, images: Shaped[Tensor, "B 3 H W"]) -> Shaped[Tensor, "B s*s C"]:
-        """View-0 images -> encoder tokens, s = input_size."""
+    def encode(self, images: torch.Tensor) -> torch.Tensor:
+        """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""
         return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
 
     def decode_objects(
-        self,
-        slots: Shaped[Tensor, "B K-1 C"],
-        attn: Shaped[Tensor, "B K-1 s*s"],
-        colours: Shaped[Tensor, "B s*s 3"],
-        frame: SceneFrame,
-        image: Shaped[Tensor, "B 3 H W"],
+        self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
     ) -> tuple[list[Gaussians], Boxes]:
-        """Object slots, their attention, token colours, view 0 -> each stage's scene-frame Gaussians (leading
-        dims B, K-1, G), the final ones last; the boxes."""
+        """slots (B, K-1, C), their attention (B, K-1, s*s), token colours (B, s*s, 3), view 0
+        -> each stage's scene-frame Gaussians (B, K-1, G, ...), the final ones last; the boxes."""
         stages, box = self.obj_decoder(slots, attn, colours, frame, image, self.pixel_encoder(image))
         return stages, Boxes(
             extent=box.per_scene(box.extent),
@@ -96,22 +89,19 @@ class GSODModel(nn.Module):
         )
 
     def decode_background(
-        self,
-        bg_slot: Shaped[Tensor, "B C"],
-        attn: Shaped[Tensor, "B s*s"],
-        colours: Shaped[Tensor, "B s*s 3"],
-        frame: SceneFrame,
+        self, bg_slot: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame
     ) -> Gaussians:
-        """Background slot, its attention, token colours -> world floor Gaussians (leading dims B, M)."""
+        """Background slots (B, C), attention (B, s*s), token colours
+        (B, s*s, 3) -> world floor Gaussians (B, M, ...)."""
         return self.bg_decoder(bg_slot, attn, colours, frame).aligned_to_world(frame)
 
     @staticmethod
     def merge(objects: Gaussians, floor: Gaussians) -> Gaussians:
-        """Object (leading dims B, K-1, G) and floor (B, M) Gaussians -> every Gaussian (B, N), objects first."""
+        """Object (B, K-1, G, ...) and floor (B, M, ...) Gaussians -> every Gaussian (B, N, ...), objects first."""
         return Gaussians.cat([objects.map(lambda v: v.flatten(1, 2)), floor], 1)
 
-    def default_intrinsics(self, cam2world: Shaped[Tensor, "... 4 4"]) -> Shaped[Tensor, "... 3 3"]:
-        """cam2world -> the default K, for views without their own."""
+    def default_intrinsics(self, cam2world: torch.Tensor) -> torch.Tensor:
+        """cam2world (..., 4, 4) -> the default K (..., 3, 3), for views without their own."""
         k = default_intrinsics(self.image_size, self.focal_ratio).to(cam2world)
         return k.expand(*cam2world.shape[:-2], 3, 3)
 
@@ -119,11 +109,11 @@ class GSODModel(nn.Module):
         self,
         objects: Gaussians,
         floor: Gaussians,
-        cam2world: Shaped[Tensor, "B V 4 4"],
-        intrinsics: Shaped[Tensor, "B V 3 3"],
+        cam2world: torch.Tensor,
+        intrinsics: torch.Tensor,
     ) -> Render:
-        """World object and floor Gaussians rendered into cam2world with K: all sorted and blended together;
-        per-slot masks from the same blending."""
+        """World object and floor Gaussians rendered into cam2world (B, V, 4, 4) with K (B, V, 3, 3):
+        all sorted and blended together; per-slot masks from the same blending."""
         b, n_obj, n_gauss = objects.mu.shape[:3]
         every = self.merge(objects, floor)
         cams = (cam2world, self.image_size, intrinsics, self.near)
@@ -164,13 +154,10 @@ class GSODModel(nn.Module):
         )
 
     def forward(
-        self,
-        images: Shaped[Tensor, "B V 3 H W"],
-        cam2world: Shaped[Tensor, "B V 4 4"],
-        intrinsics: Shaped[Tensor, "B V 3 3"] | None = None,
+        self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None
     ) -> ModelOutput:
-        """Images in [0, 1], cam2world, K in pixels of the images (None: the default camera) -> the render,
-        attention and boxes."""
+        """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
+        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
         if intrinsics is None:
             intrinsics = self.default_intrinsics(cam2world)
         tokens = self.encode(images[:, 0])  # DINO

@@ -33,22 +33,14 @@ the attention decides whether a slot shows.
 from __future__ import annotations
 
 import math
-from typing import Annotated as Shaped
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import (
-    FFN_RATIO,
-    TransformerLayer,
-    logit,
-    mlp,
-    positional_encoding,
-    shift_colour,
-)
+from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -70,14 +62,14 @@ _ANCHOR_SHARPNESS = 2.0
 
 
 def init_attention_anchor(
-    attn: Shaped[Tensor, "B K N"],
-    colours: Shaped[Tensor, "B N 3"],
+    attn: torch.Tensor,
+    colours: torch.Tensor,
     frame: SceneFrame,
     image_size: tuple[int, int],
-) -> tuple[Shaped[Tensor, "B K 3"], Shaped[Tensor, "B K 3"]]:
-    """Slots' attention, token colours, view 0's SceneFrames -> anchor_init on the floor, colour there;
-    scene frame."""
-    # Each token's view-0 ray, the tokens a side x side grid over the image.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
+    anchor_init on the floor, colour there (B, K, 3); scene frame."""
+    # Each token's view-0 ray (B, N, 3), the tokens a side x side grid over the image.
     rays = frame.grid_rays(math.isqrt(attn.shape[-1]), image_size)
     # Where each ray meets the floor z = 0 (rays not going down stay at the camera), kept on the floor.
     t = (-frame.origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
@@ -100,14 +92,9 @@ class RegionHead(nn.Module):
             self.mlp[-1].weight.zero_()
             self.mlp[-1].bias.zero_()
 
-    def forward(
-        self,
-        slots: Shaped[Tensor, "B K C"],
-        attn: Shaped[Tensor, "B K N"],
-        colours: Shaped[Tensor, "B N 3"],
-        frame: SceneFrame,
-    ) -> ObjectBox:
-        """Object slots, their attention, token colours, view 0's SceneFrames -> the boxes; scene frame."""
+    def forward(self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> ObjectBox:
+        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's SceneFrames
+        -> the boxes, slots flattened; scene frame."""
         anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
         ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
         anchor_init = anchor_init.flatten(0, 1)
@@ -146,9 +133,9 @@ class ObjectHead(nn.Module):
         out.bias[10] = logit(self.opacity)
 
     def forward(
-        self, feat: Shaped[Tensor, "BK G d"], box: ObjectBox, frame: SceneFrame, prev=None
-    ) -> tuple[Gaussians, Shaped[Tensor, "BK G 3"]]:
-        """Features, prev (see position) -> Gaussians (leading dims B, K, G), p."""
+        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None
+    ) -> tuple[Gaussians, torch.Tensor]:
+        """feat (B*K, G, d), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
         mu, p = self.position(raw[..., 0:3], box, prev)
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
@@ -164,19 +151,17 @@ class ObjectHead(nn.Module):
         )
         return gaussians.map(box.per_scene), p
 
-    def position(
-        self, raw: Shaped[Tensor, "BK G 3"], box: ObjectBox, prev: None
-    ) -> tuple[Shaped[Tensor, "BK G 3"], Shaped[Tensor, "BK G 3"]]:
-        """raw: box coordinates before tanh -> centres, raw."""
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: None):
+        """raw: box coordinates before tanh (B*K, G, 3) -> centres (B*K, G, 3), raw."""
         return box.point_at(torch.tanh(raw)), raw
 
-    def unit(self, box: ObjectBox, g: int) -> Shaped[Tensor, "BK 1 1"]:
-        """-> the scale unit: G Gaussians tile the box."""
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+        """-> the scale unit (B*K, 1, 1): G Gaussians tile the box."""
         return box.extent.mean(-1)[:, None, None] / math.sqrt(g)
 
 
-def box_grid(side: int) -> Shaped[Tensor, "side^3 3"]:
-    """-> the centres of side^3 cells tiling [-1, 1]^3, box coordinates."""
+def box_grid(side: int) -> torch.Tensor:
+    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
     c = (torch.arange(side) + 0.5) / side * 2 - 1
     return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
 
@@ -189,10 +174,8 @@ class RefineHead(ObjectHead):
         super().init_output(out)
         out.weight[:3].zero_()  # where the previous stage left them at first
 
-    def position(
-        self, raw: Shaped[Tensor, "BK G 3"], box: ObjectBox, prev: Shaped[Tensor, "BK G 3"]
-    ) -> tuple[Shaped[Tensor, "BK G 3"], Shaped[Tensor, "BK G 3"]]:
-        """prev: the previous stage's p -> centres, prev + raw."""
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+        """prev: the previous stage's p (B*K, G, 3) -> centres (B*K, G, 3), prev + raw."""
         p = prev + raw
         return box.point_at(torch.tanh(p)), p
 
@@ -203,15 +186,13 @@ class GridHead(RefineHead):
 
     opacity = GRID_OPACITY
 
-    def position(
-        self, raw: Shaped[Tensor, "BK G 3"], box: ObjectBox, prev: Shaped[Tensor, "G 3"]
-    ) -> tuple[Shaped[Tensor, "BK G 3"], Shaped[Tensor, "BK G 3"]]:
-        """prev: the cells' centres, box coordinates -> centres, box coordinates."""
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
         t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
         return box.point_at(t), t
 
-    def unit(self, box: ObjectBox, g: int) -> Shaped[Tensor, "BK 1 3"]:
-        """-> half a cell along each axis."""
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+        """-> half a cell along each axis (B*K, 1, 3)."""
         return box.half_spans()[:, None] / GRID_SIDE
 
 
@@ -227,8 +208,8 @@ class SketchLayer(nn.Module):
         nn.init.zeros_(self.modulation.bias)
         self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
 
-    def forward(self, queries: Shaped[Tensor, "G d"], slot: Shaped[Tensor, "BK C"]) -> Shaped[Tensor, "BK G d"]:
-        """Learned queries, slots -> each slot's queries."""
+    def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
+        """Learned queries (G, d), slots (K, C) -> (K, G, d)."""
         shift, scale = self.modulation(slot)[:, None].chunk(2, -1)
         x = self.norm(queries) * (1 + scale) + shift
         for layer in self.layers:
@@ -247,21 +228,17 @@ class RefineLayer(nn.Module):
         self.layer = TransformerLayer(d, N_HEADS)
 
     def forward(
-        self,
-        q: Shaped[Tensor, "BK G d"],
-        p: Shaped[Tensor, "BK G 3"],
-        gaussians: Gaussians,
-        box: ObjectBox,
-        view: View0,
-    ) -> Shaped[Tensor, "BK G d"]:
-        """q; where the Gaussians start: p, box coordinates before tanh, and the Gaussians -> q."""
+        self, q: torch.Tensor, p: torch.Tensor, gaussians: Gaussians, box: ObjectBox, view: View0
+    ) -> torch.Tensor:
+        """q (B*K, G, d); where the Gaussians start: p (B*K, G, 3), box coordinates before tanh, and
+        the Gaussians (B, K, G, ...) -> q (B*K, G, d)."""
         q = q + self.lifter(q, gaussians, view)
         return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
 
 
-def position_input(t: Shaped[Tensor, "BK G 3"], gaussians: Gaussians, box: ObjectBox) -> Shaped[Tensor, "BK G 6"]:
-    """Box coordinates t, the Gaussians -> [t, log(scale / box half size)], no gradient: what the position
-    embeddings see."""
+def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
+    """Box coordinates t (B*K, G, 3), the Gaussians (B, K, G, ...) -> [t, log(scale / box half size)]
+    (B*K, G, 6), no gradient: what the position embeddings see."""
     size = (gaussians.scale.flatten(0, 1) / box.extent[:, None]).log()
     return torch.cat([t.expand_as(size), size], -1).detach()
 
@@ -281,17 +258,17 @@ class GridLayer(nn.Module):
 
     def forward(
         self,
-        q: Shaped[Tensor, "BK M d"],
-        t: Shaped[Tensor, "M 3"],
+        q: torch.Tensor,
+        t: torch.Tensor,
         gaussians: Gaussians,
         box: ObjectBox,
         view: View0,
-        refine_q: Shaped[Tensor, "BK G d"],
-        refine_t: Shaped[Tensor, "BK G 3"],
+        refine_q: torch.Tensor,
+        refine_t: torch.Tensor,
         refine: Gaussians,
-    ) -> Shaped[Tensor, "BK M d"]:
-        """Cells: q, centres t in box coordinates, their Gaussians; the refine stage's q, t and Gaussians
-        -> the cells' q."""
+    ) -> torch.Tensor:
+        """Cells: q (B*K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
+        refine stage's q (B*K, G, d), t (B*K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B*K, M, d)."""
         q = q + self.lifter(q, gaussians, view)
         h, kv = self.norm_q(q), self.norm_kv(refine_q)
         pos = self.pos_embed(position_input(t, gaussians, box))
@@ -325,16 +302,16 @@ class ObjectDecoder(nn.Module):
 
     def forward(
         self,
-        slots: Shaped[Tensor, "B K C"],
-        attn: Shaped[Tensor, "B K N"],
-        colours: Shaped[Tensor, "B N 3"],
+        slots: torch.Tensor,
+        attn: torch.Tensor,
+        colours: torch.Tensor,
         frame: SceneFrame,
-        image: Shaped[Tensor, "B 3 H W"],
-        features: Shaped[Tensor, "B C h w"],
+        image: torch.Tensor,
+        features: torch.Tensor,
     ) -> tuple[list[Gaussians], ObjectBox]:
-        """Object slots, their attention, token colours, view 0's SceneFrames, image and pixel features
-        -> each stage's Gaussians (leading dims B, K, G): [the sketch, the refine, the grid (the final ones)];
-        the boxes; scene frame."""
+        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
+        SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
+        [the sketch, the refine, the grid (the final ones)]; the boxes; scene frame."""
         side = math.isqrt(attn.shape[-1])
         box = self.region(slots, attn, colours, frame)
         slots = slots.flatten(0, 1)
@@ -351,7 +328,7 @@ class ObjectDecoder(nn.Module):
         return [sketch, refine, grid], box
 
     def grid_cells(self, box: ObjectBox) -> Gaussians:
-        """-> a Gaussian per cell (leading dims B, K, M): at its centre, half a cell wide, where they first read."""
+        """-> a Gaussian per cell (B, K, M, ...): at its centre, half a cell wide, where the cells first read."""
         t = self.grid.expand(box.extent.shape[0], -1, -1)
         return Gaussians(
             mu=box.point_at(t),

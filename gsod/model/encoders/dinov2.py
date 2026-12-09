@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated as Shaped
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import nn
 
 from gsod.model.layers import conv_block
 
@@ -17,7 +16,7 @@ MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)  # ImageNet
 
 
 class DinoEncoder(nn.Module):
-    """Image in [0, 1] -> features (C = z_dim, s = out_size)."""
+    """B x 3 x H x W image in [0, 1] -> B x C x s x s features (C = z_dim, s = out_size)."""
 
     def __init__(self, z_dim: int, out_size: int):
         super().__init__()
@@ -36,7 +35,7 @@ class DinoEncoder(nn.Module):
         self.dino.eval()  # frozen: always eval
         return self
 
-    def forward(self, images: Shaped[Tensor, "B 3 H W"]) -> Shaped[Tensor, "B C s s"]:
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(images, size=self.grid * PATCH, mode="bilinear", align_corners=False, antialias=True)
         x = (x - x.new_tensor(MEAN)[:, None, None]) / x.new_tensor(STD)[:, None, None]
         with torch.no_grad():

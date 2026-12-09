@@ -6,10 +6,8 @@ through to the queries). Slot 0 is the background."""
 
 from __future__ import annotations
 
-from typing import Annotated as Shaped
-
 import torch
-from torch import Tensor, nn
+from torch import nn
 from torch.nn import init
 
 from gsod.model.layers import mlp
@@ -23,7 +21,7 @@ EPS = 1.0  # weighted mean: attention / (its sum + EPS)
 HIDDEN = 128  # MLP width (at least the slot size)
 
 
-def _drop_path(x: Shaped[Tensor, "B K D"], training: bool) -> Shaped[Tensor, "B K D"]:
+def _drop_path(x: torch.Tensor, training: bool) -> torch.Tensor:
     """Drop the whole residual of a sample with probability DROP_PATH."""
     if not training:
         return x
@@ -32,7 +30,7 @@ def _drop_path(x: Shaped[Tensor, "B K D"], training: bool) -> Shaped[Tensor, "B 
 
 
 class SlotAttention(nn.Module):
-    """Tokens -> background slot, object slots, attention."""
+    """(b, N, C) tokens -> background slot, object slots, attention (b, K, N)."""
 
     def __init__(self, num_slots: int, dim: int, iters: int):
         """dim: token and slot size."""
@@ -66,10 +64,8 @@ class SlotAttention(nn.Module):
         self.sigma.fill_(sigma)
         self.noisy = sigma > 0
 
-    def forward(
-        self, tokens: Shaped[Tensor, "B N C"]
-    ) -> tuple[Shaped[Tensor, "B D"], Shaped[Tensor, "B K-1 D"], Shaped[Tensor, "B K N"]]:
-        """Tokens -> background slot, object slots, attention (slot 0: the background)."""
+    def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Tokens (b, N, C) -> background slot (b, D), object slots (b, K-1, D), attention (b, K, N)."""
         # Keys / values: tokens + position embedding.
         feat = self.mlp_feat(tokens + self.to_pos(self._grid(tokens.shape[1], tokens.device)))
         feat = self.norm_feat(feat)
@@ -94,29 +90,23 @@ class SlotAttention(nn.Module):
         return slot_bg[:, 0], slot_obj, attn
 
     def _attend(
-        self,
-        slot_bg: Shaped[Tensor, "B 1 D"],
-        slot_obj: Shaped[Tensor, "B K-1 D"],
-        k: Shaped[Tensor, "B N D"],
-        v: Shaped[Tensor, "B N D"],
-    ) -> tuple[Shaped[Tensor, "B K N"], Shaped[Tensor, "B K D"]]:
-        """-> attention and the weighted means of v."""
+        self, slot_bg: torch.Tensor, slot_obj: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """-> attention (b, K, N) and the weighted means of v (b, K, D)."""
         dots_bg = torch.einsum("bid,bjd->bij", self.to_q_bg(slot_bg), k) * self.scale
         dots_obj = torch.einsum("bid,bjd->bij", self.to_q(slot_obj), k) * self.scale
         attn = torch.cat([dots_bg, dots_obj], dim=1).softmax(dim=1)
         attn_wm = attn / (attn.sum(-1, keepdim=True) + EPS)
         return attn, torch.einsum("bij,bjd->bid", attn_wm, v)
 
-    def _update(
-        self, gru: nn.GRUCell, mlp: nn.Module, updates: Shaped[Tensor, "B K D"], prev: Shaped[Tensor, "B K D"]
-    ) -> Shaped[Tensor, "B K D"]:
+    def _update(self, gru: nn.GRUCell, mlp: nn.Module, updates: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
         b, k, d = prev.shape
         slots = gru(updates.reshape(-1, d), prev.reshape(-1, d)).reshape(b, k, d)
         return slots + _drop_path(mlp(slots), self.training)
 
     @staticmethod
-    def _grid(n_tokens: int, device: torch.device) -> Shaped[Tensor, "1 N 4"]:
-        """[x, y, 1-x, 1-y] of a square token grid."""
+    def _grid(n_tokens: int, device: torch.device) -> torch.Tensor:
+        """(1, N, 4) [x, y, 1-x, 1-y] of a square token grid."""
         side = int(round(n_tokens**0.5))
         assert side * side == n_tokens, "tokens must form a square grid"
         lin = torch.linspace(0.0, 1.0, side, device=device)

@@ -9,17 +9,15 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
 
 from __future__ import annotations
 
-from typing import Annotated as Shaped
-
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import nn
 
 from gsod.configs.base import LossConfig
 from gsod.structures import ModelOutput
 
 
-def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> Shaped[Tensor, "C 1 size size"]:
+def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
     coords = torch.arange(size, device=device, dtype=dtype) - size // 2
     g = torch.exp(-(coords**2) / (2.0 * sigma**2))
     g = g / g.sum()
@@ -27,10 +25,8 @@ def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> S
     return window.expand(channels, 1, size, size)
 
 
-def ssim(
-    x: Shaped[Tensor, "B C H W"], y: Shaped[Tensor, "B C H W"], size: int = 11, sigma: float = 1.5
-) -> Shaped[Tensor, ""]:
-    """Mean SSIM over channels and batches; x, y in [0, 1]."""
+def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -> torch.Tensor:
+    """Mean SSIM over channels and batches; x, y in [0, 1], shape (B, C, H, W)."""
     window = _gaussian_window(size, sigma, x.shape[1], x.device, x.dtype)
     pad = size // 2
     groups = x.shape[1]
@@ -46,15 +42,15 @@ def ssim(
     return (num / den).mean()
 
 
-def opacity_l1(opacity: Shaped[Tensor, "B K-1 G"], presence: Shaped[Tensor, "B K-1"]) -> Shaped[Tensor, ""]:
-    """Object opacities, the slots' presence -> mean opacity before presence, slots
+def opacity_l1(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
+    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean opacity before presence, slots
     weighted by presence: presses every Gaussian down, so only those the views need stay opaque (3DGS-MCMC)."""
     o = opacity / presence[..., None].clamp_min(1e-6)
     return (presence * o.mean(-1)).sum() / presence.sum().clamp_min(1e-6)
 
 
-def pixel_entropy(object_alpha: Shaped[Tensor, "B V H W"]) -> Shaped[Tensor, ""]:
-    """Each pixel's object weight -> its mean binary entropy: low when every pixel is all object or
+def pixel_entropy(object_alpha: torch.Tensor) -> torch.Tensor:
+    """Each pixel's object weight (B, V, H, W) -> its mean binary entropy: low when every pixel is all object or
     all background; only Gaussians that show are pushed (opaque where useful), hidden ones left to the L1."""
     o = object_alpha.clamp(1e-6, 1 - 1e-6)
     return -(o * o.log() + (1 - o) * (1 - o).log()).mean()
@@ -66,8 +62,8 @@ class GSODLoss(nn.Module):
         self.cfg = cfg
 
     def forward(
-        self, outputs: ModelOutput, images: Shaped[Tensor, "B V 3 H W"], progress: float = 1.0
-    ) -> tuple[Shaped[Tensor, ""], dict[str, Shaped[Tensor, ""]]]:
+        self, outputs: ModelOutput, images: torch.Tensor, progress: float = 1.0
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
