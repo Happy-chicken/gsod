@@ -25,8 +25,9 @@ FLOOR_HALF = 3.0  # past view 0's camera
 _SPACING = 2.0 * FLOOR_HALF / ANCHOR_SIDE
 _PE_BANDS = 8
 FLOOR_OPACITY_INIT = 0.95
-# Per Gaussian: offset (2), log size (2), opacity, rgb residual (3), sh1 (9).
-_N_OUT = 17
+# Output per Gaussian: offset (2), log size (2), opacity logit, rgb residual (3), sh1 (9).
+_OFFSET, _SIZE, _OPACITY, _RGB, _SH1 = slice(0, 2), slice(2, 4), 4, slice(5, 8), slice(8, 17)
+_N_OUT = _SH1.stop
 
 
 def _anchors() -> torch.Tensor:
@@ -58,8 +59,8 @@ class BackgroundDecoder(nn.Module):
             self.to_out.weight.mul_(0.1)
             bias = self.to_out.bias.view(GAUSSIANS_PER_ANCHOR, _N_OUT)
             bias.zero_()
-            bias[:, 4] = logit(FLOOR_OPACITY_INIT)
-            self.to_out.weight.view(GAUSSIANS_PER_ANCHOR, _N_OUT, -1)[:, 8:].zero_()  # sh1: view-independent at first
+            bias[:, _OPACITY] = logit(FLOOR_OPACITY_INIT)
+            self.to_out.weight.view(GAUSSIANS_PER_ANCHOR, _N_OUT, -1)[:, _SH1].zero_()  # sh1: view-independent at first
         self.register_buffer("anchors", _anchors(), persistent=False)
         self.register_buffer("pattern", _cell_pattern(), persistent=False)
 
@@ -76,15 +77,15 @@ class BackgroundDecoder(nn.Module):
         feat = self.mlp(torch.cat([pe, scene], -1))
         raw = self.to_out(feat).view(b, n_anchor, GAUSSIANS_PER_ANCHOR, _N_OUT)
 
-        xy = self.anchors[:, None, :2] + self.pattern + 0.5 * _SPACING * torch.tanh(raw[..., :2])
-        size = _SPACING / math.sqrt(GAUSSIANS_PER_ANCHOR) * torch.exp(2.0 * torch.tanh(raw[..., 2:4]))
-        rgb = shift_colour(mean[:, None, None], raw[..., 5:8])
+        xy = self.anchors[:, None, :2] + self.pattern + 0.5 * _SPACING * torch.tanh(raw[..., _OFFSET])
+        size = _SPACING / math.sqrt(GAUSSIANS_PER_ANCHOR) * torch.exp(2.0 * torch.tanh(raw[..., _SIZE]))
+        rgb = shift_colour(mean[:, None, None], raw[..., _RGB])
         n = n_anchor * GAUSSIANS_PER_ANCHOR
         return Gaussians(
             mu=torch.cat([xy, torch.zeros_like(xy[..., :1])], -1).reshape(b, n, 3),
             scale=torch.cat([size, torch.full_like(size[..., :1], FLOOR_THICKNESS)], -1).reshape(b, n, 3),
             quat=xy.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(b, n, -1),
-            opacity=torch.sigmoid(raw[..., 4]).reshape(b, n),
+            opacity=torch.sigmoid(raw[..., _OPACITY]).reshape(b, n),
             rgb=rgb.reshape(b, n, 3),
-            sh1=raw[..., 8:].reshape(b, n, 3, 3),
+            sh1=raw[..., _SH1].reshape(b, n, 3, 3),
         )
