@@ -13,7 +13,6 @@ from PIL import Image
 from torch import nn
 
 from gsod.structures import Gaussians
-from gsod.structures.gaussians import SH_C0
 
 
 # -- run directories ----------------------------------------------------------
@@ -117,7 +116,7 @@ def ply_fields(gaussians: Gaussians) -> dict[str, np.ndarray]:
     return {
         "xyz": g.mu.numpy(),
         "normal": np.zeros((n, 3), np.float32),
-        "f_dc": ((g.rgb - 0.5) / SH_C0).numpy(),
+        "f_dc": g.sh_dc().numpy(),
         "f_rest": rest.flatten(1).numpy(),
         "opacity": torch.logit(g.opacity.clamp(1e-6, 1 - 1e-6))[:, None].numpy(),
         "scale": g.scale.clamp_min(1e-8).log().numpy(),

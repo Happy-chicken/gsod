@@ -17,6 +17,7 @@ from torch import nn
 from gsod.model.layers import logit, positional_encoding, shift_colour
 from gsod.structures import Gaussians, SceneFrame
 from gsod.structures.boxes import FLOOR_THICKNESS
+from gsod.utils.geometry import GOLDEN_ANGLE
 
 ANCHOR_SIDE = 10
 GAUSSIANS_PER_ANCHOR = 64
@@ -39,7 +40,7 @@ def _cell_pattern() -> torch.Tensor:
     """(G, 2) initial offsets: a sunflower pattern filling one cell."""
     i = torch.arange(GAUSSIANS_PER_ANCHOR, dtype=torch.float32) + 0.5
     r = 0.5 * _SPACING * (i / GAUSSIANS_PER_ANCHOR).sqrt()
-    angle = i * math.pi * (3.0 - math.sqrt(5.0))
+    angle = i * GOLDEN_ANGLE
     return torch.stack([r * angle.cos(), r * angle.sin()], -1)
 
 

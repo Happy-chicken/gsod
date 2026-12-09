@@ -61,8 +61,10 @@ class Gaussians(TensorFields):
 
     def sh_coefficients(self) -> tuple[torch.Tensor, int | None]:
         """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3); the SH degree."""
-        rgb = self.rgb.float()
         if self.sh1 is None:
-            return rgb.contiguous(), None
-        dc = (rgb - 0.5) / SH_C0
-        return torch.cat([dc[..., None, :], self.sh1.float()], -2).contiguous(), 1
+            return self.rgb.float().contiguous(), None
+        return torch.cat([self.sh_dc()[..., None, :], self.sh1.float()], -2).contiguous(), 1
+
+    def sh_dc(self) -> torch.Tensor:
+        """rgb as degree-0 SH coefficients (..., 3), float32."""
+        return (self.rgb.float() - 0.5) / SH_C0
