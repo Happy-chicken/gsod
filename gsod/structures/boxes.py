@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from gsod.structures.frame import SceneFrame
+
 FLOOR_THICKNESS = 0.005  # the floor Gaussians' thickness; boxes start on top of it
 
 
@@ -40,6 +42,14 @@ class ObjectBox:
         xy = self.anchor[:, None] + self.extent[:, None, :2] * t[..., :2]
         hi = (2.0 * self.extent[:, 2])[:, None, None]
         return torch.cat([xy, FLOOR_THICKNESS + (hi - FLOOR_THICKNESS) * 0.5 * (t[..., 2:] + 1.0)], -1)
+
+    def world_corners(self, frame: SceneFrame) -> torch.Tensor:
+        """-> corners per scene, world (B, K, 8, 3)."""
+        return frame.points_to_world(self.per_scene(self.corners()))
+
+    def world_anchor_init(self, frame: SceneFrame) -> torch.Tensor:
+        """-> anchor_init per scene, world (B, K, 3)."""
+        return frame.points_to_world(self.per_scene(self.anchor_init))
 
     def half_spans(self) -> torch.Tensor:
         """-> points per unit of box coordinate along x, y, z (B*K, 3): point_at's slope."""

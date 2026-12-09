@@ -7,14 +7,8 @@ from dataclasses import dataclass, fields
 
 import torch
 
-
-def _map(obj, fn: Callable[[torch.Tensor], torch.Tensor]):
-    """fn on every tensor of a dataclass of tensors (nested ones too; None kept)."""
-    out = {}
-    for f in fields(obj):
-        v = getattr(obj, f.name)
-        out[f.name] = v if v is None else v.map(fn) if hasattr(v, "map") else fn(v)
-    return type(obj)(**out)
+from gsod.structures.boxes import ObjectBox
+from gsod.structures.frame import SceneFrame
 
 
 @dataclass
@@ -32,31 +26,20 @@ class Render:
     mask_idx: torch.Tensor
     object_alpha: torch.Tensor | None = None
 
-    map = _map
-
-
-@dataclass
-class Boxes:
-    """Each object slot's box: half sizes extent (B, K-1, 3), scene units; corners (B, K-1, 8, 3), world;
-    anchor_init (B, K-1, 3), world; presence (B, K-1)."""
-
-    extent: torch.Tensor
-    corners: torch.Tensor
-    anchor_init: torch.Tensor
-    presence: torch.Tensor
-
-    map = _map
+    def map(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Render:
+        """fn on every tensor there is."""
+        return Render(**{f.name: None if (v := getattr(self, f.name)) is None else fn(v) for f in fields(self)})
 
 
 @dataclass
 class ModelOutput:
-    """The final render; slot attention attn (B, K, s*s); the boxes; the refine's and grid's opacities
-    (B, K-1, G), for the opacity loss; each earlier stage's render rgb_aux (B, stages, V', 3, H, W)."""
+    """The final render; slot attention attn (B, K, s*s); the object slots' boxes and view 0's frame they are
+    in; the refine's and grid's opacities (B, K-1, G), for the opacity loss; each earlier stage's render
+    rgb_aux (B, stages, V', 3, H, W)."""
 
     render: Render
     attn: torch.Tensor
-    boxes: Boxes
+    box: ObjectBox
+    frame: SceneFrame
     opacity: torch.Tensor
     rgb_aux: torch.Tensor
-
-    map = _map
