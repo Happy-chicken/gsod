@@ -144,7 +144,7 @@ class ObjectHead(nn.Module):
         out.bias[_OPACITY] = logit(self.opacity)
 
     def forward(
-        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev=None
+        self, feat: torch.Tensor, box: ObjectBox, frame: SceneFrame, prev: torch.Tensor | None = None
     ) -> tuple[Gaussians, torch.Tensor]:
         """feat (B*K, G, d), prev (see position) -> Gaussians (B, K, G, ...), p."""
         raw = self.mlp(feat)
@@ -162,7 +162,9 @@ class ObjectHead(nn.Module):
         )
         return gaussians.map(box.per_scene), p
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: None):
+    def position(
+        self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """raw: box coordinates before tanh (B*K, G, 3) -> centres (B*K, G, 3), raw."""
         return box.point_at(torch.tanh(raw)), raw
 
@@ -185,7 +187,7 @@ class RefineHead(ObjectHead):
         super().init_output(out)
         out.weight[_POS].zero_()  # where the previous stage left them at first
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """prev: the previous stage's p (B*K, G, 3) -> centres (B*K, G, 3), prev + raw."""
         p = prev + raw
         return box.point_at(torch.tanh(p)), p
@@ -197,7 +199,7 @@ class GridHead(RefineHead):
 
     opacity = GRID_OPACITY
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor):
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
         t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
         return box.point_at(t), t
