@@ -14,12 +14,16 @@ Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import torch
 
+from gsod.configs import config_for, run_config, split_root
+from gsod.data_loader import MultiViewScenes, make_dataset
 from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
 from gsod.eval.visualize import Tiles, scene_images
+from gsod.model import load_model
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import ssim
 from gsod.structures import ModelOutput
@@ -61,6 +65,21 @@ def _lpips(device: torch.device):
 
         _LPIPS[device] = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
     return _LPIPS[device]
+
+
+def load_run(
+    dataset_mode: str,
+    checkpoint: str | Path,
+    suffix: str,
+    split: str,
+    data: str | None,
+    device: torch.device,
+    load_masks: bool = False,
+) -> tuple[GSODModel, MultiViewScenes]:
+    """A run's model (its config.json's model fields) with its saved weights, and the split's dataset."""
+    cfg = run_config(config_for(dataset_mode), Path(checkpoint))
+    model = load_model(cfg, checkpoint, suffix, device)
+    return model, make_dataset(cfg, split_root(cfg, split, data), split, load_masks=load_masks)
 
 
 @dataclass

@@ -9,10 +9,8 @@ from pathlib import Path
 
 import torch
 
-from gsod.configs import DATASETS, config_for, run_config, split_root
-from gsod.data_loader import make_dataset
-from gsod.eval.evaluate import forward_item
-from gsod.model import load_model
+from gsod.configs import DATASETS
+from gsod.eval.evaluate import forward_item, load_run
 from gsod.utils.io import export_gaussians
 
 
@@ -29,9 +27,8 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda")
-    cfg = run_config(config_for(args.dataset), Path(args.checkpoint))
-    model = load_model(cfg, args.checkpoint, args.suffix, device).eval()
-    dataset = make_dataset(cfg, split_root(cfg, args.split, args.data), args.split)
+    model, dataset = load_run(args.dataset, args.checkpoint, args.suffix, args.split, args.data, device)
+    model.eval()
 
     out = Path(args.checkpoint) / "ply" / f"{args.split}_{args.suffix}"
     for i in range(min(args.scenes, len(dataset))):
