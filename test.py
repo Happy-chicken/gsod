@@ -85,10 +85,10 @@ def main() -> None:
 
     # Worst NV-ARI first (scenes without GT last).
     scenes = sorted(result.per_scene, key=lambda r: (math.isnan(r["nv_ari"]), r["nv_ari"]))
-    worst = {}
-    for row in scenes[:WORST_SCENES]:
-        rec = collect(model, dataset[row["index"]], device)
-        worst.update(scene_images(rec, slot_table(rec), prefix="worst_"))
+    worst_recs = (collect(model, dataset[row["index"]], device) for row in scenes[:WORST_SCENES])
+    worst = {
+        key: tiles for rec in worst_recs for key, tiles in scene_images(rec, slot_table(rec), prefix="worst_").items()
+    }
 
     run = wandb.init(
         project=WANDB_PROJECT,

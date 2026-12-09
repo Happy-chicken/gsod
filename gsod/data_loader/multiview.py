@@ -45,6 +45,11 @@ def scene_files(root: str | Path) -> dict[int, list[Path]]:
     return scenes
 
 
+def _sidecar(view: Path, suffix: str) -> Path:
+    """A view's file with suffix, e.g. 00000_sc0000_img0.png -> 00000_sc0000_img0_RT.txt."""
+    return view.with_name(view.stem + suffix)
+
+
 def _load_rgb(path: Path, size: tuple[int, int]) -> torch.Tensor:
     image = Image.open(path).convert("RGB")
     image = image.resize((size[1], size[0]), Image.BILINEAR)
@@ -111,15 +116,8 @@ class MultiViewScenes(Dataset):
 
         all_ids = sorted(scenes)
         train_ids, val_ids = self._split_ids(all_ids, val_fraction, seed)
-        if split == "train":
-            chosen = train_ids
-        elif split == "val":
-            chosen = val_ids
-        else:
-            chosen = all_ids
-
         self.scenes = scenes
-        self.scene_ids = chosen
+        self.scene_ids = {"train": train_ids, "val": val_ids, "test": all_ids}[split]
 
     @staticmethod
     def _split_ids(ids: list[int], val_fraction: float, seed: int) -> tuple[list[int], list[int]]:
@@ -142,31 +140,19 @@ class MultiViewScenes(Dataset):
         if self.n_views > 0:
             paths = paths[: self.n_views]
 
-        images, cams, intrinsics, masks = [], [], [], []
-        has_mask = self.load_masks
-        for path in paths:
-            images.append(_load_rgb(path, self.image_size))
-
-            pose_path = path.with_name(path.stem + "_RT.txt")
-            if not pose_path.is_file():
-                raise FileNotFoundError(f"missing camera pose: {pose_path}")
-            cams.append(torch.from_numpy(np.loadtxt(pose_path, dtype=np.float32)))
-            k_path = path.with_name(path.stem + "_intrinsics.txt")
-            intrinsics.append(load_intrinsics(k_path, self.image_size) if k_path.is_file() else self.default_intrinsics)
-
-            if has_mask:
-                mask_path = path.with_name(path.stem + "_mask.png")
-                if mask_path.is_file():
-                    masks.append(_load_mask(mask_path, self.image_size))
-                else:
-                    has_mask = False
-
+        poses = [_sidecar(path, "_RT.txt") for path in paths]
+        if missing := [pose for pose in poses if not pose.is_file()]:
+            raise FileNotFoundError(f"missing camera pose: {missing[0]}")
+        ks = [_sidecar(path, "_intrinsics.txt") for path in paths]
         item = {
             "scene": scene,
-            "images": torch.stack(images),
-            "cam2world": torch.stack(cams),
-            "intrinsics": torch.stack(intrinsics),
+            "images": torch.stack([_load_rgb(path, self.image_size) for path in paths]),
+            "cam2world": torch.stack([torch.from_numpy(np.loadtxt(pose, dtype=np.float32)) for pose in poses]),
+            "intrinsics": torch.stack(
+                [load_intrinsics(k, self.image_size) if k.is_file() else self.default_intrinsics for k in ks]
+            ),
         }
-        if has_mask and masks:
-            item["masks"] = torch.stack(masks)
+        masks = [_sidecar(path, "_mask.png") for path in paths]
+        if self.load_masks and all(mask.is_file() for mask in masks):  # every view has one
+            item["masks"] = torch.stack([_load_mask(mask, self.image_size) for mask in masks])
         return item

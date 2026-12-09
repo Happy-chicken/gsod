@@ -13,7 +13,7 @@ Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -86,10 +86,10 @@ def load_run(
 
 @dataclass
 class Evaluation:
-    metrics: dict[str, float] = field(default_factory=dict)
-    per_scene: list[dict] = field(default_factory=list)
-    slots: list[dict] = field(default_factory=list)
-    images: dict[str, Tiles] = field(default_factory=dict)
+    metrics: dict[str, float]
+    per_scene: list[dict]
+    slots: list[dict]
+    images: dict[str, Tiles]
 
 
 @torch.no_grad()
@@ -97,17 +97,24 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0)
     """Every scene once; images of the first n_images."""
     was_training = model.training
     model.eval()
-    out = Evaluation()
-    for i in range(len(dataset)):
+
+    def score(i: int) -> tuple[list[dict], dict, dict[str, Tiles]]:
+        """Scene i -> its slot rows, metrics row, images (none past n_images)."""
         rec = collect(model, dataset[i], device)
         if rec["scene"] < 0:
             rec["scene"] = i
         rows = slot_table(rec)
-        out.slots.extend(rows)
-        out.per_scene.append({"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)})
-        if i < n_images:
-            out.images.update(scene_images(rec, rows))
-    out.metrics = {key: _nanmean([s[key] for s in out.per_scene]) for key in METRIC_KEYS}
+        images = scene_images(rec, rows) if i < n_images else {}
+        return rows, {"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)}, images
+
+    scored = [score(i) for i in range(len(dataset))]
+    per_scene = [scene for _, scene, _ in scored]
+    out = Evaluation(
+        metrics={key: _nanmean([s[key] for s in per_scene]) for key in METRIC_KEYS},
+        per_scene=per_scene,
+        slots=[row for rows, _, _ in scored for row in rows],
+        images={key: tiles for _, _, images in scored for key, tiles in images.items()},
+    )
     model.train(was_training)
     return out
 
@@ -241,15 +248,13 @@ def slot_table(rec: dict) -> list[dict]:
 
 def object_recall(gt: np.ndarray, labels: np.ndarray) -> float:
     """Share of GT objects one slot owns >= OBJECT_FOUND of."""
-    found = []
-    for o in np.unique(gt):
-        if o == 0:
-            continue
-        own = labels[gt == o]
-        own = own[own > 0]
-        best = np.bincount(own).max() if own.size else 0
-        found.append(best >= OBJECT_FOUND * (gt == o).sum())
-    return float(np.mean(found)) if found else NAN
+
+    def found(o: int) -> bool:
+        own = labels[(gt == o) & (labels > 0)]
+        return (np.bincount(own).max() if own.size else 0) >= OBJECT_FOUND * (gt == o).sum()
+
+    objects = [o for o in np.unique(gt) if o != 0]
+    return float(np.mean([found(o) for o in objects])) if objects else NAN
 
 
 def _nanmean(values) -> float:
