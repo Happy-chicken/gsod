@@ -34,20 +34,18 @@ Tiles = list[tuple[np.ndarray, str]]
 
 def colorize(labels: np.ndarray, background=MASK_BG) -> np.ndarray:
     """Labels -> RGB: 0 (background) dark gray, k -> PALETTE[(k - 1) % 8]."""
-    out = np.empty(labels.shape + (3,), dtype=np.uint8)
-    out[...] = background
-    for k in np.unique(labels):
-        if k == 0:
-            continue
-        out[labels == k] = PALETTE[(int(k) - 1) % len(PALETTE)]
+    out = PALETTE[(labels.astype(np.int64) - 1) % len(PALETTE)]
+    out[labels == 0] = background
     return out
 
 
 def _rgb(chw: np.ndarray) -> np.ndarray:
+    """(3, H, W) in [0, 1] -> (H, W, 3) uint8."""
     return (np.clip(chw.transpose(1, 2, 0), 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
 def _gray(hw: np.ndarray) -> np.ndarray:
+    """(H, W) in [0, 1] -> (H, W, 3) uint8."""
     g = (np.clip(hw, 0, 1) * 255 + 0.5).astype(np.uint8)
     return np.repeat(g[..., None], 3, axis=-1)
 
@@ -99,23 +97,22 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
     gt = rec["gt"]
 
     def view(v: int) -> dict[str, Tiles]:
-        foreground = _rgb(rec["fg_rgb"][v])
-        if "box" in rec:  # boxes of the slots that draw something; ring = anchor_init, dot = anchor
-            shown = [row["slot"] for row in rows if row["role"] != "empty"]
-            foreground = draw_boxes(
-                foreground, rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
-            )
+        # Boxes of the slots that draw something; ring = anchor_init, dot = anchor.
+        shown = [row["slot"] for row in rows if row["role"] != "empty"]
+        foreground = draw_boxes(
+            _rgb(rec["fg_rgb"][v]), rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
+        )
         images = [
             (_rgb(rec["target"][v]), "input"),
             (_rgb(rec["rgb"][v]), "render"),
-            *([(_rgb(rec["rgb_pre"][v]), "render before refine")] if rec.get("rgb_pre") is not None else []),
+            (_rgb(rec["rgb_pre"][v]), "render before refine"),
             (foreground, "foreground"),
             (_rgb(rec["bg_rgb"][v]), "background"),
         ]
         if gt is not None:
             images.append((colorize(gt[v]), "GT mask"))
         images.append((colorize(rec["mask_idx"][v]), "render mask"))
-        slots = [(_rgb(rec["slot_rgb"][v, k - 1]), _slot_caption(row)) for k, row in zip(range(1, len(rows) + 1), rows)]
+        slots = [(_rgb(rec["slot_rgb"][v, row["slot"] - 1]), _slot_caption(row)) for row in rows]
         return {"images": images, "slots": slots}
 
     out = {"view0": view(0)}

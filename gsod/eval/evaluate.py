@@ -47,6 +47,8 @@ SLOT_COLUMNS = (
 )
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
+# Share of a drawing slot's view-0 pixels that must be on GT objects for it to be an object (else haze).
+ON_OBJECTS = 0.5
 # An object slot owning fewer view-0 pixels than this draws nothing.
 MIN_SLOT_PIXELS = 20
 
@@ -79,8 +81,6 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0)
     out = Evaluation()
     for i in range(len(dataset)):
         rec = collect(model, dataset[i], device)
-        if rec["scene"] < 0:
-            rec["scene"] = i
         rows = slot_table(rec)
         out.slots.extend(rows)
         out.per_scene.append({"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)})
@@ -111,29 +111,26 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     if n_views > 1:  # inputs in [-1, 1]
         novel_lpips = float(_lpips(images.device)(2 * rgb[1:] - 1, 2 * images[1:] - 1).mean())
 
-    def np_(x):
-        return x.detach().float().cpu().numpy()
-
     side = model.input_size
     gt = item.get("masks")
-    attn = np_(result.attn[0])
+    attn = _numpy(result.attn[0])
     count = attn[1:].sum(-1)
     occupancy = (attn[1:] ** 2).sum(-1) / np.maximum(count, 1e-8)
     return {
-        "scene": int(item.get("scene", -1)),
-        "target": np_(images),
-        "rgb": np_(rgb),
-        "fg_rgb": np_(render.fg_rgb.clamp(0, 1)),
-        "rgb_pre": np_(result.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
-        "bg_rgb": np_(render.bg_rgb.clamp(0, 1)),
-        "slot_rgb": np_(render.slot_rgb.clamp(0, 1)),  # (V, K-1, 3, H, W)
-        "alpha": np_(render.slot_alpha),  # (V, K, H, W), 0 = uncovered
+        "scene": int(item["scene"]),
+        "target": _numpy(images),
+        "rgb": _numpy(rgb),
+        "fg_rgb": _numpy(render.fg_rgb.clamp(0, 1)),
+        "rgb_pre": _numpy(result.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
+        "bg_rgb": _numpy(render.bg_rgb.clamp(0, 1)),
+        "slot_rgb": _numpy(render.slot_rgb.clamp(0, 1)),  # (V, K-1, 3, H, W)
+        "alpha": _numpy(render.slot_alpha),  # (V, K, H, W), 0 = uncovered
         "mask_idx": render.mask_idx.cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
-        "extent": np_(box.per_scene(box.extent)[0]),  # (K-1, 3)
-        "box": np_(box.world_corners(frame)[0]),  # (K-1, 8, 3) world
-        "anchor_init": np_(box.world_anchor_init(frame)[0]),  # (K-1, 3) world
+        "extent": _numpy(box.per_scene(box.extent)[0]),  # (K-1, 3)
+        "box": _numpy(box.world_corners(frame)[0]),  # (K-1, 8, 3) world
+        "anchor_init": _numpy(box.world_anchor_init(frame)[0]),  # (K-1, 3) world
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
         "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
         "ssim": _nanmean(novel_ssim),
@@ -186,15 +183,13 @@ def slot_table(rec: dict) -> list[dict]:
             "gt_object": -1,
             "iou": NAN,
             "occupancy": float(rec["occupancy"][k - 1]),
-            "extent_x": float(rec["extent"][k - 1, 0]),
-            "extent_y": float(rec["extent"][k - 1, 1]),
-            "extent_z": float(rec["extent"][k - 1, 2]),
+            **{f"extent_{axis}": float(e) for axis, e in zip("xyz", rec["extent"][k - 1])},
         }
         if pixels.sum() >= MIN_SLOT_PIXELS:
             row["role"] = "draws"
             if gt is not None:
                 labels = gt[0][pixels]
-                if (labels > 0).mean() >= 0.5:
+                if (labels > 0).mean() >= ON_OBJECTS:
                     obj = int(np.bincount(labels[labels > 0]).argmax())
                     target = gt[0] == obj
                     row["gt_object"] = obj
@@ -203,32 +198,28 @@ def slot_table(rec: dict) -> list[dict]:
                 else:
                     row["role"] = "haze"
         rows.append(row)
-    # Of several slots on the same GT object, all but the best are duplicates.
-    best: dict[int, dict] = {}
-    for row in rows:
-        if row["role"] != "object":
-            continue
-        other = best.get(row["gt_object"])
-        if other is None or row["iou"] > other["iou"]:
-            if other is not None:
-                other["role"] = "duplicate"
-            best[row["gt_object"]] = row
-        else:
+    # Of several slots on the same GT object, all but the best (first on ties) are duplicates.
+    claimed = set()
+    for row in sorted((r for r in rows if r["role"] == "object"), key=lambda r: r["iou"], reverse=True):
+        if row["gt_object"] in claimed:
             row["role"] = "duplicate"
+        claimed.add(row["gt_object"])
     return rows
 
 
 def object_recall(gt: np.ndarray, labels: np.ndarray) -> float:
     """Share of GT objects one slot owns >= OBJECT_FOUND of."""
     found = []
-    for o in np.unique(gt):
-        if o == 0:
-            continue
+    for o in np.unique(gt[gt > 0]):
         own = labels[gt == o]
         own = own[own > 0]
         best = np.bincount(own).max() if own.size else 0
         found.append(best >= OBJECT_FOUND * (gt == o).sum())
     return float(np.mean(found)) if found else NAN
+
+
+def _numpy(x: torch.Tensor) -> np.ndarray:
+    return x.detach().float().cpu().numpy()
 
 
 def _nanmean(values) -> float:

@@ -30,6 +30,7 @@ _AUX_SUFFIXES = (
 
 
 def _natural_key(path: Path) -> list[tuple[int, str | int]]:
+    """Sort key: digit runs compared as numbers (img2 before img10)."""
     return [(1, int(part)) if part.isdigit() else (0, part.lower()) for part in _NUM_RE.split(path.name)]
 
 
@@ -45,7 +46,21 @@ def scene_files(root: str | Path) -> dict[int, list[Path]]:
     return scenes
 
 
+def _sidecar(view: Path, suffix: str) -> Path:
+    """A view PNG's companion file, e.g. _RT.txt."""
+    return view.with_name(view.stem + suffix)
+
+
+def _load_pose(view: Path) -> torch.Tensor:
+    """The view's _RT.txt -> cam2world (4, 4)."""
+    path = _sidecar(view, "_RT.txt")
+    if not path.is_file():
+        raise FileNotFoundError(f"missing camera pose: {path}")
+    return torch.from_numpy(np.loadtxt(path, dtype=np.float32))
+
+
 def _load_rgb(path: Path, size: tuple[int, int]) -> torch.Tensor:
+    """PNG -> (3, H, W) in [0, 1], resized to size (H, W)."""
     image = Image.open(path).convert("RGB")
     image = image.resize((size[1], size[0]), Image.BILINEAR)
     array = np.asarray(image, dtype=np.float32) / 255.0
@@ -97,9 +112,9 @@ class MultiViewScenes(Dataset):
         if not self.root.is_dir():
             raise FileNotFoundError(f"dataset root not found: {self.root}")
 
-        self.image_size = (int(image_size), int(image_size))
+        self.image_size = (image_size, image_size)
         self.default_intrinsics = default_intrinsics
-        self.n_views = int(n_views)
+        self.n_views = n_views
         self.load_masks = load_masks
 
         scenes = scene_files(self.root)
@@ -111,30 +126,26 @@ class MultiViewScenes(Dataset):
 
         all_ids = sorted(scenes)
         train_ids, val_ids = self._split_ids(all_ids, val_fraction, seed)
-        if split == "train":
-            chosen = train_ids
-        elif split == "val":
-            chosen = val_ids
-        else:
-            chosen = all_ids
-
         self.scenes = scenes
-        self.scene_ids = chosen
+        self.scene_ids = {"train": train_ids, "val": val_ids, "test": all_ids}[split]
 
     @staticmethod
     def _split_ids(ids: list[int], val_fraction: float, seed: int) -> tuple[list[int], list[int]]:
+        """Scene ids -> train ids, val ids (a seeded random val_fraction of them, at least one each)."""
         if len(ids) < 2 or val_fraction <= 0:
             return list(ids), []
         shuffled = list(ids)
         random.Random(seed).shuffle(shuffled)
-        n_val = max(1, int(round(len(shuffled) * float(val_fraction))))
-        n_val = min(n_val, len(shuffled) - 1)
-        val_ids = sorted(shuffled[:n_val])
-        train_ids = sorted(shuffled[n_val:])
-        return train_ids, val_ids
+        n_val = min(max(1, round(len(ids) * val_fraction)), len(ids) - 1)
+        return sorted(shuffled[n_val:]), sorted(shuffled[:n_val])
 
     def __len__(self) -> int:
         return len(self.scene_ids)
+
+    def _intrinsics(self, view: Path) -> torch.Tensor:
+        """The view's _intrinsics.txt as K (3, 3), else the default K."""
+        path = _sidecar(view, "_intrinsics.txt")
+        return load_intrinsics(path, self.image_size) if path.is_file() else self.default_intrinsics
 
     def __getitem__(self, index: int) -> dict:
         scene = self.scene_ids[index]
@@ -142,31 +153,13 @@ class MultiViewScenes(Dataset):
         if self.n_views > 0:
             paths = paths[: self.n_views]
 
-        images, cams, intrinsics, masks = [], [], [], []
-        has_mask = self.load_masks
-        for path in paths:
-            images.append(_load_rgb(path, self.image_size))
-
-            pose_path = path.with_name(path.stem + "_RT.txt")
-            if not pose_path.is_file():
-                raise FileNotFoundError(f"missing camera pose: {pose_path}")
-            cams.append(torch.from_numpy(np.loadtxt(pose_path, dtype=np.float32)))
-            k_path = path.with_name(path.stem + "_intrinsics.txt")
-            intrinsics.append(load_intrinsics(k_path, self.image_size) if k_path.is_file() else self.default_intrinsics)
-
-            if has_mask:
-                mask_path = path.with_name(path.stem + "_mask.png")
-                if mask_path.is_file():
-                    masks.append(_load_mask(mask_path, self.image_size))
-                else:
-                    has_mask = False
-
         item = {
             "scene": scene,
-            "images": torch.stack(images),
-            "cam2world": torch.stack(cams),
-            "intrinsics": torch.stack(intrinsics),
+            "images": torch.stack([_load_rgb(path, self.image_size) for path in paths]),
+            "cam2world": torch.stack([_load_pose(path) for path in paths]),
+            "intrinsics": torch.stack([self._intrinsics(path) for path in paths]),
         }
-        if has_mask and masks:
-            item["masks"] = torch.stack(masks)
+        mask_paths = [_sidecar(path, "_mask.png") for path in paths]
+        if self.load_masks and all(path.is_file() for path in mask_paths):
+            item["masks"] = torch.stack([_load_mask(path, self.image_size) for path in mask_paths])
         return item

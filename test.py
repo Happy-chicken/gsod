@@ -17,10 +17,9 @@ from pathlib import Path
 
 import torch
 import wandb
-from torch.utils.data import Subset
 
 from gsod.configs import DATASETS, config_for, run_config, split_root
-from gsod.data_loader import make_dataset
+from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
     RECONSTRUCTION_KEYS,
@@ -71,15 +70,9 @@ def main() -> None:
 
     cfg = run_config(cfg, Path(checkpoint))
     model = load_model(cfg, checkpoint, args.suffix, device)
-    dataset = make_dataset(cfg, data_root, args.split, load_masks=True)
-    if args.scenes is not None and args.scenes < len(dataset):
-        dataset = Subset(dataset, range(args.scenes))
+    dataset = first_scenes(make_dataset(cfg, data_root, args.split, load_masks=True), args.scenes)
     result = evaluate(model, dataset, device, IMAGE_SCENES)
-    groups = {
-        "seg": SEGMENTATION_KEYS,
-        "recon": RECONSTRUCTION_KEYS,
-        "diag": DIAGNOSTIC_KEYS,
-    }
+    groups = {"seg": SEGMENTATION_KEYS, "recon": RECONSTRUCTION_KEYS, "diag": DIAGNOSTIC_KEYS}
     summary = {f"{group}/{key}": result.metrics[key] for group, keys in groups.items() for key in keys}
     m = result.metrics
     print(f"{args.split} split ({len(dataset)} scenes)")
@@ -126,6 +119,7 @@ def main() -> None:
 
 
 def _write_csv(path: Path, rows: list[dict], columns: list[str] | None = None) -> None:
+    """rows -> a CSV (columns: those given, else the first row's keys)."""
     columns = columns or (list(rows[0]) if rows else [])
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")

@@ -18,6 +18,7 @@ from gsod.structures import ModelOutput
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
+    """-> a normalised size x size Gaussian kernel per channel (channels, 1, size, size)."""
     coords = torch.arange(size, device=device, dtype=dtype) - size // 2
     g = torch.exp(-(coords**2) / (2.0 * sigma**2))
     g = g / g.sum()
@@ -28,14 +29,15 @@ def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> t
 def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -> torch.Tensor:
     """Mean SSIM over channels and batches; x, y in [0, 1], shape (B, C, H, W)."""
     window = _gaussian_window(size, sigma, x.shape[1], x.device, x.dtype)
-    pad = size // 2
-    groups = x.shape[1]
-    mu_x = F.conv2d(x, window, padding=pad, groups=groups)
-    mu_y = F.conv2d(y, window, padding=pad, groups=groups)
+
+    def blur(z: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(z, window, padding=size // 2, groups=x.shape[1])
+
+    mu_x, mu_y = blur(x), blur(y)
     mu_xx, mu_yy, mu_xy = mu_x**2, mu_y**2, mu_x * mu_y
-    sig_xx = F.conv2d(x * x, window, padding=pad, groups=groups) - mu_xx
-    sig_yy = F.conv2d(y * y, window, padding=pad, groups=groups) - mu_yy
-    sig_xy = F.conv2d(x * y, window, padding=pad, groups=groups) - mu_xy
+    sig_xx = blur(x * x) - mu_xx
+    sig_yy = blur(y * y) - mu_yy
+    sig_xy = blur(x * y) - mu_xy
     c1, c2 = 0.01**2, 0.03**2
     num = (2 * mu_xy + c1) * (2 * sig_xy + c2)
     den = (mu_xx + mu_yy + c1) * (sig_xx + sig_yy + c2)
@@ -56,6 +58,12 @@ def pixel_entropy(object_alpha: torch.Tensor) -> torch.Tensor:
     return -(o * o.log() + (1 - o) * (1 - o).log()).mean()
 
 
+def photometric(rendered: torch.Tensor, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Renders and images (..., 3, H, W) in [0, 1] -> MSE (images in [-1, 1]), 1 - SSIM; every view at once."""
+    rendered, images = rendered.flatten(0, -4), images.flatten(0, -4)
+    return F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0), 1.0 - ssim(rendered, images)
+
+
 class GSODLoss(nn.Module):
     def __init__(self, cfg: LossConfig):
         super().__init__()
@@ -64,22 +72,16 @@ class GSODLoss(nn.Module):
     def forward(
         self, outputs: ModelOutput, images: torch.Tensor, progress: float = 1.0
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """progress: fraction of training done -> (total, per-term values for
+        """images (B, V, 3, H, W), progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
-        views = images  # (B, V, 3, H, W)
-        rendered, images = outputs.render.rgb.flatten(0, -4), images.flatten(0, -4)  # every view of every scene
-        terms = {
-            "recon": F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0),
-            "ssim": 1.0 - ssim(rendered, images),
-        }
+        mse, dssim = photometric(outputs.render.rgb, images)
+        terms = {"recon": mse, "ssim": dssim}
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        target = views[:, : outputs.rgb_aux.shape[2]].flatten(0, -4)  # the views they cover (first V')
+        covered = images[:, : outputs.rgb_aux.shape[2]]  # the views the earlier stages cover (first V')
         for name, render in zip(("aux_sketch", "aux_refine"), outputs.rgb_aux.unbind(1)):
-            pre = render.flatten(0, -4)
-            terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
-                1.0 - ssim(pre, target)
-            )
+            mse, dssim = photometric(render, covered)
+            terms[name] = cfg.recon * mse + cfg.ssim * dssim
             weights[name] = 1.0
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units

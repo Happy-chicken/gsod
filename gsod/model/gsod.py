@@ -47,7 +47,6 @@ class GSODModel(nn.Module):
         """num_slots: K, the background slot included; gaussians_per_slot: sketch / refine Gaussians per slot
         (GRID_SIDE^3 grid Gaussians per slot in the end)."""
         super().__init__()
-        assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
         self.input_size = input_size
         self.near = near
@@ -69,8 +68,8 @@ class GSODModel(nn.Module):
         }
 
     def encode(self, images: torch.Tensor) -> torch.Tensor:
-        """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""
-        return self.encoder(images).flatten(start_dim=2).permute(0, 2, 1)
+        """images (B, 3, H, W) -> DINO encoder tokens (B, s*s, C), s = input_size."""
+        return self.encoder(images).flatten(2).transpose(1, 2)
 
     def decode_objects(
         self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame, image: torch.Tensor
@@ -142,18 +141,17 @@ class GSODModel(nn.Module):
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor) -> ModelOutput:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
         the images -> the final Gaussians and their render, attention and boxes."""
-        tokens = self.encode(images[:, 0])  # DINO
+        view0 = images[:, 0]
         frame = SceneFrame.from_view0(cam2world[:, 0], intrinsics[:, 0], self.image_size)
-        bg_slot, slots, attn = self.slot_attention(tokens)
-        small = F.interpolate(images[:, 0], size=self.input_size, mode="area")  # (B, 3, s, s)
+        bg_slot, slots, attn = self.slot_attention(self.encode(view0))
+        small = F.interpolate(view0, size=self.input_size, mode="area")  # (B, 3, s, s)
         colours = small.flatten(2).transpose(1, 2)
         floor = self.decode_background(bg_slot, attn[:, 0], colours, frame)
-        stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, images[:, 0])
+        stages, box = self.decode_objects(slots, attn[:, 1:], colours, frame, view0)
         *earlier, objects = stages  # the sketch, the refine; the grid
 
-        cams = (cam2world, self.image_size, intrinsics, self.near)
-        if self.training:
-            cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
+        aux = slice(AUX_VIEWS) if self.training else slice(None)
+        aux_cams = (cam2world[:, aux], self.image_size, intrinsics[:, aux], self.near)
         objects = objects.to_world(frame)
         return ModelOutput(
             objects=objects,
@@ -163,5 +161,5 @@ class GSODModel(nn.Module):
             box=box,
             frame=frame,
             opacity=torch.cat([g.opacity for g in stages[1:]], -1),  # all but the sketch's
-            rgb_aux=torch.stack([splat(self.merge(g.to_world(frame), floor), *cams).rgb for g in earlier], 1),
+            rgb_aux=torch.stack([splat(self.merge(g.to_world(frame), floor), *aux_cams).rgb for g in earlier], 1),
         )

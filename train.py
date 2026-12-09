@@ -21,10 +21,10 @@ import torch
 import torch._dynamo.config
 import torch._inductor.config
 from lightning.pytorch.loggers import WandbLogger
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
 from gsod.configs import DATASETS, BaseConfig, config_for
-from gsod.data_loader import make_dataset
+from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
     RECONSTRUCTION_KEYS,
@@ -85,7 +85,7 @@ class GSODTraining(L.LightningModule):
 
     def on_fit_start(self) -> None:
         if self.resume is not None:
-            load_networks(str(self.out), self.resume, {}, self.trainer.optimizers, device=self.device)
+            load_networks(self.out, self.resume, {}, self.trainer.optimizers, device=self.device)
 
     def on_train_start(self) -> None:
         if self.resume is None:
@@ -100,12 +100,11 @@ class GSODTraining(L.LightningModule):
             others = [i for i in range(n_views) if i != ref]
             self.rng.shuffle(others)
             orders.append([ref] + others)
-        orders = torch.tensor(orders, device=images.device)
-        images = torch.stack([x[o] for x, o in zip(images, orders)])
-        cams = torch.stack([x[o] for x, o in zip(cams, orders)])
-        ks = torch.stack([x[o] for x, o in zip(ks, orders)])
+        orders = torch.tensor(orders, device=images.device)  # (B, V)
+        scenes = torch.arange(len(orders), device=images.device)[:, None]
+        images, cams, ks = (x[scenes, orders] for x in (images, cams, ks))
         # Batches seen. Noise annealed by scenes seen.
-        step = (self.start_epoch + self.current_epoch) * self.steps_per_epoch + batch_idx
+        step = self.epoch * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
         outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
@@ -152,12 +151,12 @@ class GSODTraining(L.LightningModule):
             summary["best_epoch"] = epoch
 
     def on_train_end(self) -> None:
-        self._save("latest", self.start_epoch + self.trainer.current_epoch)
+        self._save("latest", self.epoch)
         print(f"done, wrote {self.out}/latest_*.pth")
 
     def _save(self, suffix: str, epoch: int) -> None:
         """epoch: epochs done (where --resume starts)."""
-        save_networks(str(self.out), suffix, self.model.networks(), self.trainer.optimizers)
+        save_networks(self.out, suffix, self.model.networks(), self.trainer.optimizers)
         (self.out / f"{suffix}_state.json").write_text(json.dumps({"epoch": epoch, "best_psnr": self.best_psnr}))
 
 
@@ -169,13 +168,6 @@ def _lr_factor(cfg: BaseConfig, epoch: float) -> float:
     return cosine((epoch - warm) / max(cfg.epochs - warm, 1e-8), 1.0, cfg.lr_final)
 
 
-def _first(dataset, n: int | None):
-    """The first n scenes (all if n is None)."""
-    if n is None or n >= len(dataset):
-        return dataset
-    return Subset(dataset, range(n))
-
-
 def _has_masks(dataset) -> bool:
     return bool(len(dataset)) and dataset[0].get("masks") is not None
 
@@ -183,11 +175,11 @@ def _has_masks(dataset) -> bool:
 def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> None:
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    train_set = _first(make_dataset(cfg, cfg.data_root, "train"), cfg.train_scenes)
-    val_set = _first(make_dataset(cfg, cfg.data_root, "val", load_masks=True), cfg.val_scenes)
+    train_set = first_scenes(make_dataset(cfg, cfg.data_root, "train"), cfg.train_scenes)
+    val_set = first_scenes(make_dataset(cfg, cfg.data_root, "val", load_masks=True), cfg.val_scenes)
     monitor_set, monitor_root = val_set, f"{cfg.data_root} (val)"
     if cfg.test_root:
-        monitor_set = _first(make_dataset(cfg, cfg.test_root, "test", load_masks=True), cfg.monitor_scenes)
+        monitor_set = first_scenes(make_dataset(cfg, cfg.test_root, "test", load_masks=True), cfg.monitor_scenes)
         monitor_root = f"{cfg.test_root} (test, first {len(monitor_set)})"
     (out / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     print(f"train: {cfg.data_root} ({len(train_set)} scenes)")
@@ -206,7 +198,7 @@ def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> No
     start_epoch, best_psnr = 0, float("-inf")
     if resume is not None:
         # Optimizer state is loaded in on_fit_start.
-        load_networks(str(out), resume, model.networks(), device="cpu")
+        load_networks(out, resume, model.networks(), device="cpu")
         state = json.loads((out / f"{resume}_state.json").read_text())
         start_epoch, best_psnr = state["epoch"], state["best_psnr"]
         print(f"resuming from {out} suffix={resume} after epoch {start_epoch}")

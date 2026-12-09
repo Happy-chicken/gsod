@@ -29,13 +29,18 @@ def _drop_path(x: torch.Tensor, training: bool) -> torch.Tensor:
     return x * keep / (1.0 - DROP_PATH)
 
 
+def _straight_through(value: torch.Tensor, start: torch.Tensor) -> torch.Tensor:
+    """value's forward, start's gradient (bi-level: only the last iteration is differentiated)."""
+    return value.detach() + start - start.detach()
+
+
 class SlotAttention(nn.Module):
     """(b, N, C) tokens -> background slot, object slots, attention (b, K, N)."""
 
     def __init__(self, num_slots: int, dim: int, iters: int):
         """dim: token and slot size."""
         super().__init__()
-        assert num_slots >= 2, "need at least two slots"
+        assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.iters = iters
         self.scale = dim**-0.5
         # A tensor, so torch.compile does not recompile as it anneals.
@@ -75,17 +80,16 @@ class SlotAttention(nn.Module):
         start = self.slots_init.weight.expand(b, -1, -1)
         if self.training and self.noisy:
             start = start + torch.randn_like(start) * self.sigma * start.detach()
-        slot_bg, slot_obj = start[:, :1], start[:, 1:]
+        start_bg, start_obj = start[:, :1], start[:, 1:]
+        slot_bg, slot_obj = start_bg, start_obj
 
         attn = None
         for i in range(self.iters):
-            if i == self.iters - 1:  # bi-level
-                slot_bg = slot_bg.detach() + start[:, :1] - start[:, :1].detach()
-                slot_obj = slot_obj.detach() + start[:, 1:] - start[:, 1:].detach()
+            if i == self.iters - 1:
+                slot_bg, slot_obj = _straight_through(slot_bg, start_bg), _straight_through(slot_obj, start_obj)
             attn, updates = self._attend(slot_bg, slot_obj, k, v)  # (b, K, N)
-            updates_bg, updates_obj = updates[:, :1], updates[:, 1:]
-            slot_bg = self._update(self.gru_bg, self.mlp_bg, updates_bg, slot_bg)
-            slot_obj = self._update(self.gru, self.mlp, updates_obj, slot_obj)
+            slot_bg = self._update(self.gru_bg, self.mlp_bg, updates[:, :1], slot_bg)
+            slot_obj = self._update(self.gru, self.mlp, updates[:, 1:], slot_obj)
 
         return slot_bg[:, 0], slot_obj, attn
 
@@ -99,10 +103,10 @@ class SlotAttention(nn.Module):
         attn_wm = attn / (attn.sum(-1, keepdim=True) + EPS)
         return attn, torch.einsum("bij,bjd->bid", attn_wm, v)
 
-    def _update(self, gru: nn.GRUCell, mlp: nn.Module, updates: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
-        b, k, d = prev.shape
-        slots = gru(updates.reshape(-1, d), prev.reshape(-1, d)).reshape(b, k, d)
-        return slots + _drop_path(mlp(slots), self.training)
+    def _update(self, gru: nn.GRUCell, ffn: nn.Module, updates: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+        """GRU step from prev (b, k, D) with updates (b, k, D), then a residual MLP -> (b, k, D)."""
+        slots = gru(updates.flatten(0, 1), prev.flatten(0, 1)).view_as(prev)
+        return slots + _drop_path(ffn(slots), self.training)
 
     @staticmethod
     def _grid(n_tokens: int, device: torch.device) -> torch.Tensor:

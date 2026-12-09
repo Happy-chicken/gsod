@@ -5,13 +5,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from torch.utils.data import Dataset, Subset
+
+from gsod.configs import BaseConfig
 from gsod.data_loader.multiview import MultiViewScenes
 from gsod.utils.geometry import default_intrinsics
 
-__all__ = ["MultiViewScenes", "make_dataset"]
+__all__ = ["MultiViewScenes", "first_scenes", "make_dataset"]
 
 
-def make_dataset(cfg, root: str | Path, split: str, load_masks: bool = False) -> MultiViewScenes:
+def first_scenes(dataset: Dataset, n: int | None) -> Dataset:
+    """The first n scenes (all if n is None)."""
+    if n is None or n >= len(dataset):
+        return dataset
+    return Subset(dataset, range(n))
+
+
+def make_dataset(cfg: BaseConfig, root: str | Path, split: str, load_masks: bool = False) -> MultiViewScenes:
     """The split of the dataset at root, as the config profile describes it;
     load_masks: GT masks, for evaluation."""
     return MultiViewScenes(

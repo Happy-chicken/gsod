@@ -17,6 +17,7 @@ from torch import nn
 from gsod.model.layers import logit, positional_encoding, shift_colour
 from gsod.structures import Gaussians, SceneFrame
 from gsod.structures.boxes import FLOOR_THICKNESS
+from gsod.structures.gaussians import IDENTITY_QUAT
 
 ANCHOR_SIDE = 10
 GAUSSIANS_PER_ANCHOR = 64
@@ -24,8 +25,10 @@ FLOOR_HALF = 3.0  # past view 0's camera
 _SPACING = 2.0 * FLOOR_HALF / ANCHOR_SIDE
 _PE_BANDS = 8
 FLOOR_OPACITY_INIT = 0.95
-# Per Gaussian: offset (2), log size (2), opacity, rgb residual (3), sh1 (9).
-_N_OUT = 17
+# Raw output per Gaussian: offset, log size, opacity, rgb residual, sh1; where opacity and sh1 start.
+_OUT_SIZES = (2, 2, 1, 3, 9)
+_N_OUT = sum(_OUT_SIZES)
+_OPACITY, _SH1 = 4, 8
 
 
 def _anchors() -> torch.Tensor:
@@ -57,8 +60,8 @@ class BackgroundDecoder(nn.Module):
             self.to_out.weight.mul_(0.1)
             bias = self.to_out.bias.view(GAUSSIANS_PER_ANCHOR, _N_OUT)
             bias.zero_()
-            bias[:, 4] = logit(FLOOR_OPACITY_INIT)
-            self.to_out.weight.view(GAUSSIANS_PER_ANCHOR, _N_OUT, -1)[:, 8:].zero_()  # sh1: view-independent at first
+            bias[:, _OPACITY] = logit(FLOOR_OPACITY_INIT)
+            self.to_out.weight.view(GAUSSIANS_PER_ANCHOR, _N_OUT, -1)[:, _SH1:].zero_()  # view-independent at first
         self.register_buffer("anchors", _anchors(), persistent=False)
         self.register_buffer("pattern", _cell_pattern(), persistent=False)
 
@@ -67,23 +70,22 @@ class BackgroundDecoder(nn.Module):
         view 0's SceneFrames -> Gaussians (B, A*G, ...)."""
         b = latent.shape[0]
         mean = (attn[..., None] * colours).sum(-2) / attn.sum(-1, keepdim=True).clamp_min(1e-6)  # (B, 3)
-        yaw = frame.yaw
-        azimuth = torch.stack([torch.cos(yaw), torch.sin(yaw)], -1).to(latent.dtype)
+        azimuth = torch.stack([torch.cos(frame.yaw), torch.sin(frame.yaw)], -1).to(latent.dtype)
         n_anchor = self.anchors.shape[0]
         pe = positional_encoding(self.anchors / FLOOR_HALF, _PE_BANDS).expand(b, -1, -1)
         scene = torch.cat([latent, azimuth], -1)[:, None].expand(-1, n_anchor, -1)
         feat = self.mlp(torch.cat([pe, scene], -1))
-        raw = self.to_out(feat).view(b, n_anchor, GAUSSIANS_PER_ANCHOR, _N_OUT)
+        raw = self.to_out(feat).view(b, n_anchor * GAUSSIANS_PER_ANCHOR, _N_OUT)  # (B, N, _N_OUT)
+        offset, log_size, opacity, rgb, sh1 = raw.split(_OUT_SIZES, -1)
 
-        xy = self.anchors[:, None, :2] + self.pattern + 0.5 * _SPACING * torch.tanh(raw[..., :2])
-        size = _SPACING / math.sqrt(GAUSSIANS_PER_ANCHOR) * torch.exp(2.0 * torch.tanh(raw[..., 2:4]))
-        rgb = shift_colour(mean[:, None, None], raw[..., 5:8])
-        n = n_anchor * GAUSSIANS_PER_ANCHOR
+        anchors = self.anchors[:, None, :2] + self.pattern  # (A, G, 2)
+        xy = anchors.flatten(0, 1) + 0.5 * _SPACING * torch.tanh(offset)
+        size = _SPACING / math.sqrt(GAUSSIANS_PER_ANCHOR) * torch.exp(2.0 * torch.tanh(log_size))
         return Gaussians(
-            mu=torch.cat([xy, torch.zeros_like(xy[..., :1])], -1).reshape(b, n, 3),
-            scale=torch.cat([size, torch.full_like(size[..., :1], FLOOR_THICKNESS)], -1).reshape(b, n, 3),
-            quat=xy.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(b, n, -1),
-            opacity=torch.sigmoid(raw[..., 4]).reshape(b, n),
-            rgb=rgb.reshape(b, n, 3),
-            sh1=raw[..., 8:].reshape(b, n, 3, 3),
+            mu=torch.cat([xy, torch.zeros_like(xy[..., :1])], -1),
+            scale=torch.cat([size, torch.full_like(size[..., :1], FLOOR_THICKNESS)], -1),
+            quat=xy.new_tensor(IDENTITY_QUAT).expand(*xy.shape[:2], 4),
+            opacity=torch.sigmoid(opacity[..., 0]),
+            rgb=shift_colour(mean[:, None], rgb),
+            sh1=sh1.unflatten(-1, (3, 3)),
         )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from gsod.configs.base import BaseConfig
@@ -74,21 +74,25 @@ class KitchenShinyConfig(BaseConfig):
 
 
 PROFILES: dict[str, type[BaseConfig]] = {
-    "clevr567": Clevr567Config,
-    "room_chair": RoomChairConfig,
-    "room_diverse": RoomDiverseConfig,
-    "room_texture": RoomTextureConfig,
-    "kitchen_matte": KitchenMatteConfig,
-    "kitchen_shiny": KitchenShinyConfig,
+    profile.dataset_mode: profile
+    for profile in (
+        Clevr567Config,
+        RoomChairConfig,
+        RoomDiverseConfig,
+        RoomTextureConfig,
+        KitchenMatteConfig,
+        KitchenShinyConfig,
+    )
 }
 DATASETS = tuple(PROFILES)
 
 
 def config_for(dataset_mode: str) -> BaseConfig:
     """The profile of a dataset."""
-    if dataset_mode not in PROFILES:
-        raise ValueError(f"dataset_mode must be one of {DATASETS}, got {dataset_mode!r}")
-    return PROFILES[dataset_mode]()
+    try:
+        return PROFILES[dataset_mode]()
+    except KeyError:
+        raise ValueError(f"dataset_mode must be one of {DATASETS}, got {dataset_mode!r}") from None
 
 
 MODEL_FIELDS = (
@@ -102,18 +106,17 @@ MODEL_FIELDS = (
 )
 
 
-def split_root(cfg, split: str, override: str | None = None) -> str:
+def split_root(cfg: BaseConfig, split: str, override: str | None = None) -> str:
     """The data directory of a split: override if given, else the profile's test_root for test (if it has
     one), else its data_root."""
     return override or (cfg.test_root if split == "test" and cfg.test_root else cfg.data_root)
 
 
-def run_config(cfg, checkpoint: str | Path):
+def run_config(cfg: BaseConfig, checkpoint: str | Path) -> BaseConfig:
     """cfg with the model fields of the run's config.json, if any."""
     path = Path(checkpoint) / "config.json"
     if not path.is_file():
         print(f"no {path}: building the model from the {cfg.dataset_mode} profile")
         return cfg
     saved = json.loads(path.read_text())
-    known = {f.name for f in fields(cfg)}
-    return replace(cfg, **{k: saved[k] for k in MODEL_FIELDS if k in saved and k in known})
+    return replace(cfg, **{k: saved[k] for k in MODEL_FIELDS if k in saved})

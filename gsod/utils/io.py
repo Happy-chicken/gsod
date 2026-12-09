@@ -5,10 +5,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torch import nn
 
@@ -80,7 +82,7 @@ def load_networks(
                 f"{name}: {len(keys.missing_keys)} missing, {len(keys.unexpected_keys)} unexpected keys: "
                 f"{(keys.missing_keys + keys.unexpected_keys)[:4]}"
             )
-        if len(keys.missing_keys) == len(net.state_dict()) > 0:
+        if len(keys.missing_keys) == len(own) > 0:
             raise RuntimeError(f"{path}: no key of {name} matches (a checkpoint of an older model?)")
     for i, opt in enumerate(optimizers):
         path = save_dir / f"{suffix}_optimizer_{i}.pth"
@@ -90,7 +92,7 @@ def load_networks(
 
 
 # -- PNG ----------------------------------------------------------------------
-def save_png(path, array) -> Path:
+def save_png(path: str | Path, array: np.ndarray) -> Path:
     """Write an ``(H, W)`` grayscale or ``(H, W, 3)`` RGB ``uint8`` array (as RGB)."""
     array = np.asarray(array, dtype=np.uint8)
     if array.ndim == 2:
@@ -121,7 +123,7 @@ def ply_fields(gaussians: Gaussians) -> dict[str, np.ndarray]:
         "f_rest": rest.flatten(1).numpy(),
         "opacity": torch.logit(g.opacity.clamp(1e-6, 1 - 1e-6))[:, None].numpy(),
         "scale": g.scale.clamp_min(1e-8).log().numpy(),
-        "rot": torch.nn.functional.normalize(g.quat, dim=-1).numpy(),
+        "rot": F.normalize(g.quat, dim=-1).numpy(),
     }
 
 
@@ -136,9 +138,7 @@ def write_ply(path: str | Path, gaussians: Gaussians) -> Path:
         + [f"scale_{i}" for i in range(3)]
         + [f"rot_{i}" for i in range(4)]
     )
-    data = np.concatenate(
-        [f["xyz"], f["normal"], f["f_dc"], f["f_rest"], f["opacity"], f["scale"], f["rot"]], 1
-    ).astype("<f4")
+    data = np.concatenate(list(f.values()), 1).astype("<f4")  # ply_fields' order is the header's
     header = (
         "\n".join(
             ["ply", "format binary_little_endian 1.0", f"element vertex {data.shape[0]}"]
@@ -149,9 +149,7 @@ def write_ply(path: str | Path, gaussians: Gaussians) -> Path:
     )
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as out:
-        out.write(header.encode("ascii"))
-        out.write(data.tobytes())
+    path.write_bytes(header.encode("ascii") + data.tobytes())
     return path
 
 
@@ -165,17 +163,14 @@ def export_gaussians(
     """World object (B, K-1, G, ...) and background (B, M, ...) Gaussians of one scene of the batch ->
     3DGS .ply files (SuperSplat and other 3DGS viewers): scene.ply (all), background.ply,
     slot{k}.ply per object slot. Gaussians with opacity <= min_opacity are left out."""
-    obj = objects.map(lambda v: v[scene])  # (K-1, G, ...)
-    bg = background.map(lambda v: v[scene])  # (M, ...)
+    obj = objects.map(itemgetter(scene))  # (K-1, G, ...)
+    bg = background.map(itemgetter(scene))  # (M, ...)
 
     def keep(g: Gaussians) -> Gaussians:
         mask = g.opacity > min_opacity
         return g.map(lambda v: v[mask])
 
     every = Gaussians.cat([obj.map(lambda v: v.flatten(0, 1)), bg], 0)
-    out_dir = Path(out_dir)
-    paths = [write_ply(out_dir / "scene.ply", keep(every)), write_ply(out_dir / "background.ply", keep(bg))]
-    for k in range(obj.mu.shape[0]):
-        paths.append(write_ply(out_dir / f"slot{k + 1}.ply", keep(obj.map(lambda v: v[k]))))
-    return paths
-
+    parts = {"scene": every, "background": bg}
+    parts |= {f"slot{k + 1}": obj.map(itemgetter(k)) for k in range(obj.mu.shape[0])}
+    return [write_ply(Path(out_dir) / f"{name}.ply", keep(g)) for name, g in parts.items()]

@@ -96,4 +96,3 @@ def _rasterize(gaussians, cam2world, image_size, intrinsics, near, colors, sh_de
     )
 
     return rendered.movedim(-1, -3), alpha.movedim(-1, -3)
-

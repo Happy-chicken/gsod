@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import torch
 
@@ -12,6 +12,7 @@ from gsod.structures.frame import SceneFrame
 from gsod.utils.geometry import quat_mul, rotate_sh1, yaw_matrix, yaw_quat
 
 SH_C0 = 0.28209479177387814  # degree-0 real SH constant (gsplat / 3DGS)
+IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)  # wxyz
 
 
 @dataclass
@@ -27,13 +28,14 @@ class Gaussians(TensorFields):
     sh1: torch.Tensor | None = None
 
     def detach(self) -> Gaussians:
+        """-> the same Gaussians without gradient."""
         return self.map(torch.Tensor.detach)
 
-    @staticmethod
-    def cat(parts: Sequence[Gaussians], dim: int) -> Gaussians:
+    @classmethod
+    def cat(cls, parts: Sequence[Gaussians], dim: int) -> Gaussians:
         """Gaussians with the same attributes, joined along leading dim dim."""
-        names = [f.name for f in fields(Gaussians) if getattr(parts[0], f.name) is not None]
-        return Gaussians(**{name: torch.cat([getattr(p, name) for p in parts], dim) for name in names})
+        names = [f.name for f in fields(cls) if getattr(parts[0], f.name) is not None]
+        return cls(**{name: torch.cat([getattr(p, name) for p in parts], dim) for name in names})
 
     def to_world(self, frame: SceneFrame) -> Gaussians:
         """Scene frame (B, ..., per-Gaussian dims) -> world: orientations and SH turned by the frame's yaw,
@@ -50,14 +52,8 @@ class Gaussians(TensorFields):
 
     def aligned_to_world(self, frame: SceneFrame) -> Gaussians:
         """World-aligned scene-frame Gaussians (B, M, ...; the floor's) -> world: moved and scaled, not turned."""
-        return Gaussians(
-            mu=frame.aligned_to_world(self.mu),
-            scale=self.scale * frame.scale.to(self.scale.dtype)[..., None, None],
-            quat=self.quat,
-            opacity=self.opacity,
-            rgb=self.rgb,
-            sh1=self.sh1,
-        )
+        scale = self.scale * frame.scale.to(self.scale.dtype)[..., None, None]
+        return replace(self, mu=frame.aligned_to_world(self.mu), scale=scale)
 
     def sh_coefficients(self) -> tuple[torch.Tensor, int | None]:
         """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3); the SH degree."""
