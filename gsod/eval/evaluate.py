@@ -95,8 +95,9 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     """One forward pass, as numpy."""
     images = item["images"].to(device)
     cams, ks = item["cam2world"].to(device)[None], item["intrinsics"].to(device)[None]
-    result = {name: value[0] for name, value in model(images[None], cams, ks).items()}
-    rgb = result["rgb"].clamp(0, 1)
+    result = model(images[None], cams, ks).map(lambda v: v[0])
+    render, boxes = result.render, result.boxes
+    rgb = render.rgb.clamp(0, 1)
     n_views = images.shape[0]
     novel_ssim = [float(ssim(rgb[v : v + 1], images[v : v + 1])) for v in range(1, n_views)]
     novel_lpips = NAN
@@ -108,24 +109,24 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
 
     side = model.input_size
     gt = item.get("masks")
-    attn = np_(result["attn"])
+    attn = np_(result.attn)
     count = attn[1:].sum(-1)
     occupancy = (attn[1:] ** 2).sum(-1) / np.maximum(count, 1e-8)
     return {
         "scene": int(item.get("scene", -1)),
         "target": np_(images),
         "rgb": np_(rgb),
-        "fg_rgb": np_(result["fg_rgb"].clamp(0, 1)),
-        "rgb_pre": np_(result["rgb_aux"][0].clamp(0, 1)) if "rgb_aux" in result else None,  # the sketch
-        "bg_rgb": np_(result["bg_rgb"].clamp(0, 1)),
-        "slot_rgb": np_(result["slot_rgb"].clamp(0, 1)),  # (V, K-1, 3, H, W)
-        "alpha": np_(result["slot_alpha"]),  # (V, K, H, W), 0 = uncovered
-        "mask_idx": result["mask_idx"].cpu().numpy(),  # (V, H, W)
+        "fg_rgb": np_(render.fg_rgb.clamp(0, 1)),
+        "rgb_pre": np_(result.rgb_aux[0].clamp(0, 1)),  # the sketch
+        "bg_rgb": np_(render.bg_rgb.clamp(0, 1)),
+        "slot_rgb": np_(render.slot_rgb.clamp(0, 1)),  # (V, K-1, 3, H, W)
+        "alpha": np_(render.slot_alpha),  # (V, K, H, W), 0 = uncovered
+        "mask_idx": render.mask_idx.cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
-        "extent": np_(result["extent"]),  # (K-1, 3)
-        "box": np_(result["box"]),  # (K-1, 8, 3) world
-        "anchor_init": np_(result["anchor_init"]),  # (K-1, 3) world
+        "extent": np_(boxes.extent),  # (K-1, 3)
+        "box": np_(boxes.corners),  # (K-1, 8, 3) world
+        "anchor_init": np_(boxes.anchor_init),  # (K-1, 3) world
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
         "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
         "ssim": _nanmean(novel_ssim),

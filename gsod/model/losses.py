@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.configs.base import LossConfig
+from gsod.structures import ModelOutput
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
@@ -61,35 +62,34 @@ class GSODLoss(nn.Module):
         self.cfg = cfg
 
     def forward(
-        self, outputs: dict[str, torch.Tensor], images: torch.Tensor, progress: float = 1.0
+        self, outputs: ModelOutput, images: torch.Tensor, progress: float = 1.0
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
         views = images  # (B, V, 3, H, W)
-        rendered, images = outputs["rgb"].flatten(0, -4), images.flatten(0, -4)  # every view of every scene
+        rendered, images = outputs.render.rgb.flatten(0, -4), images.flatten(0, -4)  # every view of every scene
         terms = {
             "recon": F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0),
             "ssim": 1.0 - ssim(rendered, images),
         }
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        if "rgb_aux" in outputs:  # (B, stages, V', 3, H, W)
-            target = views[:, : outputs["rgb_aux"].shape[2]].flatten(0, -4)  # the views they cover (first V')
-            for name, render in zip(("aux_sketch", "aux_refine"), outputs["rgb_aux"].unbind(1)):
-                pre = render.flatten(0, -4)
-                terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
-                    1.0 - ssim(pre, target)
-                )
-                weights[name] = 1.0
+        target = views[:, : outputs.rgb_aux.shape[2]].flatten(0, -4)  # the views they cover (first V')
+        for name, render in zip(("aux_sketch", "aux_refine"), outputs.rgb_aux.unbind(1)):
+            pre = render.flatten(0, -4)
+            terms[name] = cfg.recon * F.mse_loss(2.0 * pre - 1.0, 2.0 * target - 1.0) + cfg.ssim * (
+                1.0 - ssim(pre, target)
+            )
+            weights[name] = 1.0
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
-                terms["box"] = outputs["extent"].mean()
+                terms["box"] = outputs.boxes.extent.mean()
                 weights["box"] = cfg.box
             if cfg.opacity > 0:  # useful Gaussians opaque, useless ones (hidden, unseen) transparent
-                terms["opacity"] = opacity_l1(outputs["opacity"], outputs["presence"])
+                terms["opacity"] = opacity_l1(outputs.opacity, outputs.boxes.presence)
                 weights["opacity"] = cfg.opacity
             if cfg.entropy > 0:  # each pixel all object or all background: thin parts solid for the masks
-                terms["entropy"] = pixel_entropy(outputs["object_alpha"])
+                terms["entropy"] = pixel_entropy(outputs.render.object_alpha)
                 weights["entropy"] = cfg.entropy
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
