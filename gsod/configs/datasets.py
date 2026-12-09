@@ -102,6 +102,12 @@ MODEL_FIELDS = (
 )
 
 
+def split_root(cfg, split: str, override: str | None = None) -> str:
+    """The data directory of a split: override if given, else the profile's test_root for test (if it has
+    one), else its data_root."""
+    return override or (cfg.test_root if split == "test" and cfg.test_root else cfg.data_root)
+
+
 def run_config(cfg, checkpoint: str | Path):
     """cfg with the model fields of the run's config.json, if any."""
     path = Path(checkpoint) / "config.json"

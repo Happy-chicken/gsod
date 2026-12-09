@@ -40,7 +40,15 @@ from torch import nn
 
 from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.layers import FFN_RATIO, TransformerLayer, logit, mlp, positional_encoding, shift_colour
+from gsod.model.layers import (
+    FFN_RATIO,
+    TransformerLayer,
+    logit,
+    mlp,
+    positional_encoding,
+    shift_colour,
+    zero_,
+)
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
 
 # Attention area (fraction of tokens) at which a slot is fully present.
@@ -88,9 +96,7 @@ class RegionHead(nn.Module):
         super().__init__()
         self.image_size = tuple(image_size)
         self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
-        with torch.no_grad():
-            self.mlp[-1].weight.zero_()
-            self.mlp[-1].bias.zero_()
+        zero_(self.mlp[-1])
 
     def forward(self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> ObjectBox:
         """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's SceneFrames
@@ -204,8 +210,7 @@ class SketchLayer(nn.Module):
         super().__init__()
         self.norm = nn.LayerNorm(d, elementwise_affine=False)
         self.modulation = nn.Linear(z_dim, 2 * d)
-        nn.init.zeros_(self.modulation.weight)
-        nn.init.zeros_(self.modulation.bias)
+        zero_(self.modulation)
         self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
 
     def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:

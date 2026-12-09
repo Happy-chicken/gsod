@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from gsod.model.layers import zero_
 from gsod.structures import Gaussians, View0
 from gsod.utils.geometry import quat_rotate, sphere_directions
 
@@ -50,10 +51,7 @@ class PixelLifter(nn.Module):
         with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
             self.to_offsets.weight.zero_()
             self.to_offsets.bias.copy_(sphere_directions(n_heads * N_POINTS).flatten())
-            self.to_weights.weight.zero_()
-            self.to_weights.bias.zero_()
-            self.out.weight.zero_()
-            self.out.bias.zero_()
+        zero_(self.to_weights, self.out)
 
     def forward(self, q: torch.Tensor, gaussians: Gaussians, view: View0) -> torch.Tensor:
         """q (B*K, G, d), the Gaussians it reads at (B, K, G, ...), view 0 -> (B*K, G, d)."""

@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import torch
 
 from gsod.structures.boxes import ObjectBox
+from gsod.structures.fields import TensorFields
 from gsod.structures.frame import SceneFrame
+from gsod.structures.gaussians import Gaussians
 
 
 @dataclass
-class Render:
+class Render(TensorFields):
     """Every view: rgb (B, V, 3, H, W); foreground fg_rgb (B, V, 3, H, W); each object slot's slot_rgb
     (B, V, K-1, 3, H, W); the floor alone bg_rgb (B, V, 3, H, W); per-slot weights slot_alpha (B, V, K, H, W),
     0 = background; their argmax mask_idx (B, V, H, W); in training, each pixel's object weight object_alpha
@@ -26,17 +27,15 @@ class Render:
     mask_idx: torch.Tensor
     object_alpha: torch.Tensor | None = None
 
-    def map(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Render:
-        """fn on every tensor there is."""
-        return Render(**{f.name: None if (v := getattr(self, f.name)) is None else fn(v) for f in fields(self)})
-
 
 @dataclass
 class ModelOutput:
-    """The final render; slot attention attn (B, K, s*s); the object slots' boxes and view 0's frame they are
-    in; the refine's and grid's opacities (B, K-1, G), for the opacity loss; each earlier stage's render
-    rgb_aux (B, stages, V', 3, H, W)."""
+    """The final world Gaussians: objects (B, K-1, G, ...), floor (B, M, ...), and their render; slot attention
+    attn (B, K, s*s); the object slots' boxes and view 0's frame they are in; the refine's and grid's opacities
+    (B, K-1, G), for the opacity loss; each earlier stage's render rgb_aux (B, stages, V', 3, H, W)."""
 
+    objects: Gaussians
+    floor: Gaussians
     render: Render
     attn: torch.Tensor
     box: ObjectBox

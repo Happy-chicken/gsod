@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 
 import torch
 
+from gsod.structures.fields import TensorFields
 from gsod.structures.frame import SceneFrame
 from gsod.utils.geometry import quat_mul, rotate_sh1, yaw_matrix, yaw_quat
 
@@ -14,7 +15,7 @@ SH_C0 = 0.28209479177387814  # degree-0 real SH constant (gsplat / 3DGS)
 
 
 @dataclass
-class Gaussians:
+class Gaussians(TensorFields):
     """Centres mu (..., 3), std devs along their axes scale (..., 3), wxyz unit rotations quat (..., 4),
     opacity (...); colour rgb (..., 3) in [0, 1] and degree-1 SH sh1 (..., 3, 3), where there is one."""
 
@@ -24,10 +25,6 @@ class Gaussians:
     opacity: torch.Tensor
     rgb: torch.Tensor | None = None
     sh1: torch.Tensor | None = None
-
-    def map(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Gaussians:
-        """fn applied to every attribute there is (on the leading dims they share)."""
-        return Gaussians(**{f.name: None if (v := getattr(self, f.name)) is None else fn(v) for f in fields(self)})
 
     def detach(self) -> Gaussians:
         return self.map(torch.Tensor.detach)

@@ -11,6 +11,7 @@ from gsod.configs.datasets import (
     RoomTextureConfig,
     config_for,
     run_config,
+    split_root,
 )
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "KitchenShinyConfig",
     "config_for",
     "run_config",
+    "split_root",
 ]

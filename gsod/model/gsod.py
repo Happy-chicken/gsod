@@ -24,7 +24,6 @@ from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, ResUNetEncoder
 from gsod.model.slot_attention import SlotAttention
 from gsod.structures import Gaussians, ModelOutput, ObjectBox, Render, SceneFrame
-from gsod.utils.geometry import default_intrinsics
 from gsod.utils.splatter import splat, splat_features
 
 # Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
@@ -43,7 +42,6 @@ class GSODModel(nn.Module):
         attn_iter: int,
         gaussians_per_slot: int,
         decoder_hidden_dim: int,
-        focal_ratio: tuple[float, float],
         near: float,
     ):
         """num_slots: K, the background slot included; gaussians_per_slot: sketch / refine Gaussians per slot
@@ -52,7 +50,6 @@ class GSODModel(nn.Module):
         assert num_slots >= 2, "num_slots counts the background; need >= 2"
         self.image_size = tuple(image_size)
         self.input_size = input_size
-        self.focal_ratio = tuple(focal_ratio)  # the default camera, for views without their own K
         self.near = near
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
@@ -93,11 +90,6 @@ class GSODModel(nn.Module):
     def merge(objects: Gaussians, floor: Gaussians) -> Gaussians:
         """Object (B, K-1, G, ...) and floor (B, M, ...) Gaussians -> every Gaussian (B, N, ...), objects first."""
         return Gaussians.cat([objects.map(lambda v: v.flatten(1, 2)), floor], 1)
-
-    def default_intrinsics(self, cam2world: torch.Tensor) -> torch.Tensor:
-        """cam2world (..., 4, 4) -> the default K (..., 3, 3), for views without their own."""
-        k = default_intrinsics(self.image_size, self.focal_ratio).to(cam2world)
-        return k.expand(*cam2world.shape[:-2], 3, 3)
 
     def render(
         self,
@@ -147,13 +139,9 @@ class GSODModel(nn.Module):
             object_alpha=object_alpha,
         )
 
-    def forward(
-        self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor | None = None
-    ) -> ModelOutput:
+    def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor) -> ModelOutput:
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
-        the images (None: the default camera) -> render outputs (B, ...), attention and boxes."""
-        if intrinsics is None:
-            intrinsics = self.default_intrinsics(cam2world)
+        the images -> the final Gaussians and their render, attention and boxes."""
         tokens = self.encode(images[:, 0])  # DINO
         frame = SceneFrame.from_view0(cam2world[:, 0], intrinsics[:, 0], self.image_size)
         bg_slot, slots, attn = self.slot_attention(tokens)
@@ -166,8 +154,11 @@ class GSODModel(nn.Module):
         cams = (cam2world, self.image_size, intrinsics, self.near)
         if self.training:
             cams = (cam2world[:, :AUX_VIEWS], self.image_size, intrinsics[:, :AUX_VIEWS], self.near)
+        objects = objects.to_world(frame)
         return ModelOutput(
-            render=self.render(objects.to_world(frame), floor, cam2world, intrinsics),
+            objects=objects,
+            floor=floor,
+            render=self.render(objects, floor, cam2world, intrinsics),
             attn=attn,
             box=box,
             frame=frame,

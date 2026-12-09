@@ -22,6 +22,7 @@ from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
 from gsod.eval.visualize import Tiles, scene_images
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import ssim
+from gsod.structures import ModelOutput
 
 SEGMENTATION_KEYS = ("ari", "fg_ari", "nv_ari")
 RECONSTRUCTION_KEYS = ("psnr", "ssim", "lpips")
@@ -91,11 +92,17 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0)
 
 
 @torch.no_grad()
+def forward_item(model: GSODModel, item: dict, device: torch.device) -> ModelOutput:
+    """One dataset item (one scene) through the model, as a batch of one."""
+    images, cams, ks = (item[key].to(device)[None] for key in ("images", "cam2world", "intrinsics"))
+    return model(images, cams, ks)
+
+
+@torch.no_grad()
 def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     """One forward pass, as numpy."""
     images = item["images"].to(device)
-    cams, ks = item["cam2world"].to(device)[None], item["intrinsics"].to(device)[None]
-    result = model(images[None], cams, ks)
+    result = forward_item(model, item, device)
     render, box, frame = result.render.map(lambda v: v[0]), result.box, result.frame
     rgb = render.rgb.clamp(0, 1)
     n_views = images.shape[0]

@@ -19,7 +19,7 @@ import torch
 import wandb
 from torch.utils.data import Subset
 
-from gsod.configs import DATASETS, config_for, run_config
+from gsod.configs import DATASETS, config_for, run_config, split_root
 from gsod.data_loader import make_dataset
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
@@ -30,7 +30,14 @@ from gsod.eval.evaluate import (
     evaluate,
     slot_table,
 )
-from gsod.eval.visualize import WANDB_PROJECT, panels, save_panels, scene_images, wandb_images, wandb_slot_table
+from gsod.eval.visualize import (
+    WANDB_PROJECT,
+    panels,
+    save_panels,
+    scene_images,
+    wandb_images,
+    wandb_slot_table,
+)
 from gsod.model import load_model
 from gsod.utils.io import latest_run_dir
 
@@ -54,7 +61,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     cfg = config_for(args.dataset)
-    data_root = args.data or (cfg.test_root if args.split == "test" and cfg.test_root else cfg.data_root)
+    data_root = split_root(cfg, args.split, args.data)
     checkpoint = args.checkpoint or latest_run_dir(cfg.dataset_mode)
     if checkpoint is None:
         raise FileNotFoundError("no timestamped checkpoint found; pass --checkpoint explicitly")

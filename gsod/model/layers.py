@@ -16,6 +16,14 @@ def mlp(d_in: int, hidden: int, d_out: int, *, norm: bool = False, act=nn.ReLU) 
     return nn.Sequential(*layers, nn.Linear(d_in, hidden), act(), nn.Linear(hidden, d_out))
 
 
+@torch.no_grad()
+def zero_(*layers: nn.Linear) -> None:
+    """Weights and biases of layers to zero: their output starts at 0."""
+    for layer in layers:
+        layer.weight.zero_()
+        layer.bias.zero_()
+
+
 def conv_block(c_in: int, c_out: int, stride: int = 1) -> nn.Sequential:
     """3x3 conv (replicate padding), ReLU."""
     return nn.Sequential(nn.Conv2d(c_in, c_out, 3, stride=stride, padding=1, padding_mode="replicate"), nn.ReLU(True))
