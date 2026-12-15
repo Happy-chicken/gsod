@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from gsod.configs import BaseConfig
-from gsod.model.encoders import DinoEncoder, ResUNetEncoder
 from gsod.model.gsod import GSODModel
-from gsod.model.slot_attention import SlotAttention
 from gsod.utils.io import load_networks
 
 
@@ -31,11 +29,4 @@ def load_model(cfg: BaseConfig, checkpoint, suffix: str, device) -> GSODModel:
     return model
 
 
-__all__ = [
-    "DinoEncoder",
-    "ResUNetEncoder",
-    "SlotAttention",
-    "GSODModel",
-    "build_model",
-    "load_model",
-]
+__all__ = ["GSODModel", "build_model", "load_model"]

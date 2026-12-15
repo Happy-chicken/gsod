@@ -8,14 +8,62 @@ import argparse
 from operator import itemgetter
 from pathlib import Path
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
 from gsod.configs import DATASETS, config_for, run_config, split_root
 from gsod.data_loader import make_dataset
 from gsod.eval.evaluate import forward_item
 from gsod.model import load_model
 from gsod.structures import Gaussians
-from gsod.utils.io import write_ply
+from gsod.structures.gaussians import SH_C0
+
+_REST = 15  # SH coefficients per channel beyond DC, degree 3
+
+
+def _ply_fields(gaussians: Gaussians) -> dict[str, np.ndarray]:
+    """Gaussians (N, ...) -> 3DGS .ply fields."""
+    g = gaussians.map(lambda v: v.detach().float().cpu())
+    n = g.mu.shape[0]
+    rest = torch.zeros(n, 3, _REST)
+    if g.sh1 is not None:
+        rest[:, :, :3] = g.sh1.transpose(1, 2)  # (N, rgb, basis)
+    return {
+        "xyz": g.mu.numpy(),
+        "normal": np.zeros((n, 3), np.float32),
+        "f_dc": ((g.rgb - 0.5) / SH_C0).numpy(),
+        "f_rest": rest.flatten(1).numpy(),
+        "opacity": torch.logit(g.opacity.clamp(1e-6, 1 - 1e-6))[:, None].numpy(),
+        "scale": g.scale.clamp_min(1e-8).log().numpy(),
+        "rot": F.normalize(g.quat, dim=-1).numpy(),
+    }
+
+
+def _write_ply(path: str | Path, gaussians: Gaussians) -> Path:
+    """Write Gaussians as a binary little-endian 3DGS .ply."""
+    f = _ply_fields(gaussians)
+    names = (
+        ["x", "y", "z", "nx", "ny", "nz"]
+        + [f"f_dc_{i}" for i in range(3)]
+        + [f"f_rest_{i}" for i in range(3 * _REST)]
+        + ["opacity"]
+        + [f"scale_{i}" for i in range(3)]
+        + [f"rot_{i}" for i in range(4)]
+    )
+    data = np.concatenate(list(f.values()), 1).astype("<f4")  # _ply_fields' order is the header's
+    header = (
+        "\n".join(
+            ["ply", "format binary_little_endian 1.0", f"element vertex {data.shape[0]}"]
+            + [f"property float {name}" for name in names]
+            + ["end_header"]
+        )
+        + "\n"
+    )
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header.encode("ascii") + data.tobytes())
+    return path
 
 
 def export_gaussians(
@@ -38,7 +86,7 @@ def export_gaussians(
     every = Gaussians.cat([obj.map(lambda v: v.flatten(0, 1)), bg], 0)
     parts = {"scene": every, "background": bg}
     parts |= {f"slot{k + 1}": obj.map(itemgetter(k)) for k in range(obj.mu.shape[0])}
-    return [write_ply(Path(out_dir) / f"{name}.ply", keep(g)) for name, g in parts.items()]
+    return [_write_ply(Path(out_dir) / f"{name}.ply", keep(g)) for name, g in parts.items()]
 
 
 def main() -> None:
