@@ -91,18 +91,21 @@ class GSODTraining(L.LightningModule):
         if self.resume is None:
             self._validate(0)  # the untrained model, as a baseline
 
-    def training_step(self, item: dict, batch_idx: int) -> torch.Tensor:
-        images, cams, ks = item["images"], item["cam2world"], item["intrinsics"]  # (B, V, ...)
-        n_views = images.shape[1]
+    def _shuffle_views(self, *views: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Per-view tensors (B, V, ...) -> the same, each scene's view 0 a random view, the others shuffled."""
+        b, n_views = views[0].shape[:2]
         orders = []
-        for _ in range(images.shape[0]):  # view 0: a random view of each scene; the others shuffled
+        for _ in range(b):
             ref = self.rng.randrange(n_views)
             others = [i for i in range(n_views) if i != ref]
             self.rng.shuffle(others)
-            orders.append([ref] + others)
-        orders = torch.tensor(orders, device=images.device)  # (B, V)
-        scenes = torch.arange(len(orders), device=images.device)[:, None]
-        images, cams, ks = (x[scenes, orders] for x in (images, cams, ks))
+            orders.append([ref, *others])
+        orders = torch.tensor(orders, device=views[0].device)  # (B, V)
+        scenes = torch.arange(b, device=views[0].device)[:, None]
+        return tuple(x[scenes, orders] for x in views)
+
+    def training_step(self, item: dict, batch_idx: int) -> torch.Tensor:
+        images, cams, ks = self._shuffle_views(item["images"], item["cam2world"], item["intrinsics"])
         # Batches seen. Noise annealed by scenes seen.
         step = self.epoch * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)

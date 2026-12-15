@@ -102,7 +102,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     """One forward pass, as numpy."""
     images = item["images"].to(device)
     result = forward_item(model, item, device)
-    render, box, frame = result.render, result.box, result.frame
+    render, box, frame = result.render, result.box, result.view.frame
     rgb = render.rgb[0].clamp(0, 1)
     n_views = images.shape[0]
     novel_ssim = [float(ssim(rgb[v : v + 1], images[v : v + 1])) for v in range(1, n_views)]
@@ -112,7 +112,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
 
     side = model.input_size
     gt = item.get("masks")
-    attn = _numpy(result.attn[0])
+    attn = _numpy(result.view.attn[0])
     count = attn[1:].sum(-1)
     occupancy = (attn[1:] ** 2).sum(-1) / np.maximum(count, 1e-8)
     return {

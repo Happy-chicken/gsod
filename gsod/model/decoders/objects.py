@@ -7,7 +7,7 @@
                 across the ray (on the floor); half sizes (ex, ey, ez). The
                 box spans x, y: anchor +- (ex, ey), z: [0, 2 ez], so its
                 centre is at height ez.
-3. Stages     a layer and an ObjectHead -> Gaussians inside the box. The
+3. Stages     a layer and a head -> Gaussians inside the box. The
                 sketch: G of them from the slot alone (a SketchLayer: learned
                 queries modulated by the slot, then self-attention, FFN). The
                 refine: a RefineLayer (each Gaussian reads view 0's pixels around itself, with its
@@ -66,11 +66,12 @@ N_HEADS, N_SKETCH_LAYERS = 4, 2
 REGION_HIDDEN = 64
 # anchor_init weights tokens by attn ** this (lean to the stronger core).
 _ANCHOR_SHARPNESS = 2.0
-# ObjectHead's raw output per Gaussian: position, log scale, quat, opacity, rgb residual, sh1; where each starts.
+# A head's raw output per Gaussian: position, log scale, quat, opacity, rgb residual, sh1; where each starts.
 _HEAD_SIZES = (3, 3, 4, 1, 3, 9)
 _SCALE, _QUAT, _OPACITY, _SH1 = 3, 6, 10, 14
 
 
+# The box.
 def init_attention_anchor(
     attn: torch.Tensor,
     colours: torch.Tensor,
@@ -121,7 +122,28 @@ class RegionHead(nn.Module):
         )
 
 
-class ObjectHead(nn.Module):
+# Stage 1, the sketch: the slot alone.
+class SketchLayer(nn.Module):
+    """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale
+    of the queries' norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
+
+    def __init__(self, z_dim: int, d: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(d, elementwise_affine=False)
+        self.modulation = nn.Linear(z_dim, 2 * d)
+        zero_(self.modulation)
+        self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
+
+    def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
+        """Learned queries (G, d), slots (K, C) -> (K, G, d)."""
+        shift, scale = self.modulation(slot)[:, None].chunk(2, -1)
+        x = self.norm(queries) * (1 + scale) + shift
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class SketchHead(nn.Module):
     """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). The sketch's: its
     position from the feature alone."""
 
@@ -171,67 +193,12 @@ class ObjectHead(nn.Module):
         return box.extent.mean(-1)[:, None, None] / math.sqrt(g)
 
 
-class RefineHead(ObjectHead):
-    """The refine's head: moves the previous stage's Gaussians by a residual on their box coordinates before
-    tanh (none at first)."""
-
-    def init_output(self, out: nn.Linear) -> None:
-        super().init_output(out)
-        out.weight[:_SCALE].zero_()  # where the previous stage left them at first
-
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """prev: the previous stage's p (B*K, G, 3) -> centres (B*K, G, 3), prev + raw."""
-        p = prev + raw
-        return box.point_at(torch.tanh(p)), p
-
-
-class GridHead(RefineHead):
-    """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
-    first, faint (GRID_OPACITY)."""
-
-    opacity = GRID_OPACITY
-
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
-        t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
-        return box.point_at(t), t
-
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
-        """-> half a cell along each axis (B*K, 1, 3)."""
-        return box.half_spans()[:, None] / GRID_SIDE
-
-
-class SketchLayer(nn.Module):
-    """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale
-    of the queries' norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
-
-    def __init__(self, z_dim: int, d: int):
-        super().__init__()
-        self.norm = nn.LayerNorm(d, elementwise_affine=False)
-        self.modulation = nn.Linear(z_dim, 2 * d)
-        zero_(self.modulation)
-        self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
-
-    def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
-        """Learned queries (G, d), slots (K, C) -> (K, G, d)."""
-        shift, scale = self.modulation(slot)[:, None].chunk(2, -1)
-        x = self.norm(queries) * (1 + scale) + shift
-        for layer in self.layers:
-            x = layer(x)
-        return x
-
-
+# Stage 2, the refine: each Gaussian reads view 0.
 def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
     """Box coordinates t (B*K, G, 3), the Gaussians (B, K, G, ...) -> [t, log(scale / box half size)]
     (B*K, G, 6), no gradient: what the position embeddings see."""
     size = (gaussians.scale.flatten(0, 1) / box.extent[:, None]).log()
     return torch.cat([t.expand_as(size), size], -1).detach()
-
-
-def box_grid(side: int) -> torch.Tensor:
-    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
-    c = (torch.arange(side) + 0.5) / side * 2 - 1
-    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
 
 
 class RefineLayer(nn.Module):
@@ -251,6 +218,27 @@ class RefineLayer(nn.Module):
         the Gaussians (B, K, G, ...) -> q (B*K, G, d)."""
         q = q + self.lifter(q, gaussians, view)
         return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
+
+
+class RefineHead(SketchHead):
+    """The refine's head: moves the previous stage's Gaussians by a residual on their box coordinates before
+    tanh (none at first)."""
+
+    def init_output(self, out: nn.Linear) -> None:
+        super().init_output(out)
+        out.weight[:_SCALE].zero_()  # where the previous stage left them at first
+
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """prev: the previous stage's p (B*K, G, 3) -> centres (B*K, G, 3), prev + raw."""
+        p = prev + raw
+        return box.point_at(torch.tanh(p)), p
+
+
+# Stage 3, the grid: a Gaussian per cell of the box.
+def box_grid(side: int) -> torch.Tensor:
+    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
+    c = (torch.arange(side) + 0.5) / side * 2 - 1
+    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
 
 
 class GridLayer(nn.Module):
@@ -287,6 +275,22 @@ class GridLayer(nn.Module):
         return q + self.mlp(self.norm_mlp(q))
 
 
+class GridHead(RefineHead):
+    """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
+    first, faint (GRID_OPACITY)."""
+
+    opacity = GRID_OPACITY
+
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """prev: the cells' centres (G, 3), box coordinates -> centres (B*K, G, 3), box coordinates."""
+        t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
+        return box.point_at(t), t
+
+    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+        """-> half a cell along each axis (B*K, 1, 3)."""
+        return box.half_spans()[:, None] / GRID_SIDE
+
+
 class ObjectDecoder(nn.Module):
     """Object slots -> Gaussians, scene frame."""
 
@@ -301,7 +305,7 @@ class ObjectDecoder(nn.Module):
         d = hidden_dim
         self.queries = nn.Parameter(torch.randn(gaussians_per_slot, d) * QUERY_STD)
         self.region = RegionHead(z_dim, image_size)
-        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), ObjectHead(d)
+        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
