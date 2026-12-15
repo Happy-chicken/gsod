@@ -1,9 +1,9 @@
-"""Decoders: ``ObjectDecoder`` / ``BackgroundDecoder`` (Gaussians), both reading ``View0``."""
+"""Decoders: ``ObjectDecoder`` / ``BackgroundDecoder`` (Gaussians), both reading view 0's ``ImageMaps``."""
 
 from __future__ import annotations
 
 from gsod.model.decoders.background import BackgroundDecoder
+from gsod.model.decoders.maps import ImageMaps
 from gsod.model.decoders.objects import ObjectDecoder
-from gsod.model.decoders.view import View0
 
-__all__ = ["BackgroundDecoder", "ObjectDecoder", "View0"]
+__all__ = ["BackgroundDecoder", "ImageMaps", "ObjectDecoder"]

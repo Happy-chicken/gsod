@@ -1,8 +1,8 @@
 """Slot model: view 0 -> slots -> Gaussians -> splatted into every view; a
 batch of scenes at once.
 
-    encode / slot attention   view 0 -> background slot + K-1 object slots; with view 0's pixel
-                              features, colours and frame: the View0 both decoders read
+    encode / slot attention   view 0 -> background slot + K-1 object slots; with its pixel features
+                              and colours: the ImageMaps both decoders read, in view 0's frame
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
                               (slot alone), the refine (reading view 0), the grid
@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders import BackgroundDecoder, ObjectDecoder, View0
+from gsod.model.decoders import BackgroundDecoder, ImageMaps, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, ResUNetEncoder
 from gsod.model.renderer import Rendered, render
 from gsod.model.slot_attention import SlotAttention
@@ -32,14 +32,15 @@ from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 
 @dataclass
 class ModelOutput:
-    """The final world Gaussians: objects (B, K-1, G, ...), background (B, M, ...), and their render; view 0 as the
-    decoders read it (slot attention, frame); the object slots' boxes in that frame; the refine's and grid's
-    opacities (B, K-1, G), for the opacity loss."""
+    """The final world Gaussians: objects (B, K-1, G, ...), background (B, M, ...), and their render; slot attention
+    attn (B, K, s*s); view 0's frame and the object slots' boxes in it; the refine's and grid's opacities
+    (B, K-1, G), for the opacity loss."""
 
     objects: Gaussians
     background: Gaussians
     rendered: Rendered
-    view: View0
+    attn: torch.Tensor
+    frame: SceneFrame
     box: ObjectBox
     opacity: torch.Tensor
 
@@ -92,15 +93,16 @@ class GSODModel(nn.Module):
         frame = SceneFrame.from_view0(cams)
         bg_slot, slots, attn = self.slot_attention(self.encode(image))
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
-        view = View0(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn, frame)
-        background = self.bg_decoder(bg_slot, view).aligned_to_world(frame)  # world-aligned: placed, not turned
-        stages, box = self.obj_decoder(slots, view)  # scene frame: the sketch, the refine, the grid
+        maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
+        background = self.bg_decoder(bg_slot, maps, frame).aligned_to_world(frame)  # placed, not turned
+        stages, box = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
         stages = [g.to_world(frame) for g in stages]
         return ModelOutput(
             objects=stages[-1],
             background=background,
             rendered=render(stages, background, cams, self.training),
-            view=view,
+            attn=attn,
+            frame=frame,
             box=box,
             opacity=torch.cat([g.opacity for g in stages[1:]], -1),  # all but the sketch's
         )

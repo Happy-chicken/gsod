@@ -39,7 +39,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.decoders.view import View0
+from gsod.model.decoders.maps import ImageMaps
 from gsod.model.layers import (
     FFN_RATIO,
     TransformerLayer,
@@ -102,12 +102,12 @@ class RegionHead(nn.Module):
         self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
-    def forward(self, slots: torch.Tensor, view: View0) -> ObjectBox:
-        """Object slots (B, K, C), view 0 (their attention, colours, frame) -> the boxes, slots flattened;
-        scene frame."""
-        attn = view.attn[:, 1:]  # the object slots' (B, K, N)
-        anchor_init, colour = init_attention_anchor(attn, view.colours, view.frame, self.image_size)
-        ray = F.normalize(anchor_init - view.frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
+    def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> ObjectBox:
+        """Object slots (B, K, C), view 0's maps (their attention, colours) and frame -> the boxes, slots
+        flattened; scene frame."""
+        attn = maps.attn[:, 1:]  # the object slots' (B, K, N)
+        anchor_init, colour = init_attention_anchor(attn, maps.colours, frame, self.image_size)
+        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
         anchor_init = anchor_init.flatten(0, 1)
         raw = self.mlp(slots.flatten(0, 1))
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
@@ -213,11 +213,17 @@ class RefineLayer(nn.Module):
         self.layer = TransformerLayer(d, N_HEADS)
 
     def forward(
-        self, q: torch.Tensor, p: torch.Tensor, gaussians: Gaussians, box: ObjectBox, view: View0
+        self,
+        q: torch.Tensor,
+        p: torch.Tensor,
+        gaussians: Gaussians,
+        box: ObjectBox,
+        maps: ImageMaps,
+        frame: SceneFrame,
     ) -> torch.Tensor:
         """q (B*K, G, d); where the Gaussians start: p (B*K, G, 3), box coordinates before tanh, and
         the Gaussians (B, K, G, ...) -> q (B*K, G, d)."""
-        q = q + self.lifter(q, gaussians, view)
+        q = q + self.lifter(q, gaussians, maps, frame)
         return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
 
 
@@ -261,14 +267,15 @@ class GridLayer(nn.Module):
         t: torch.Tensor,
         gaussians: Gaussians,
         box: ObjectBox,
-        view: View0,
+        maps: ImageMaps,
+        frame: SceneFrame,
         refine_q: torch.Tensor,
         refine_t: torch.Tensor,
         refine: Gaussians,
     ) -> torch.Tensor:
         """Cells: q (B*K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
         refine stage's q (B*K, G, d), t (B*K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B*K, M, d)."""
-        q = q + self.lifter(q, gaussians, view)
+        q = q + self.lifter(q, gaussians, maps, frame)
         h, kv = self.norm_q(q), self.norm_kv(refine_q)
         pos = self.pos_embed(position_input(t, gaussians, box))
         pos_refine = self.pos_embed(position_input(refine_t, refine, box))
@@ -314,20 +321,21 @@ class ObjectDecoder(nn.Module):
         self.grid_layer = GridLayer(z_dim, d, image_size)
         self.grid_head = GridHead(d)
 
-    def forward(self, slots: torch.Tensor, view: View0) -> tuple[list[Gaussians], ObjectBox]:
-        """Object slots (B, K, C), view 0 -> each stage's Gaussians (B, K, G, ...):
+    def forward(
+        self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
+    ) -> tuple[list[Gaussians], ObjectBox]:
+        """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the refine, the grid (the final ones)]; the boxes; scene frame."""
-        frame = view.frame
-        box = self.region(slots, view)
+        box = self.region(slots, maps, frame)
         slots = slots.flatten(0, 1)
 
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, frame)
-        q = self.refine_layer(q, p, sketch, box, view)
+        q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, frame, p)
         cells = self.grid_cells(box)
         q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[:, None]
-        q_grid = self.grid_layer(q_grid, self.grid, cells, box, view, q, torch.tanh(p_refine), refine)
+        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p_refine), refine)
         grid, _ = self.grid_head(q_grid, box, frame, self.grid)
         return [sketch, refine, grid], box
 
