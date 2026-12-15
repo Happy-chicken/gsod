@@ -5,7 +5,7 @@
 
 Everything else (epochs, lr, model sizes, loss weights, scene subsets) is set in gsod/configs.
 
-val/psnr picks "best"; monitor (test scenes with GT) gives seg/*, diag/*.
+recon/psnr (val) picks "best"; monitor (test scenes with GT) gives seg/*, diag/*.
 """
 
 from __future__ import annotations
@@ -25,13 +25,8 @@ from torch.utils.data import DataLoader
 
 from gsod.configs import DATASETS, BaseConfig, config_for, latest_run_dir
 from gsod.data_loader import first_scenes, make_dataset
-from gsod.eval.evaluate import (
-    DIAGNOSTIC_KEYS,
-    RECONSTRUCTION_KEYS,
-    SEGMENTATION_KEYS,
-    evaluate,
-)
-from gsod.eval.visualize import WANDB_PROJECT, wandb_images, wandb_slot_table
+from gsod.eval.evaluate import evaluate
+from gsod.eval.report import WANDB_PROJECT, grouped_metrics, wandb_media
 from gsod.model import build_model
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import GSODLoss
@@ -129,18 +124,16 @@ class GSODTraining(L.LightningModule):
             self._save(f"epoch_{epoch}", epoch)
 
     def _validate(self, epoch: int) -> None:
-        """val: psnr, ssim (best checkpoint); monitor: seg, diag, images."""
+        """val: recon (psnr picks best); monitor: seg, diag, slot table, panels."""
         if not len(self.val_set):
             return
         monitor = evaluate(self.model, self.monitor_set, self.device, IMAGE_SCENES)
         val = monitor if self.monitor_set is self.val_set else evaluate(self.model, self.val_set, self.device)
         self.logger.log_metrics(
             {
-                **{f"val/{key}": val.metrics[key] for key in RECONSTRUCTION_KEYS},
-                **{f"seg/{key}": monitor.metrics[key] for key in SEGMENTATION_KEYS},
-                **{f"diag/{key}": monitor.metrics[key] for key in DIAGNOSTIC_KEYS},
-                "slots/table": wandb_slot_table(monitor.slots),
-                **wandb_images(monitor.images),
+                **grouped_metrics(val.metrics, ("recon",)),
+                **grouped_metrics(monitor.metrics, ("seg", "diag")),
+                **wandb_media(monitor),
                 "epoch": epoch,
             },
             step=self.global_step,
@@ -220,7 +213,7 @@ def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> No
     for counter in ("trainer/global_step", "epoch"):
         logger.experiment.define_metric(counter, hidden=True)
     # Evaluation curves against epochs (comparable across batch_scenes).
-    for group in ("val", "seg", "diag"):
+    for group in ("recon", "seg", "diag"):
         logger.experiment.define_metric(f"{group}/*", step_metric="epoch")
     trainer = L.Trainer(
         accelerator="gpu",

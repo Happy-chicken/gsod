@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
-from gsod.eval.visualize import Tiles, scene_images
+from gsod.eval.visualize import Tiles, scene_panels
 from gsod.model.gsod import GSODModel, ModelOutput
 from gsod.model.losses import ssim
 from gsod.model.renderer import decompose
@@ -81,7 +81,7 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0)
         out.slots.extend(rows)
         out.per_scene.append({"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)})
         if i < n_images:
-            out.images.update(scene_images(rec, rows))
+            out.images.update(scene_panels(rec, rows))
     out.metrics = {key: _nanmean([s[key] for s in out.per_scene]) for key in METRIC_KEYS}
     model.train(was_training)
     return out
@@ -100,6 +100,10 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     images = item["images"].to(device)
     result = forward_item(model, item, device)
     cams = model.cameras(*(item[key].to(device)[None] for key in ("cam2world", "intrinsics")))
+    corners = result.box.world_corners(result.frame)  # (1, K-1, 8, 3)
+    points = torch.cat([corners, corners[..., :4, :].mean(-2, keepdim=True)], -2)  # and the anchor, bottom centre
+    flat = points.flatten(1, 2)[:, None]  # (1, 1, (K-1) * 9, 3), seen from every view
+    box_uv = cams.pixels(flat).masked_fill(cams.to_camera(flat)[..., 2:] <= 0, NAN)
     parts = decompose(result.objects, result.background, cams)
     rgb = result.rendered.rgb[0].clamp(0, 1)
     n_views = images.shape[0]
@@ -120,9 +124,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "bg_weight": _numpy(parts.slot_alpha[0, 0, 0]),  # (H, W) view 0's background weight, uncovered included
         "mask_idx": parts.mask_idx[0].cpu().numpy(),  # (V, H, W)
         "attn": _numpy(result.attn[0]).reshape(-1, side, side),  # (K, s, s), row 0 = background
-        "box": _numpy(result.box.world_corners(result.frame)[0]),  # (K-1, 8, 3) world
-        "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
-        "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
+        "box_uv": _numpy(box_uv[0].unflatten(1, points.shape[1:3])),  # (V, K-1, 9, 2) corners, anchor; nan behind
         "ssim": _nanmean(novel_ssim),
         "lpips": novel_lpips,
         "gt": None if gt is None else gt.cpu().numpy().astype(np.int64),

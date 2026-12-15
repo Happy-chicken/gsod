@@ -22,21 +22,13 @@ from gsod.configs import DATASETS, config_for, latest_run_dir, run_config, split
 from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
-    RECONSTRUCTION_KEYS,
-    SEGMENTATION_KEYS,
     SLOT_COLUMNS,
     collect,
     evaluate,
     slot_table,
 )
-from gsod.eval.visualize import (
-    WANDB_PROJECT,
-    panels,
-    save_panels,
-    scene_images,
-    wandb_images,
-    wandb_slot_table,
-)
+from gsod.eval.report import WANDB_PROJECT, grouped_metrics, wandb_media
+from gsod.eval.visualize import panels, save_panels, scene_panels
 from gsod.model import load_model
 
 IMAGE_SCENES = 16
@@ -71,8 +63,7 @@ def main() -> None:
     model = load_model(cfg, checkpoint, args.suffix, device)
     dataset = first_scenes(make_dataset(cfg, data_root, args.split, load_masks=True), args.scenes)
     result = evaluate(model, dataset, device, IMAGE_SCENES)
-    groups = {"seg": SEGMENTATION_KEYS, "recon": RECONSTRUCTION_KEYS, "diag": DIAGNOSTIC_KEYS}
-    summary = {f"{group}/{key}": result.metrics[key] for group, keys in groups.items() for key in keys}
+    summary = grouped_metrics(result.metrics)
     m = result.metrics
     print(f"{args.split} split ({len(dataset)} scenes)")
     print(f"  2D   ARI {m['ari']:.4f}   FG-ARI {m['fg_ari']:.4f}")
@@ -85,7 +76,7 @@ def main() -> None:
     worst = {}
     for row in scenes[:WORST_SCENES]:
         rec = collect(model, dataset[row["index"]], device)
-        worst.update(scene_images(rec, slot_table(rec), prefix="worst_"))
+        worst.update(scene_panels(rec, slot_table(rec), prefix="worst_"))
 
     run = wandb.init(
         project=WANDB_PROJECT,
@@ -95,13 +86,7 @@ def main() -> None:
         config={"checkpoint": str(checkpoint), "suffix": args.suffix, "split": args.split},
     )
     run.summary.update(summary)
-    run.log(
-        {
-            "slots/table": wandb_slot_table(result.slots),
-            **wandb_images(result.images),
-            **wandb_images(worst),
-        }
-    )
+    run.log(wandb_media(result, worst))
     run.finish()
 
     out = Path(args.out or f"{checkpoint}/renders/{args.split}_{args.suffix}")

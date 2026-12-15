@@ -38,7 +38,7 @@ class Cameras:
         return replace(self, cam2world=self.cam2world[..., :n, :, :], intrinsics=self.intrinsics[..., :n, :, :])
 
     def rays(self, uv: torch.Tensor) -> torch.Tensor:
-        """Pixels (..., N, 2) -> ray directions (..., N, 3) through them, not normalised; one view per scene."""
+        """Pixels (..., N, 2) -> ray directions (..., N, 3) through them, not normalised."""
         uv1 = torch.cat([uv, torch.ones_like(uv[..., :1])], -1)
         return uv1 @ torch.linalg.inv(self.intrinsics).to(uv.dtype).mT @ self.rot.mT
 
@@ -50,16 +50,16 @@ class Cameras:
         return F.normalize(self.rays(torch.stack([uu, vv], -1).reshape(-1, 2)), dim=-1)
 
     def to_camera(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (..., N, 3) -> the camera's frame (..., N, 3); one view per scene."""
+        """Points (..., N, 3), leading dims broadcast against the cameras' -> each camera's frame (..., N, 3)."""
         return (points - self.origin[..., None, :]) @ self.rot
 
     def pixels(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (..., N, 3) -> pixels (..., N, 2); one view per scene."""
+        """Points (..., N, 3), as to_camera -> pixels (..., N, 2)."""
         p = self.to_camera(points) @ self.intrinsics.to(points.dtype).mT
         return p[..., :2] / p[..., 2:].clamp_min(1e-4)
 
     def pixel_size(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (..., N, 3) -> one pixel at their depth (..., N), in their units; no gradient; one view per scene."""
+        """Points (..., N, 3) -> one pixel at their depth (..., N), in their units; no gradient."""
         depth = self.to_camera(points.detach())[..., 2].clamp_min(1e-4)
         k = self.intrinsics
         return depth / (k[..., 0, 0] * k[..., 1, 1]).sqrt()[..., None]

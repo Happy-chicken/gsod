@@ -1,4 +1,4 @@
-"""Image panels of one scene, as PNGs or W&B images."""
+"""Image panels of one scene: captioned tiles, saved as PNGs (report.py sends them to W&B)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ from PIL import Image, ImageDraw
 
 from gsod.eval.metrics import upsample_labels
 from gsod.utils.io import save_png
-
-WANDB_PROJECT = "gsod"
 
 # Mask colours: background dark grey, label k PALETTE[(k-1) % 8].
 MASK_BG = np.array([55, 55, 55], dtype=np.uint8)
@@ -44,37 +42,24 @@ def _rgb(chw: np.ndarray) -> np.ndarray:
     return (np.clip(chw.transpose(1, 2, 0), 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
-# Box corners: 0-3 bottom, 4-7 top.
+# Box corners: 0-3 bottom, 4-7 top; point 8 the anchor.
 BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
 
 
-def draw_boxes(
-    image: np.ndarray,
-    box: np.ndarray,
-    cam2world: np.ndarray,
-    intrinsics: np.ndarray,
-    slots: list[int],
-) -> np.ndarray:
-    """Image (H, W, 3), world box corners (K-1, 8, 3), the view's cam2world and K -> the image with slot k's box
-    and anchor (dot) in its mask colour."""
-    anchor = box[:, :4].mean(1, keepdims=True)  # bottom centre
-    points = np.concatenate([box, anchor], 1)  # (K-1, 9, 3)
-    # Project (pinhole, pixel centres at integers).
-    world2cam = np.linalg.inv(cam2world)
-    cam = points @ world2cam[:3, :3].T + world2cam[:3, 3]
-    p = cam @ intrinsics.T
-    uv = p[..., :2] / p[..., 2:]
+def draw_boxes(image: np.ndarray, uv: np.ndarray, slots: list[int]) -> np.ndarray:
+    """Image (H, W, 3), each object slot's box corners and anchor in pixels (K-1, 9, 2; nan behind the camera)
+    -> the image with the given slots' boxes and anchors (dots) in their mask colours."""
     canvas = Image.fromarray(image)
     draw = ImageDraw.Draw(canvas)
     for k in slots:
-        if (cam[k - 1, :, 2] <= 0).any():  # behind the camera
+        if np.isnan(uv[k - 1]).any():
             continue
         p = [tuple(xy) for xy in uv[k - 1]]
-        colour = tuple(int(c) for c in PALETTE[(k - 1) % len(PALETTE)])
+        colour = tuple(PALETTE[(k - 1) % len(PALETTE)].tolist())
         for i, j in BOX_EDGES:
             draw.line([p[i], p[j]], fill=colour)
         a, b = p[8]
-        draw.ellipse([a - 2, b - 2, a + 2, b + 2], fill=colour, outline=(255, 255, 255))  # anchor
+        draw.ellipse([a - 2, b - 2, a + 2, b + 2], fill=colour, outline=(255, 255, 255))
     return np.asarray(canvas)
 
 
@@ -83,65 +68,35 @@ def _slot_caption(row: dict) -> str:
     return f"s{row['slot']} {row['role']}{target}"
 
 
-def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
-    """{view: {panel: captioned tiles}}: images, slots, attention."""
-    size = rec["mask_idx"].shape[1:]
-    gt = rec["gt"]
-
-    def view(v: int) -> dict[str, Tiles]:
-        # Boxes of the slots that draw something; dot = anchor.
-        shown = [row["slot"] for row in rows if row["role"] != "empty"]
-        foreground = draw_boxes(_rgb(rec["fg_rgb"][v]), rec["box"], rec["cam2world"][v], rec["intrinsics"][v], shown)
+def panels(rec: dict, rows: list[dict]) -> dict[str, Tiles]:
+    """One scene -> {"view<v>/<panel>": captioned tiles}: images and slots of view 0 and 1, view 0's attention."""
+    shown = [row["slot"] for row in rows if row["role"] != "empty"]  # boxes of the slots that draw something
+    out = {}
+    for v in range(min(2, rec["rgb"].shape[0])):
         images = [
             (_rgb(rec["target"][v]), "input"),
             (_rgb(rec["rgb"][v]), "render"),
-            (foreground, "foreground"),
+            (draw_boxes(_rgb(rec["fg_rgb"][v]), rec["box_uv"][v], shown), "foreground"),
             (_rgb(rec["bg_rgb"][v]), "background"),
         ]
-        if gt is not None:
-            images.append((colorize(gt[v]), "GT mask"))
+        if rec["gt"] is not None:
+            images.append((colorize(rec["gt"][v]), "GT mask"))
         images.append((colorize(rec["mask_idx"][v]), "render mask"))
-        slots = [(_rgb(rec["slot_rgb"][v, row["slot"] - 1]), _slot_caption(row)) for row in rows]
-        return {"images": images, "slots": slots}
-
-    out = {"view0": view(0)}
-    attn_up = np.stack([upsample_labels(a, size) for a in rec["attn"]])
-    out["view0"]["attention"] = [(colorize(attn_up.argmax(0)), "attention mask")]
-    if rec["rgb"].shape[0] > 1:
-        out["view1"] = view(1)
+        out[f"view{v}/images"] = images
+        out[f"view{v}/slots"] = [(_rgb(rec["slot_rgb"][v, row["slot"] - 1]), _slot_caption(row)) for row in rows]
+    attn = np.stack([upsample_labels(a, rec["mask_idx"].shape[1:]) for a in rec["attn"]])
+    out["view0/attention"] = [(colorize(attn.argmax(0)), "attention mask")]
     return out
 
 
-def save_panels(view_panels: dict[str, dict[str, Tiles]], scene_dir: str | Path) -> None:
-    """Panels -> <scene_dir>/<view>_<panel>_<i>_<caption>.png."""
-    for view, named in view_panels.items():
-        for name, tiles in named.items():
-            for i, (image, caption) in enumerate(tiles):
-                slug = re.sub(r"[^A-Za-z0-9.#]+", "_", caption).strip("_")
-                save_png(Path(scene_dir) / f"{view}_{name}_{i:02d}_{slug}.png", image)
+def scene_panels(rec: dict, rows: list[dict], prefix: str = "") -> dict[str, Tiles]:
+    """panels, keyed "<prefix>scene####_view<v>/<panel>"."""
+    return {f"{prefix}scene{rec['scene']:04d}_{key}": tiles for key, tiles in panels(rec, rows).items()}
 
 
-def scene_images(rec: dict, rows: list[dict], prefix: str = "") -> dict[str, Tiles]:
-    """Panels keyed "<prefix>scene####_view<v>/<panel>"."""
-    out = {}
-    for view, named in panels(rec, rows).items():
-        section = f"{prefix}scene{rec['scene']:04d}_{view}"
-        out.update({f"{section}/{name}": tiles for name, tiles in named.items()})
-    return out
-
-
-def wandb_images(tiles_by_key: dict) -> dict:
-    """{key: [(image, caption), ...]} -> {key: [wandb.Image, ...]}."""
-    import wandb
-
-    return {
-        key: [wandb.Image(image, caption=caption) for image, caption in tiles] for key, tiles in tiles_by_key.items()
-    }
-
-
-def wandb_slot_table(rows: list[dict]):
-    """Slot table rows -> W&B table."""
-    import wandb
-
-    columns = list(rows[0]) if rows else []
-    return wandb.Table(columns=columns, data=[[row[c] for c in columns] for row in rows])
+def save_panels(tiles_by_key: dict[str, Tiles], scene_dir: str | Path) -> None:
+    """panels -> <scene_dir>/<view>_<panel>_<i>_<caption>.png."""
+    for key, tiles in tiles_by_key.items():
+        for i, (image, caption) in enumerate(tiles):
+            slug = re.sub(r"[^A-Za-z0-9.#]+", "_", caption).strip("_")
+            save_png(Path(scene_dir) / f"{key.replace('/', '_')}_{i:02d}_{slug}.png", image)
