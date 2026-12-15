@@ -19,20 +19,15 @@ import wandb
 
 from gsod.configs import DATASETS, config_for, latest_run_dir, run_config, split_root
 from gsod.data_loader import first_scenes, make_dataset
-from gsod.eval.evaluate import (
-    DIAGNOSTIC_KEYS,
-    SLOT_COLUMNS,
-    collect,
-    evaluate,
-    slot_table,
-)
+from gsod.eval.evaluate import DIAGNOSTIC_KEYS, evaluate
+from gsod.eval.figures import panels
 from gsod.eval.report import (
     WANDB_PROJECT,
     grouped_metrics,
     save_panels,
     wandb_media,
 )
-from gsod.eval.visualize import panels
+from gsod.eval.scene import SLOT_COLUMNS, Scene
 from gsod.model import load_model
 
 IMAGE_SCENES = 16
@@ -93,8 +88,8 @@ def main() -> None:
     print(f"wrote {out}/metrics.json, scenes.csv and slots.csv")
     if not args.no_render:
         for i in range(len(dataset)):
-            rec = collect(model, dataset[i], device)
-            save_panels(panels(rec, slot_table(rec)), out / f"sc{rec['scene']:04d}")
+            scene = Scene.run(model, dataset[i], device)
+            save_panels(panels(scene), out / f"sc{scene.id:04d}")
         print(f"wrote the panels of {len(dataset)} scenes to {out}")
 
 

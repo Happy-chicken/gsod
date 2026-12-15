@@ -1,4 +1,4 @@
-"""Evaluation over a split: metrics, per-scene rows, slot table, images.
+"""Evaluation over a split: metrics, per-scene rows, slot table, panels.
 
 Metrics (nan without GT masks), averaged per scene:
     seg     ari, fg_ari (2D, input view), nv_ari (3D, novel views)  [uORF]
@@ -7,8 +7,6 @@ Metrics (nan without GT masks), averaged per scene:
             obj_recall         GT objects with an owning slot
             n_duplicate        objects split over slots
             fg_on_bg           GT background drawn by object slots
-
-Slot roles: object, duplicate, haze (on background), empty, draws (no GT).
 """
 
 from __future__ import annotations
@@ -18,11 +16,11 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
-from gsod.eval.visualize import Panels, panels
-from gsod.model.gsod import GSODModel, ModelOutput
+from gsod.eval.figures import Panels, panels
+from gsod.eval.metrics import ari, fg_ari, psnr
+from gsod.eval.scene import NAN, Scene
+from gsod.model.gsod import GSODModel
 from gsod.model.losses import ssim
-from gsod.model.renderer import decompose
 
 SEGMENTATION_KEYS = ("ari", "fg_ari", "nv_ari")
 RECONSTRUCTION_KEYS = ("psnr", "ssim", "lpips")
@@ -34,21 +32,8 @@ DIAGNOSTIC_KEYS = (
 )
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
-SLOT_COLUMNS = (
-    "scene",
-    "slot",
-    "role",
-    "gt_object",
-    "iou",
-)
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
-# Share of a drawing slot's view-0 pixels that must be on GT objects for it to be an object (else haze).
-ON_OBJECTS = 0.5
-# An object slot owning fewer view-0 pixels than this draws nothing.
-MIN_SLOT_PIXELS = 20
-
-NAN = float("nan")
 _LPIPS = {}
 
 
@@ -70,131 +55,49 @@ class Evaluation:
 
 
 @torch.no_grad()
-def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0) -> Evaluation:
-    """Every scene once; the panels of the first n_images."""
+def evaluate(model: GSODModel, dataset, device: torch.device, n_panels: int = 0) -> Evaluation:
+    """Every scene once; the panels of the first n_panels."""
     was_training = model.training
     model.eval()
     out = Evaluation()
     for i in range(len(dataset)):
-        rec = collect(model, dataset[i], device)
-        rows = slot_table(rec)
-        out.slots.extend(rows)
-        out.per_scene.append({"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)})
-        if i < n_images:
-            out.panels[rec["scene"]] = panels(rec, rows)
+        scene = Scene.run(model, dataset[i], device)
+        out.slots.extend(scene.slots)
+        out.per_scene.append({"index": i, "scene": scene.id, **scene_metrics(scene)})
+        if i < n_panels:
+            out.panels[scene.id] = panels(scene)
     out.metrics = {key: _nanmean([s[key] for s in out.per_scene]) for key in METRIC_KEYS}
     model.train(was_training)
     return out
 
 
 @torch.no_grad()
-def forward_item(model: GSODModel, item: dict, device: torch.device) -> ModelOutput:
-    """One dataset item (one scene) through the model, as a batch of one."""
-    images, cams, ks = (item[key].to(device)[None] for key in ("images", "cam2world", "intrinsics"))
-    return model(images, cams, ks)
-
-
-@torch.no_grad()
-def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
-    """One forward pass, as numpy."""
-    images = item["images"].to(device)
-    result = forward_item(model, item, device)
-    cams = model.cameras(*(item[key].to(device)[None] for key in ("cam2world", "intrinsics")))
-    corners = result.box.world_corners(result.frame)  # (1, K-1, 8, 3)
-    points = torch.cat([corners, corners[..., :4, :].mean(-2, keepdim=True)], -2)  # and the anchor, bottom centre
-    flat = points.flatten(1, 2)[:, None]  # (1, 1, (K-1) * 9, 3), seen from every view
-    box_uv = cams.pixels(flat).masked_fill(cams.to_camera(flat)[..., 2:] <= 0, NAN)
-    parts = decompose(result.objects, result.background, cams)
-    rgb = result.rendered.rgb[0].clamp(0, 1)
-    n_views = images.shape[0]
-    novel_ssim = [float(ssim(rgb[v : v + 1], images[v : v + 1])) for v in range(1, n_views)]
-    novel_lpips = NAN
-    if n_views > 1:  # inputs in [-1, 1]
-        novel_lpips = float(_lpips(images.device)(2 * rgb[1:] - 1, 2 * images[1:] - 1).mean())
-
-    side = model.input_size
-    gt = item.get("masks")
-    return {
-        "scene": int(item["scene"]),
-        "target": _numpy(images),
-        "rgb": _numpy(rgb),
-        "fg_rgb": _numpy(parts.fg_rgb[0].clamp(0, 1)),
-        "bg_rgb": _numpy(parts.bg_rgb[0].clamp(0, 1)),
-        "slot_rgb": _numpy(parts.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
-        "bg_weight": _numpy(parts.slot_alpha[0, 0, 0]),  # (H, W) view 0's background weight, uncovered included
-        "mask_idx": parts.mask_idx[0].cpu().numpy(),  # (V, H, W)
-        "attn": _numpy(result.attn[0]).reshape(-1, side, side),  # (K, s, s), row 0 = background
-        "box_uv": _numpy(box_uv[0].unflatten(1, points.shape[1:3])),  # (V, K-1, 9, 2) corners, anchor; nan behind
-        "ssim": _nanmean(novel_ssim),
-        "lpips": novel_lpips,
-        "gt": None if gt is None else gt.cpu().numpy().astype(np.int64),
-    }
-
-
-def scene_metrics(rec: dict, rows: list[dict]) -> dict[str, float]:
+def scene_metrics(scene: Scene) -> dict[str, float]:
     """METRIC_KEYS of one scene."""
     out = dict.fromkeys(METRIC_KEYS, NAN)
-    if rec["rgb"].shape[0] > 1:
-        out["psnr"] = psnr(float(np.mean((rec["rgb"][1:] - rec["target"][1:]) ** 2)))
-        out["ssim"] = rec["ssim"]
-        out["lpips"] = rec["lpips"]
-    gt = rec["gt"]
+    if scene.n_views > 1:  # novel views
+        rgb, target = scene.rgb[1:], scene.images[1:]
+        out["psnr"] = psnr(float(((rgb - target) ** 2).mean()))
+        out["ssim"] = _nanmean([float(ssim(rgb[v : v + 1], target[v : v + 1])) for v in range(len(rgb))])
+        out["lpips"] = float(_lpips(rgb.device)(2 * rgb - 1, 2 * target - 1).mean())  # inputs in [-1, 1]
+    gt, mask = scene.gt, scene.mask
     if gt is None:
         return out
-    mask = rec["mask_idx"]
-    size = mask.shape[1:]
-    attn = np.stack([upsample_labels(a, size) for a in rec["attn"]])
     bg = gt[0] == 0
-    roles = [row["role"] for row in rows]
+    bg_weight = scene.parts.slot_alpha[0, 0, 0].cpu().numpy()  # view 0's background weight, uncovered included
     out.update(
         {
             "ari": ari(gt[0], mask[0]),
             "fg_ari": fg_ari(gt[0], mask[0]),
             "nv_ari": _nanmean([ari(gt[v], mask[v]) for v in range(1, gt.shape[0])]),
             # Background row included, as in the rendered mask.
-            "attn_fg_ari": fg_ari(gt[0], attn.argmax(0)),
+            "attn_fg_ari": fg_ari(gt[0], scene.attn_mask),
             "obj_recall": object_recall(gt[0], mask[0]),
-            "n_duplicate": float(roles.count("duplicate")),
-            "fg_on_bg": float(1.0 - rec["bg_weight"][bg].mean()) if bg.any() else NAN,
+            "n_duplicate": float([row["role"] for row in scene.slots].count("duplicate")),
+            "fg_on_bg": float(1.0 - bg_weight[bg].mean()) if bg.any() else NAN,
         }
     )
     return out
-
-
-def slot_table(rec: dict) -> list[dict]:
-    """One row per object slot k = 1..K-1 (columns SLOT_COLUMNS)."""
-    gt = rec["gt"]
-    mask0 = rec["mask_idx"][0]
-    rows = []
-    for k in range(1, rec["attn"].shape[0]):
-        pixels = mask0 == k
-        row = {
-            "scene": rec["scene"],
-            "slot": k,
-            "role": "empty",
-            "gt_object": -1,
-            "iou": NAN,
-        }
-        if pixels.sum() >= MIN_SLOT_PIXELS:
-            row["role"] = "draws"
-            if gt is not None:
-                labels = gt[0][pixels]
-                if (labels > 0).mean() >= ON_OBJECTS:
-                    obj = int(np.bincount(labels[labels > 0]).argmax())
-                    target = gt[0] == obj
-                    row["gt_object"] = obj
-                    row["iou"] = float((pixels & target).sum() / (pixels | target).sum())
-                    row["role"] = "object"
-                else:
-                    row["role"] = "haze"
-        rows.append(row)
-    # Of several slots on the same GT object, all but the best (first on ties) are duplicates.
-    claimed = set()
-    for row in sorted((r for r in rows if r["role"] == "object"), key=lambda r: r["iou"], reverse=True):
-        if row["gt_object"] in claimed:
-            row["role"] = "duplicate"
-        claimed.add(row["gt_object"])
-    return rows
 
 
 def object_recall(gt: np.ndarray, labels: np.ndarray) -> float:
@@ -206,10 +109,6 @@ def object_recall(gt: np.ndarray, labels: np.ndarray) -> float:
         best = np.bincount(own).max() if own.size else 0
         found.append(best >= OBJECT_FOUND * (gt == o).sum())
     return float(np.mean(found)) if found else NAN
-
-
-def _numpy(x: torch.Tensor) -> np.ndarray:
-    return x.detach().float().cpu().numpy()
 
 
 def _nanmean(values) -> float:

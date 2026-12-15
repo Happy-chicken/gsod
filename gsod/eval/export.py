@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from gsod.configs import DATASETS, config_for, run_config, split_root
 from gsod.data_loader import make_dataset
-from gsod.eval.evaluate import forward_item
+from gsod.eval.scene import Scene
 from gsod.model import load_model
 from gsod.structures import Gaussians
 from gsod.structures.gaussians import SH_C0
@@ -109,7 +109,7 @@ def main() -> None:
     out = Path(args.checkpoint) / "ply" / f"{args.split}_{args.suffix}"
     for i in range(min(args.scenes, len(dataset))):
         item = dataset[i]
-        result = forward_item(model, item, device)
+        result = Scene.run(model, item, device).output
         scene_dir = out / f"sc{item['scene']:04d}"
         export_gaussians(scene_dir, result.objects, result.background, min_opacity=args.min_opacity)
     print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply")

@@ -11,7 +11,7 @@ from gsod.eval.evaluate import (
     SEGMENTATION_KEYS,
     Evaluation,
 )
-from gsod.eval.visualize import Panels
+from gsod.eval.figures import Panels
 from gsod.utils.io import save_png
 
 WANDB_PROJECT = "gsod"
