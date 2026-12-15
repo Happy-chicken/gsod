@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from gsod.structures import Cameras, Gaussians
-from gsod.utils.splatter import splat, splat_features
+from gsod.utils.splatter import splat
 
 # Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others).
@@ -48,7 +48,7 @@ def render(stages: list[Gaussians], background: Gaussians, cams: Cameras, traini
     cameras (B, V views) -> Rendered; the loss's extras in training only."""
     *earlier, objects = stages
     every = merge(objects, background)
-    rgb = splat(every, cams).rgb
+    rgb, _ = splat(every, cams)
     if not training:
         return Rendered(rgb)
     n_obj = objects.mu.shape[1] * objects.mu.shape[2]
@@ -57,8 +57,8 @@ def render(stages: list[Gaussians], background: Gaussians, cams: Cameras, traini
     aux_cams = cams.first(AUX_VIEWS)
     return Rendered(
         rgb=rgb,
-        rgb_aux=torch.stack([splat(merge(g, background), aux_cams).rgb for g in earlier], 1),
-        object_alpha=splat_features(every, cams, features=is_object).features[:, :, 0],
+        rgb_aux=torch.stack([splat(merge(g, background), aux_cams)[0] for g in earlier], 1),
+        object_alpha=splat(every, cams, is_object)[0][:, :, 0],
     )
 
 
@@ -78,14 +78,14 @@ def decompose(objects: Gaussians, background: Gaussians, cams: Cameras) -> Decom
     every = merge(objects, background)
     onehot = F.one_hot(ids, n_obj + 1).float().expand(b, -1, -1)  # (B, N, K)
     obj_rgb = (onehot[..., 1:, None] * every.rgb[..., None, :]).flatten(-2)
-    parts = splat_features(every, cams, features=torch.cat([onehot, obj_rgb], -1))
-    weights = parts.features[:, :, : n_obj + 1].clone()
-    weights[:, :, 0] += 1.0 - parts.alpha[:, :, 0]
-    slot_rgb = parts.features[:, :, n_obj + 1 :].unflatten(2, (n_obj, 3))
+    parts, alpha = splat(every, cams, torch.cat([onehot, obj_rgb], -1))
+    weights = parts[:, :, : n_obj + 1].clone()
+    weights[:, :, 0] += 1.0 - alpha[:, :, 0]
+    slot_rgb = parts[:, :, n_obj + 1 :].unflatten(2, (n_obj, 3))
     return Decomposition(
         slot_alpha=weights,
         mask_idx=weights.argmax(dim=2),
         slot_rgb=slot_rgb,
         fg_rgb=slot_rgb.sum(2),
-        bg_rgb=splat(background, cams).rgb,
+        bg_rgb=splat(background, cams)[0],
     )

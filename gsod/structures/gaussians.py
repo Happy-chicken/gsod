@@ -49,7 +49,7 @@ class Gaussians:
         out.quat = quat_mul(quat, out.quat)
         if out.sh1 is not None:
             out.sh1 = rotate_sh1(out.sh1, yaw_matrix(frame.yaw))
-        out.mu = frame.points_to_world(out.mu)
+        out.mu = frame.to_world(out.mu)
         out.scale = out.scale * frame.scale.to(out.scale.dtype)[..., None, None]
         return out.map(lambda v: v.unflatten(1, lead))
 

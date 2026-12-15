@@ -19,16 +19,14 @@ from gsod.utils.geometry import quat_rotate, sphere_directions
 N_POINTS = 4  # learned points per head, besides the centre
 
 
-def sample_own_pixels(
-    points: torch.Tensor, maps: ImageMaps, frame: SceneFrame, image_size: tuple[int, int]
-) -> torch.Tensor:
+def sample_own_pixels(points: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> torch.Tensor:
     """Each Gaussian's scene-frame points (B, K, G, M, 3), view 0's maps and frame -> at each point's view-0 pixel:
     [features, rgb, its slot's ownership] (B, K, G, M, C + 4); 0 outside the image."""
     b, k, g, m = points.shape[:4]
-    h, w = image_size
+    h, w = frame.view0.image_size
     size = points.new_tensor([w, h])
     # Projected with their gradient (to the learned offsets; the Gaussians come in detached).
-    uv = frame.pixels(points.flatten(1, 3))
+    uv = frame.view0.pixels(points.flatten(1, 3))
     grid = (uv.unflatten(1, (k * g, m)) + 0.5) / size * 2 - 1  # (B, N, M, 2)
 
     def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
@@ -44,9 +42,9 @@ def sample_own_pixels(
 class PixelLifter(nn.Module):
     """q -> what each Gaussian reads of view 0 (to add to q)."""
 
-    def __init__(self, z_dim: int, d: int, n_heads: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int, d: int, n_heads: int):
         super().__init__()
-        self.n_heads, self.image_size = n_heads, tuple(image_size)
+        self.n_heads = n_heads
         # q -> per head, N_POINTS offsets (units of the Gaussian's scale, its frame) and the weights of
         # those and the centre.
         self.to_offsets = nn.Linear(d, n_heads * N_POINTS * 3)
@@ -68,7 +66,7 @@ class PixelLifter(nn.Module):
         local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre: (B*K, G, h, per_head, 3)
         quat = g.quat[:, :, None, None].expand(*local.shape[:-1], 4)
         points = g.mu[:, :, None, None] + quat_rotate(quat, g.scale[:, :, None, None] * local)
-        samples = sample_own_pixels(points.flatten(2, 3).unflatten(0, shape), maps, frame, self.image_size)
+        samples = sample_own_pixels(points.flatten(2, 3).unflatten(0, shape), maps, frame)
         samples = samples.flatten(0, 1).unflatten(2, (h, per_head))  # (B*K, G, h, per_head, C + 4)
         x = torch.cat([samples, local], -1)
         w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection

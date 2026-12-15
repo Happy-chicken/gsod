@@ -3,76 +3,42 @@ floor, scaled by 1 / R (R: radius of the largest floor disc view 0 sees about th
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from dataclasses import dataclass, replace
 
 import torch
-import torch.nn.functional as F
 
 from gsod.structures.cameras import Cameras
-from gsod.utils.geometry import camera_directions, project, yaw_matrix
+from gsod.utils.geometry import yaw_matrix
 
 _BORDER_SAMPLES = 64  # image-border points cast onto the floor for R
 FLOOR_HALF = 3.0  # the floor the background covers: [-FLOOR_HALF, FLOOR_HALF]^2, past view 0's camera
 FLOOR_THICKNESS = 0.005  # the background Gaussians' thickness; boxes start on top of it
 
 
-class SceneFrame(NamedTuple):
-    """yaw, centre c, scale R in the world; origin, rot: view 0's camera in
-    the frame; intrinsics: its K. Fields may have a leading batch dim (one frame per scene)."""
+@dataclass(frozen=True)
+class SceneFrame:
+    """yaw, centre c, scale R in the world (B, ...); view 0's camera in the frame (B,)."""
 
     yaw: torch.Tensor
     centre: torch.Tensor
     scale: torch.Tensor
-    origin: torch.Tensor
-    rot: torch.Tensor
-    intrinsics: torch.Tensor
+    view0: Cameras
 
     @classmethod
     def from_view0(cls, cams: Cameras) -> SceneFrame:
-        """Cameras (..., V views) -> view 0's SceneFrame."""
-        cam2world, intrinsics = cams.cam2world[..., 0, :, :], cams.intrinsics[..., 0, :, :]
-        rot, o = cam2world[..., :3, :3], cam2world[..., :3, 3]
-        forward = rot[..., 2]
+        """Cameras (B, V views) -> view 0's SceneFrame."""
+        view0 = cams.view(0)
+        o, forward = view0.origin, view0.rot[..., 2]
         yaw = torch.atan2(forward[..., 1], forward[..., 0])
         centre = o - (o[..., 2:] / forward[..., 2:]) * forward
-        # R: nearest image-border point cast onto the floor.
-        h, w = cams.image_size
-        s = torch.linspace(0.0, 1.0, _BORDER_SAMPLES, device=o.device, dtype=o.dtype)
-        zero, one = torch.zeros_like(s), torch.ones_like(s)
-        u = torch.cat([s, s, zero, one]) * (w - 1)
-        v = torch.cat([zero, one, s, s]) * (h - 1)
-        d = camera_directions(torch.stack([u, v], -1), intrinsics) @ rot.mT
-        down = d[..., 2] < -1e-6
-        t = -o[..., 2:] / torch.where(down, d[..., 2], -torch.ones_like(u))
-        reach = (o[..., None, :2] + t[..., None] * d[..., :2] - centre[..., None, :2]).norm(dim=-1)
-        scale = torch.where(down, reach, torch.full_like(reach, float("inf"))).amin(-1)
+        scale = _floor_radius(view0, centre)
         to_frame = yaw_matrix(-yaw).to(o.dtype)
-        origin = (to_frame @ (o - centre)[..., None])[..., 0] / scale[..., None]
-        return cls(yaw, centre, scale, origin, to_frame @ rot, intrinsics.to(o.dtype))
+        cam2frame = view0.cam2world.clone()
+        cam2frame[..., :3, :3] = to_frame @ view0.rot
+        cam2frame[..., :3, 3] = (to_frame @ (o - centre)[..., None])[..., 0] / scale[..., None]
+        return cls(yaw, centre, scale, replace(view0, cam2world=cam2frame, intrinsics=view0.intrinsics.to(o.dtype)))
 
-    def grid_rays(self, side: int, image_size: tuple[int, int]) -> torch.Tensor:
-        """-> unit view-0 rays through the centres of a side x side grid over the image (B, side^2, 3), scene frame."""
-        h, w = image_size
-        idx = torch.arange(side, device=self.rot.device, dtype=self.rot.dtype) + 0.5
-        vv, uu = torch.meshgrid(idx * h / side - 0.5, idx * w / side - 0.5, indexing="ij")
-        rays = camera_directions(torch.stack([uu, vv], -1).reshape(-1, 2), self.intrinsics) @ self.rot.mT
-        return F.normalize(rays, dim=-1)
-
-    def to_camera(self, points: torch.Tensor) -> torch.Tensor:
-        """Scene-frame points (B, N, 3) -> view 0's camera frame (B, N, 3)."""
-        return (points - self.origin[:, None]) @ self.rot
-
-    def pixels(self, points: torch.Tensor) -> torch.Tensor:
-        """Scene-frame points (B, N, 3) -> view-0 pixels (B, N, 2)."""
-        return project(self.to_camera(points), self.intrinsics)
-
-    def pixel_size(self, points: torch.Tensor) -> torch.Tensor:
-        """Scene-frame points (B, N, 3) -> one view-0 pixel at their depth (B, N), scene units; no gradient."""
-        depth = self.to_camera(points.detach())[..., 2].clamp_min(1e-4)
-        k = self.intrinsics
-        return depth / (k[:, 0, 0] * k[:, 1, 1]).sqrt()[:, None]
-
-    def points_to_world(self, points: torch.Tensor) -> torch.Tensor:
+    def to_world(self, points: torch.Tensor) -> torch.Tensor:
         """Scene-frame points (B, ..., 3) -> world: turned by the frame's yaw, then placed."""
         flat = points.flatten(1, -2) @ yaw_matrix(self.yaw).to(points.dtype).mT  # (B, M, 3)
         return self.aligned_to_world(flat.view(points.shape))
@@ -82,3 +48,19 @@ class SceneFrame(NamedTuple):
         flat = points.flatten(1, -2)  # (B, M, 3)
         flat = flat * self.scale.to(points.dtype)[..., None, None] + self.centre.to(points.dtype)[..., None, :]
         return flat.view(points.shape)
+
+
+def _floor_radius(view: Cameras, centre: torch.Tensor) -> torch.Tensor:
+    """One world view per scene (B,), the floor point it looks at (B, 3) -> R (B,): the nearest image-border point
+    cast onto the floor."""
+    o = view.origin
+    h, w = view.image_size
+    s = torch.linspace(0.0, 1.0, _BORDER_SAMPLES, device=o.device, dtype=o.dtype)
+    zero, one = torch.zeros_like(s), torch.ones_like(s)
+    u = torch.cat([s, s, zero, one]) * (w - 1)
+    v = torch.cat([zero, one, s, s]) * (h - 1)
+    d = view.rays(torch.stack([u, v], -1))
+    down = d[..., 2] < -1e-6
+    t = -o[..., 2:] / torch.where(down, d[..., 2], -torch.ones_like(u))
+    reach = (o[..., None, :2] + t[..., None] * d[..., :2] - centre[..., None, :2]).norm(dim=-1)
+    return torch.where(down, reach, torch.full_like(reach, float("inf"))).amin(-1)

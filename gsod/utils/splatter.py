@@ -1,9 +1,7 @@
 """gsplat (https://github.com/nerfstudio-project/gsplat, >= 1.5.3 for batches of
-scenes): Gaussians -> rgb, alpha, depth in all views, any leading batch dims."""
+scenes): Gaussians -> their colours (or any features) and alpha in all views, any leading batch dims."""
 
 from __future__ import annotations
-
-from dataclasses import dataclass
 
 import torch
 
@@ -13,43 +11,20 @@ FAR = 100.0
 EPS2D = 0.3
 
 
-@dataclass
-class Splatted:
-    """rgb (..., V, 3, H, W), depth (..., V, 1, H, W; premultiplied by alpha), alpha (..., V, 1, H, W)."""
-
-    rgb: torch.Tensor
-    depth: torch.Tensor
-    alpha: torch.Tensor
-
-
-@dataclass
-class SplattedFeatures:
-    """features (..., V, D, H, W), alpha (..., V, 1, H, W)."""
-
-    features: torch.Tensor
-    alpha: torch.Tensor
-
-
-def splat(gaussians: Gaussians, cams: Cameras) -> Splatted:
-    """Gaussians (..., N, .), cameras (..., V views) -> their colours, depth and alpha."""
-    colors, sh_degree = gaussians.sh_coefficients()
-    rendered, alpha = _rasterize(gaussians, cams, colors, sh_degree, "RGB+D")
-    return Splatted(rgb=rendered[..., :3, :, :], depth=rendered[..., 3:4, :, :], alpha=alpha)
-
-
-def splat_features(gaussians: Gaussians, cams: Cameras, features: torch.Tensor) -> SplattedFeatures:
-    """As splat, with features (..., N, D) in place of colours -> them blended, and alpha."""
-    rendered, alpha = _rasterize(gaussians, cams, features.float().contiguous(), None, "RGB")
-    return SplattedFeatures(features=rendered, alpha=alpha)
-
-
-def _rasterize(gaussians: Gaussians, cams: Cameras, colors: torch.Tensor, sh_degree: int | None, mode: str):
-    """gsplat's rasterization -> rendered channels (..., V, C, H, W), alpha (..., V, 1, H, W)."""
+def splat(
+    gaussians: Gaussians, cams: Cameras, features: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gaussians (..., N, .), cameras (..., V views), features (..., N, D) in place of their colours if given ->
+    the colours or features blended (..., V, 3 or D, H, W), alpha (..., V, 1, H, W)."""
     if not gaussians.mu.is_cuda:
         raise RuntimeError("splat needs CUDA tensors; this project requires CUDA")
 
     from gsplat import rasterization
 
+    if features is None:
+        colors, sh_degree = gaussians.sh_coefficients()
+    else:
+        colors, sh_degree = features.float().contiguous(), None
     h, w = cams.image_size
     device = gaussians.mu.device
     mu = gaussians.mu.float().contiguous()
@@ -79,7 +54,7 @@ def _rasterize(gaussians: Gaussians, cams: Cameras, colors: torch.Tensor, sh_deg
         eps2d=EPS2D,
         sh_degree=sh_degree,
         packed=False,
-        render_mode=mode,
+        render_mode="RGB",
         rasterize_mode="classic",
         camera_model="pinhole",
     )

@@ -42,7 +42,7 @@ class ObjectBox:
 
     def world_corners(self, frame: SceneFrame) -> torch.Tensor:
         """-> corners per scene, world (B, K, 8, 3)."""
-        return frame.points_to_world(self.per_scene(self.corners()))
+        return frame.to_world(self.per_scene(self.corners()))
 
     def half_spans(self) -> torch.Tensor:
         """-> points per unit of box coordinate along x, y, z (B*K, 3): point_at's slope."""

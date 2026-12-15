@@ -77,15 +77,15 @@ def init_attention_anchor(
     attn: torch.Tensor,
     colours: torch.Tensor,
     frame: SceneFrame,
-    image_size: tuple[int, int],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
     anchor_init on the floor, colour there (B, K, 3); scene frame."""
     # Each token's view-0 ray (B, N, 3), the tokens a side x side grid over the image.
-    rays = frame.grid_rays(math.isqrt(attn.shape[-1]), image_size)
+    rays = frame.view0.grid_rays(math.isqrt(attn.shape[-1]))
+    origin = frame.view0.origin
     # Where each ray meets the floor z = 0 (rays not going down stay at the camera), kept on the floor.
-    t = (-frame.origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
-    xy = (frame.origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
+    t = (-origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
+    xy = (origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
     points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
     # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
     p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
@@ -96,9 +96,8 @@ class RegionHead(nn.Module):
     """Slots and their attention -> their boxes: anchor = anchor_init + shift along / across view 0's
     ray, half sizes; in units of BOX_INIT, zero at first (a box of half side BOX_INIT at anchor_init)."""
 
-    def __init__(self, z_dim: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int):
         super().__init__()
-        self.image_size = tuple(image_size)
         self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
@@ -106,8 +105,8 @@ class RegionHead(nn.Module):
         """Object slots (B, K, C), view 0's maps (their attention, colours) and frame -> the boxes, slots
         flattened; scene frame."""
         attn = maps.attn[:, 1:]  # the object slots' (B, K, N)
-        anchor_init, colour = init_attention_anchor(attn, maps.colours, frame, self.image_size)
-        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
+        anchor_init, colour = init_attention_anchor(attn, maps.colours, frame)
+        ray = F.normalize(anchor_init - frame.view0.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
         anchor_init = anchor_init.flatten(0, 1)
         raw = self.mlp(slots.flatten(0, 1))
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
@@ -170,7 +169,7 @@ class SketchHead(nn.Module):
         raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
         mu, p = self.position(raw_mu, box, prev)
         flat = mu.unflatten(0, (box.shape[0], -1)).flatten(1, 2)  # (B, K*G, 3)
-        pixel = frame.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
+        pixel = frame.view0.pixel_size(flat).reshape(mu.shape[:-1])[..., None]  # scale floor: one view-0 pixel
 
         gaussians = Gaussians(
             mu=mu,
@@ -205,9 +204,9 @@ class RefineLayer(nn.Module):
     """q + what each Gaussian reads of view 0 (PixelLifter) -> a TransformerLayer
     whose self-attention knows where each Gaussian is (box coordinates, size against the box)."""
 
-    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int, d: int):
         super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
+        self.lifter = PixelLifter(z_dim, d, N_HEADS)
         self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
         self.layer = TransformerLayer(d, N_HEADS)
 
@@ -251,9 +250,9 @@ class GridLayer(nn.Module):
     """q + what each cell reads of view 0 (PixelLifter) -> cross-attention to the slot's
     refine Gaussians (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of cells."""
 
-    def __init__(self, z_dim: int, d: int, image_size: tuple[int, int]):
+    def __init__(self, z_dim: int, d: int):
         super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS, image_size)
+        self.lifter = PixelLifter(z_dim, d, N_HEADS)
         self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
         self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
         self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
@@ -301,23 +300,17 @@ class GridHead(RefineHead):
 class ObjectDecoder(nn.Module):
     """Object slots -> Gaussians, scene frame."""
 
-    def __init__(
-        self,
-        z_dim: int,
-        gaussians_per_slot: int,
-        hidden_dim: int,
-        image_size: tuple[int, int],
-    ):
+    def __init__(self, z_dim: int, gaussians_per_slot: int, hidden_dim: int):
         super().__init__()
         d = hidden_dim
         self.queries = nn.Parameter(torch.randn(gaussians_per_slot, d) * QUERY_STD)
-        self.region = RegionHead(z_dim, image_size)
+        self.region = RegionHead(z_dim)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
-        self.refine_layer, self.refine_head = RefineLayer(z_dim, d, image_size), RefineHead(d)
+        self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
         self.grid_slot = nn.Linear(z_dim, d)
-        self.grid_layer = GridLayer(z_dim, d, image_size)
+        self.grid_layer = GridLayer(z_dim, d)
         self.grid_head = GridHead(d)
 
     def forward(
