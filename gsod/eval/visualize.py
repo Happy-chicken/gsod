@@ -1,15 +1,11 @@
-"""Image panels of one scene: captioned tiles, saved as PNGs (report.py sends them to W&B)."""
+"""Image panels of one scene: captioned tiles (numpy), nothing written or sent (report.py does that)."""
 
 from __future__ import annotations
-
-import re
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from gsod.eval.metrics import upsample_labels
-from gsod.utils.io import save_png
 
 # Mask colours: background dark grey, label k PALETTE[(k-1) % 8].
 MASK_BG = np.array([55, 55, 55], dtype=np.uint8)
@@ -28,6 +24,7 @@ PALETTE = np.array(
 )
 
 Tiles = list[tuple[np.ndarray, str]]
+Panels = dict[str, Tiles]  # "view<v>/<panel>" -> captioned tiles
 
 
 def colorize(labels: np.ndarray, background=MASK_BG) -> np.ndarray:
@@ -68,7 +65,7 @@ def _slot_caption(row: dict) -> str:
     return f"s{row['slot']} {row['role']}{target}"
 
 
-def panels(rec: dict, rows: list[dict]) -> dict[str, Tiles]:
+def panels(rec: dict, rows: list[dict]) -> Panels:
     """One scene -> {"view<v>/<panel>": captioned tiles}: images and slots of view 0 and 1, view 0's attention."""
     shown = [row["slot"] for row in rows if row["role"] != "empty"]  # boxes of the slots that draw something
     out = {}
@@ -87,16 +84,3 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, Tiles]:
     attn = np.stack([upsample_labels(a, rec["mask_idx"].shape[1:]) for a in rec["attn"]])
     out["view0/attention"] = [(colorize(attn.argmax(0)), "attention mask")]
     return out
-
-
-def scene_panels(rec: dict, rows: list[dict], prefix: str = "") -> dict[str, Tiles]:
-    """panels, keyed "<prefix>scene####_view<v>/<panel>"."""
-    return {f"{prefix}scene{rec['scene']:04d}_{key}": tiles for key, tiles in panels(rec, rows).items()}
-
-
-def save_panels(tiles_by_key: dict[str, Tiles], scene_dir: str | Path) -> None:
-    """panels -> <scene_dir>/<view>_<panel>_<i>_<caption>.png."""
-    for key, tiles in tiles_by_key.items():
-        for i, (image, caption) in enumerate(tiles):
-            slug = re.sub(r"[^A-Za-z0-9.#]+", "_", caption).strip("_")
-            save_png(Path(scene_dir) / f"{key.replace('/', '_')}_{i:02d}_{slug}.png", image)

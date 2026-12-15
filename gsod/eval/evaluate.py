@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
-from gsod.eval.visualize import Tiles, scene_panels
+from gsod.eval.visualize import Panels, panels
 from gsod.model.gsod import GSODModel, ModelOutput
 from gsod.model.losses import ssim
 from gsod.model.renderer import decompose
@@ -66,12 +66,12 @@ class Evaluation:
     metrics: dict[str, float] = field(default_factory=dict)
     per_scene: list[dict] = field(default_factory=list)
     slots: list[dict] = field(default_factory=list)
-    images: dict[str, Tiles] = field(default_factory=dict)
+    panels: dict[int, Panels] = field(default_factory=dict)  # scene -> its panels
 
 
 @torch.no_grad()
 def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0) -> Evaluation:
-    """Every scene once; images of the first n_images."""
+    """Every scene once; the panels of the first n_images."""
     was_training = model.training
     model.eval()
     out = Evaluation()
@@ -81,7 +81,7 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_images: int = 0)
         out.slots.extend(rows)
         out.per_scene.append({"index": i, "scene": rec["scene"], **scene_metrics(rec, rows)})
         if i < n_images:
-            out.images.update(scene_panels(rec, rows))
+            out.panels[rec["scene"]] = panels(rec, rows)
     out.metrics = {key: _nanmean([s[key] for s in out.per_scene]) for key in METRIC_KEYS}
     model.train(was_training)
     return out

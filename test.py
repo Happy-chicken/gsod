@@ -27,8 +27,14 @@ from gsod.eval.evaluate import (
     evaluate,
     slot_table,
 )
-from gsod.eval.report import WANDB_PROJECT, grouped_metrics, wandb_media
-from gsod.eval.visualize import panels, save_panels, scene_panels
+from gsod.eval.report import (
+    WANDB_PROJECT,
+    grouped_metrics,
+    save_panels,
+    wandb_media,
+    wandb_panels,
+)
+from gsod.eval.visualize import panels
 from gsod.model import load_model
 
 IMAGE_SCENES = 16
@@ -76,7 +82,7 @@ def main() -> None:
     worst = {}
     for row in scenes[:WORST_SCENES]:
         rec = collect(model, dataset[row["index"]], device)
-        worst.update(scene_panels(rec, slot_table(rec), prefix="worst_"))
+        worst[rec["scene"]] = panels(rec, slot_table(rec))
 
     run = wandb.init(
         project=WANDB_PROJECT,
@@ -86,7 +92,7 @@ def main() -> None:
         config={"checkpoint": str(checkpoint), "suffix": args.suffix, "split": args.split},
     )
     run.summary.update(summary)
-    run.log(wandb_media(result, worst))
+    run.log(wandb_media(result) | wandb_panels(worst, prefix="worst_"))
     run.finish()
 
     out = Path(args.out or f"{checkpoint}/renders/{args.split}_{args.suffix}")
