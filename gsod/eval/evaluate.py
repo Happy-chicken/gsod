@@ -120,7 +120,7 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "target": _numpy(images),
         "rgb": _numpy(rgb),
         "fg_rgb": _numpy(render.fg_rgb[0].clamp(0, 1)),
-        "rgb_pre": _numpy(result.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
+        "rgb_pre": _numpy(result.render.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
         "bg_rgb": _numpy(render.bg_rgb[0].clamp(0, 1)),
         "slot_rgb": _numpy(render.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
         "alpha": _numpy(render.slot_alpha[0]),  # (V, K, H, W), 0 = uncovered

@@ -78,8 +78,9 @@ class GSODLoss(nn.Module):
         mse, dssim = photometric(outputs.render.rgb, images)
         terms = {"recon": mse, "ssim": dssim}
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        covered = images[:, : outputs.rgb_aux.shape[2]]  # the views the earlier stages cover (first V')
-        for name, render in zip(("aux_sketch", "aux_refine"), outputs.rgb_aux.unbind(1)):
+        rgb_aux = outputs.render.rgb_aux
+        covered = images[:, : rgb_aux.shape[2]]  # the views the earlier stages cover (first V')
+        for name, render in zip(("aux_sketch", "aux_refine"), rgb_aux.unbind(1)):
             mse, dssim = photometric(render, covered)
             terms[name] = cfg.recon * mse + cfg.ssim * dssim
             weights[name] = 1.0

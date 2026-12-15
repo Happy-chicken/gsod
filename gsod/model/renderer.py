@@ -1,5 +1,5 @@
-"""Renderer: world object and floor Gaussians -> every view's image, all blended together; per-slot masks and
-colours from the same blending. No parameters: plain functions."""
+"""Renderer, every render of a step: the final Gaussians with the floor into every view, all blended together, with
+per-slot masks and colours from the same blending; the earlier stages for the aux losses. No parameters."""
 
 from __future__ import annotations
 
@@ -11,13 +11,17 @@ import torch.nn.functional as F
 from gsod.structures import Cameras, Gaussians
 from gsod.utils.splatter import splat, splat_features
 
+# Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
+# (a random novel view: training shuffles the others). Every view in eval.
+AUX_VIEWS = 2
+
 
 @dataclass
 class Render:
     """Every view: rgb (B, V, 3, H, W); foreground fg_rgb (B, V, 3, H, W); each object slot's slot_rgb
     (B, V, K-1, 3, H, W); the floor alone bg_rgb (B, V, 3, H, W); per-slot weights slot_alpha (B, V, K, H, W),
-    0 = background; their argmax mask_idx (B, V, H, W); in training, each pixel's object weight object_alpha
-    (B, V, H, W), with gradient."""
+    0 = background; their argmax mask_idx (B, V, H, W); each earlier stage's rgb_aux (B, stages, V', 3, H, W);
+    in training, each pixel's object weight object_alpha (B, V, H, W), with gradient."""
 
     rgb: torch.Tensor
     fg_rgb: torch.Tensor
@@ -25,6 +29,7 @@ class Render:
     bg_rgb: torch.Tensor
     slot_alpha: torch.Tensor
     mask_idx: torch.Tensor
+    rgb_aux: torch.Tensor
     object_alpha: torch.Tensor | None = None
 
 
@@ -33,9 +38,10 @@ def merge(objects: Gaussians, floor: Gaussians) -> Gaussians:
     return Gaussians.cat([objects.map(lambda v: v.flatten(1, 2)), floor], 1)
 
 
-def render(objects: Gaussians, floor: Gaussians, cams: Cameras, training: bool) -> Render:
-    """World object and floor Gaussians, cameras (B, V views) -> every view's Render;
-    training: also each pixel's object weight, with gradient."""
+def render(stages: list[Gaussians], floor: Gaussians, cams: Cameras, training: bool) -> Render:
+    """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last, world floor (B, M, ...), cameras
+    (B, V views) -> the Render; training: the earlier stages in AUX_VIEWS views only, and the object weight."""
+    *earlier, objects = stages
     b, n_obj, n_gauss = objects.mu.shape[:3]
     device = objects.mu.device
     # Each Gaussian's slot (N,), objects first as merge puts them; 0 = floor.
@@ -52,6 +58,7 @@ def render(objects: Gaussians, floor: Gaussians, cams: Cameras, training: bool) 
         is_object = (ids > 0).to(every.mu.dtype)[:, None].expand(b, -1, -1)  # (B, N, 1)
         object_alpha = splat_features(every, cams, features=is_object).features[:, :, 0]
     weights, slot_rgb = _decompose(every, ids, n_obj, out.alpha, cams)
+    aux_cams = cams.first(AUX_VIEWS) if training else cams
 
     return Render(
         rgb=out.rgb,
@@ -60,6 +67,7 @@ def render(objects: Gaussians, floor: Gaussians, cams: Cameras, training: bool) 
         bg_rgb=splat(floor.detach(), cams).rgb,
         slot_alpha=weights,
         mask_idx=weights.argmax(dim=2),
+        rgb_aux=torch.stack([splat(merge(g, floor), aux_cams).rgb for g in earlier], 1),
         object_alpha=object_alpha,
     )
 

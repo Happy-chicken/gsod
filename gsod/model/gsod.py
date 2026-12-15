@@ -25,21 +25,16 @@ from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, ResUNetEncoder
-from gsod.model.renderer import Render, merge, render
+from gsod.model.renderer import Render, render
 from gsod.model.slot_attention import SlotAttention
 from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame, View0
-from gsod.utils.splatter import splat
-
-# Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
-# (a random novel view: training shuffles the others). Every view in eval.
-AUX_VIEWS = 2
 
 
 @dataclass
 class ModelOutput:
     """The final world Gaussians: objects (B, K-1, G, ...), floor (B, M, ...), and their render; view 0 as the
     decoders read it (slot attention, frame); the object slots' boxes in that frame; the refine's and grid's
-    opacities (B, K-1, G), for the opacity loss; each earlier stage's render rgb_aux (B, stages, V', 3, H, W)."""
+    opacities (B, K-1, G), for the opacity loss."""
 
     objects: Gaussians
     floor: Gaussians
@@ -47,7 +42,6 @@ class ModelOutput:
     view: View0
     box: ObjectBox
     opacity: torch.Tensor
-    rgb_aux: torch.Tensor
 
 
 class GSODModel(nn.Module):
@@ -99,18 +93,14 @@ class GSODModel(nn.Module):
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         view = View0(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn, frame)
         floor = self.bg_decoder(bg_slot, view).aligned_to_world(frame)  # world-aligned: placed, not turned
-        stages, box = self.obj_decoder(slots, view)  # scene frame
-        *earlier, objects = stages  # the sketch, the refine; the grid
-
+        stages, box = self.obj_decoder(slots, view)  # scene frame: the sketch, the refine, the grid
+        stages = [g.to_world(frame) for g in stages]
         cams = Cameras(cam2world, intrinsics, self.image_size, self.near)
-        aux_cams = cams.first(AUX_VIEWS) if self.training else cams
-        objects = objects.to_world(frame)
         return ModelOutput(
-            objects=objects,
+            objects=stages[-1],
             floor=floor,
-            render=render(objects, floor, cams, self.training),
+            render=render(stages, floor, cams, self.training),
             view=view,
             box=box,
             opacity=torch.cat([g.opacity for g in stages[1:]], -1),  # all but the sketch's
-            rgb_aux=torch.stack([splat(merge(g.to_world(frame), floor), aux_cams).rgb for g in earlier], 1),
         )
