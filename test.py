@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 from pathlib import Path
 
 import torch
@@ -32,13 +31,11 @@ from gsod.eval.report import (
     grouped_metrics,
     save_panels,
     wandb_media,
-    wandb_panels,
 )
 from gsod.eval.visualize import panels
 from gsod.model import load_model
 
 IMAGE_SCENES = 16
-WORST_SCENES = 8
 
 
 def parse_args() -> argparse.Namespace:
@@ -77,13 +74,6 @@ def main() -> None:
     print(f"  novel views   PSNR {m['psnr']:.2f}   SSIM {m['ssim']:.4f}   LPIPS {m['lpips']:.4f}")
     print("  diag  " + "   ".join(f"{k} {m[k]:.3f}" for k in DIAGNOSTIC_KEYS))
 
-    # Worst NV-ARI first (scenes without GT last).
-    scenes = sorted(result.per_scene, key=lambda r: (math.isnan(r["nv_ari"]), r["nv_ari"]))
-    worst = {}
-    for row in scenes[:WORST_SCENES]:
-        rec = collect(model, dataset[row["index"]], device)
-        worst[rec["scene"]] = panels(rec, slot_table(rec))
-
     run = wandb.init(
         project=WANDB_PROJECT,
         name=f"{Path(checkpoint).name}_{args.split}_{args.suffix}",
@@ -92,15 +82,15 @@ def main() -> None:
         config={"checkpoint": str(checkpoint), "suffix": args.suffix, "split": args.split},
     )
     run.summary.update(summary)
-    run.log(wandb_media(result) | wandb_panels(worst, prefix="worst_"))
+    run.log(wandb_media(result))
     run.finish()
 
     out = Path(args.out or f"{checkpoint}/renders/{args.split}_{args.suffix}")
     out.mkdir(parents=True, exist_ok=True)
     (out / "metrics.json").write_text(json.dumps(summary, indent=2))
-    _write_csv(out / "scenes.csv", scenes)
+    _write_csv(out / "scenes.csv", result.per_scene)
     _write_csv(out / "slots.csv", result.slots, columns=list(SLOT_COLUMNS))
-    print(f"wrote {out}/metrics.json, scenes.csv (worst first) and slots.csv")
+    print(f"wrote {out}/metrics.json, scenes.csv and slots.csv")
     if not args.no_render:
         for i in range(len(dataset)):
             rec = collect(model, dataset[i], device)

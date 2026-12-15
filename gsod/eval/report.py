@@ -23,12 +23,12 @@ def grouped_metrics(metrics: dict[str, float], groups: tuple[str, ...] = tuple(M
     return {f"{group}/{key}": metrics[key] for group in groups for key in METRIC_GROUPS[group]}
 
 
-def wandb_panels(by_scene: dict[int, Panels], prefix: str = "") -> dict:
-    """Each scene's panels -> W&B Images keyed "<prefix>scene####_view<v>/<panel>"."""
+def _wandb_panels(by_scene: dict[int, Panels]) -> dict:
+    """Each scene's panels -> W&B Images keyed "scene####_view<v>/<panel>"."""
     import wandb
 
     return {
-        f"{prefix}scene{scene:04d}_{key}": [wandb.Image(image, caption=caption) for image, caption in tiles]
+        f"scene{scene:04d}_{key}": [wandb.Image(image, caption=caption) for image, caption in tiles]
         for scene, panels in by_scene.items()
         for key, tiles in panels.items()
     }
@@ -41,7 +41,7 @@ def wandb_media(result: Evaluation) -> dict:
     rows = result.slots
     columns = list(rows[0]) if rows else []
     table = wandb.Table(columns=columns, data=[[row[c] for c in columns] for row in rows])
-    return {"slots/table": table, **wandb_panels(result.panels)}
+    return {"slots/table": table, **_wandb_panels(result.panels)}
 
 
 def save_panels(panels: Panels, scene_dir: str | Path) -> None:
