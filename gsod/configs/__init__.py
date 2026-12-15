@@ -13,6 +13,7 @@ from gsod.configs.datasets import (
     run_config,
     split_root,
 )
+from gsod.configs.runs import latest_run_dir
 
 __all__ = [
     "BaseConfig",
@@ -27,4 +28,5 @@ __all__ = [
     "config_for",
     "run_config",
     "split_root",
+    "latest_run_dir",
 ]

@@ -8,9 +8,12 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
+from gsod.structures.cameras import Cameras
 from gsod.utils.geometry import camera_directions, project, yaw_matrix
 
 _BORDER_SAMPLES = 64  # image-border points cast onto the floor for R
+FLOOR_HALF = 3.0  # the floor the background covers: [-FLOOR_HALF, FLOOR_HALF]^2, past view 0's camera
+FLOOR_THICKNESS = 0.005  # the background Gaussians' thickness; boxes start on top of it
 
 
 class SceneFrame(NamedTuple):
@@ -25,14 +28,15 @@ class SceneFrame(NamedTuple):
     intrinsics: torch.Tensor
 
     @classmethod
-    def from_view0(cls, cam2world: torch.Tensor, intrinsics: torch.Tensor, image_size: tuple[int, int]) -> SceneFrame:
-        """View 0's cam2world (..., 4, 4) and K (..., 3, 3) -> its SceneFrame."""
+    def from_view0(cls, cams: Cameras) -> SceneFrame:
+        """Cameras (..., V views) -> view 0's SceneFrame."""
+        cam2world, intrinsics = cams.cam2world[..., 0, :, :], cams.intrinsics[..., 0, :, :]
         rot, o = cam2world[..., :3, :3], cam2world[..., :3, 3]
         forward = rot[..., 2]
         yaw = torch.atan2(forward[..., 1], forward[..., 0])
         centre = o - (o[..., 2:] / forward[..., 2:]) * forward
         # R: nearest image-border point cast onto the floor.
-        h, w = image_size
+        h, w = cams.image_size
         s = torch.linspace(0.0, 1.0, _BORDER_SAMPLES, device=o.device, dtype=o.dtype)
         zero, one = torch.zeros_like(s), torch.ones_like(s)
         u = torch.cat([s, s, zero, one]) * (w - 1)
@@ -74,7 +78,7 @@ class SceneFrame(NamedTuple):
         return self.aligned_to_world(flat.view(points.shape))
 
     def aligned_to_world(self, points: torch.Tensor) -> torch.Tensor:
-        """World-aligned scene-frame points (B, ..., 3; the floor's) -> world: scaled and moved, not turned."""
+        """World-aligned scene-frame points (B, ..., 3; the background's) -> world: scaled and moved, not turned."""
         flat = points.flatten(1, -2)  # (B, M, 3)
         flat = flat * self.scale.to(points.dtype)[..., None, None] + self.centre.to(points.dtype)[..., None, :]
         return flat.view(points.shape)

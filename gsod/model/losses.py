@@ -75,10 +75,10 @@ class GSODLoss(nn.Module):
         """images (B, V, 3, H, W), progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
-        mse, dssim = photometric(outputs.render.rgb, images)
+        mse, dssim = photometric(outputs.rendered.rgb, images)
         terms = {"recon": mse, "ssim": dssim}
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        rgb_aux = outputs.render.rgb_aux
+        rgb_aux = outputs.rendered.rgb_aux
         covered = images[:, : rgb_aux.shape[2]]  # the views the earlier stages cover (first V')
         for name, render in zip(("aux_sketch", "aux_refine"), rgb_aux.unbind(1)):
             mse, dssim = photometric(render, covered)
@@ -92,7 +92,7 @@ class GSODLoss(nn.Module):
                 terms["opacity"] = opacity_l1(outputs.opacity, outputs.box.per_scene(outputs.box.presence))
                 weights["opacity"] = cfg.opacity
             if cfg.entropy > 0:  # each pixel all object or all background: thin parts solid for the masks
-                terms["entropy"] = pixel_entropy(outputs.render.object_alpha)
+                terms["entropy"] = pixel_entropy(outputs.rendered.object_alpha)
                 weights["entropy"] = cfg.entropy
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}

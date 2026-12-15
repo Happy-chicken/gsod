@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from gsod.utils.io import default_out_dir
+from gsod.configs.runs import default_out_dir
 
 
 @dataclass

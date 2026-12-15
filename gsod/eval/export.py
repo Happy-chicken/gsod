@@ -62,7 +62,8 @@ def main() -> None:
     for i in range(min(args.scenes, len(dataset))):
         item = dataset[i]
         result = forward_item(model, item, device)
-        export_gaussians(out / f"sc{item['scene']:04d}", result.objects, result.floor, min_opacity=args.min_opacity)
+        scene_dir = out / f"sc{item['scene']:04d}"
+        export_gaussians(scene_dir, result.objects, result.background, min_opacity=args.min_opacity)
     print(f"wrote {out}/sc####/{{scene,background,slot*}}.ply")
 
 

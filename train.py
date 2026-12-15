@@ -23,7 +23,7 @@ import torch._inductor.config
 from lightning.pytorch.loggers import WandbLogger
 from torch.utils.data import DataLoader
 
-from gsod.configs import DATASETS, BaseConfig, config_for
+from gsod.configs import DATASETS, BaseConfig, config_for, latest_run_dir
 from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
@@ -35,7 +35,7 @@ from gsod.eval.visualize import WANDB_PROJECT, wandb_images, wandb_slot_table
 from gsod.model import build_model
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import GSODLoss
-from gsod.utils.io import latest_run_dir, load_networks, save_networks
+from gsod.utils.io import load_networks, save_networks
 from gsod.utils.schedule import cosine
 
 IMAGE_SCENES = 4

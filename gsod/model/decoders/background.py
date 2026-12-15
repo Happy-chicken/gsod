@@ -16,12 +16,11 @@ from torch import nn
 
 from gsod.model.layers import logit, positional_encoding, shift_colour
 from gsod.structures import Gaussians, View0
-from gsod.structures.boxes import FLOOR_THICKNESS
+from gsod.structures.frame import FLOOR_HALF, FLOOR_THICKNESS
 from gsod.structures.gaussians import IDENTITY_QUAT
 
 ANCHOR_SIDE = 10
 GAUSSIANS_PER_ANCHOR = 64
-FLOOR_HALF = 3.0  # past view 0's camera
 _SPACING = 2.0 * FLOOR_HALF / ANCHOR_SIDE
 _PE_BANDS = 8
 FLOOR_OPACITY_INIT = 0.95
@@ -47,7 +46,7 @@ def _cell_pattern() -> torch.Tensor:
 
 
 class BackgroundDecoder(nn.Module):
-    """Background slots -> flat floor Gaussians, one set per scene."""
+    """Background slots -> flat Gaussians on the floor, one set per scene."""
 
     def __init__(self, z_dim: int, hidden_dim: int):
         super().__init__()

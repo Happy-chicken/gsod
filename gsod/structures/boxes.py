@@ -6,9 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from gsod.structures.frame import SceneFrame
-
-FLOOR_THICKNESS = 0.005  # the floor Gaussians' thickness; boxes start on top of it
+from gsod.structures.frame import FLOOR_THICKNESS, SceneFrame
 
 
 @dataclass
@@ -38,7 +36,7 @@ class ObjectBox:
         return torch.stack([x, y, z], -1)
 
     def point_at(self, t: torch.Tensor) -> torch.Tensor:
-        """Box coordinates (B*K, N, 3) in [-1, 1]^3 -> points (B*K, N, 3); heights kept above the floor's Gaussians."""
+        """Box coordinates (B*K, N, 3) in [-1, 1]^3 -> points (B*K, N, 3); heights kept above the background."""
         xy = self.anchor[:, None] + self.extent[:, None, :2] * t[..., :2]
         hi = (2.0 * self.extent[:, 2])[:, None, None]
         return torch.cat([xy, FLOOR_THICKNESS + (hi - FLOOR_THICKNESS) * 0.5 * (t[..., 2:] + 1.0)], -1)

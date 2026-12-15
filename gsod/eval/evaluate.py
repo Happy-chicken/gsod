@@ -102,8 +102,8 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     """One forward pass, as numpy."""
     images = item["images"].to(device)
     result = forward_item(model, item, device)
-    render, box, frame = result.render, result.box, result.view.frame
-    rgb = render.rgb[0].clamp(0, 1)
+    rendered, box, frame = result.rendered, result.box, result.view.frame
+    rgb = rendered.rgb[0].clamp(0, 1)
     n_views = images.shape[0]
     novel_ssim = [float(ssim(rgb[v : v + 1], images[v : v + 1])) for v in range(1, n_views)]
     novel_lpips = NAN
@@ -119,12 +119,12 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "scene": int(item["scene"]),
         "target": _numpy(images),
         "rgb": _numpy(rgb),
-        "fg_rgb": _numpy(render.fg_rgb[0].clamp(0, 1)),
-        "rgb_pre": _numpy(result.render.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
-        "bg_rgb": _numpy(render.bg_rgb[0].clamp(0, 1)),
-        "slot_rgb": _numpy(render.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
-        "alpha": _numpy(render.slot_alpha[0]),  # (V, K, H, W), 0 = uncovered
-        "mask_idx": render.mask_idx[0].cpu().numpy(),  # (V, H, W)
+        "fg_rgb": _numpy(rendered.fg_rgb[0].clamp(0, 1)),
+        "rgb_pre": _numpy(rendered.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
+        "bg_rgb": _numpy(rendered.bg_rgb[0].clamp(0, 1)),
+        "slot_rgb": _numpy(rendered.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
+        "alpha": _numpy(rendered.slot_alpha[0]),  # (V, K, H, W), 0 = uncovered
+        "mask_idx": rendered.mask_idx[0].cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
         "extent": _numpy(box.per_scene(box.extent)[0]),  # (K-1, 3)

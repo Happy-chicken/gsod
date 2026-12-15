@@ -54,7 +54,7 @@ class Gaussians:
         return out.map(lambda v: v.unflatten(1, lead))
 
     def aligned_to_world(self, frame: SceneFrame) -> Gaussians:
-        """World-aligned scene-frame Gaussians (B, M, ...; the floor's) -> world: moved and scaled, not turned."""
+        """World-aligned scene-frame Gaussians (B, M, ...; the background's) -> world: moved and scaled, not turned."""
         scale = self.scale * frame.scale.to(self.scale.dtype)[..., None, None]
         return replace(self, mu=frame.aligned_to_world(self.mu), scale=scale)
 

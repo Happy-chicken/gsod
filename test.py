@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 import wandb
 
-from gsod.configs import DATASETS, config_for, run_config, split_root
+from gsod.configs import DATASETS, config_for, latest_run_dir, run_config, split_root
 from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
@@ -38,7 +38,6 @@ from gsod.eval.visualize import (
     wandb_slot_table,
 )
 from gsod.model import load_model
-from gsod.utils.io import latest_run_dir
 
 IMAGE_SCENES = 16
 WORST_SCENES = 8

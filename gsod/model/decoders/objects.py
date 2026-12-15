@@ -38,7 +38,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.background import FLOOR_HALF
 from gsod.model.decoders.lifter import PixelLifter
 from gsod.model.layers import (
     FFN_RATIO,
@@ -50,6 +49,7 @@ from gsod.model.layers import (
     zero_,
 )
 from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
+from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
 
 # Attention area (fraction of tokens) at which a slot is fully present.
