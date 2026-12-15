@@ -27,7 +27,7 @@ from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder, ResUNetEncoder
 from gsod.model.renderer import Render, merge, render
 from gsod.model.slot_attention import SlotAttention
-from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
+from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame, View0
 from gsod.utils.splatter import splat
 
 # Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
@@ -102,9 +102,8 @@ class GSODModel(nn.Module):
         stages, box = self.obj_decoder(slots, view)  # scene frame
         *earlier, objects = stages  # the sketch, the refine; the grid
 
-        cams = dict(cam2world=cam2world, image_size=self.image_size, intrinsics=intrinsics, near=self.near)
-        aux = slice(AUX_VIEWS) if self.training else slice(None)
-        aux_cams = {**cams, "cam2world": cam2world[:, aux], "intrinsics": intrinsics[:, aux]}
+        cams = Cameras(cam2world, intrinsics, self.image_size, self.near)
+        aux_cams = cams.first(AUX_VIEWS) if self.training else cams
         objects = objects.to_world(frame)
         return ModelOutput(
             objects=objects,
@@ -113,5 +112,5 @@ class GSODModel(nn.Module):
             view=view,
             box=box,
             opacity=torch.cat([g.opacity for g in stages[1:]], -1),  # all but the sketch's
-            rgb_aux=torch.stack([splat(merge(g.to_world(frame), floor), **aux_cams).rgb for g in earlier], 1),
+            rgb_aux=torch.stack([splat(merge(g.to_world(frame), floor), aux_cams).rgb for g in earlier], 1),
         )
