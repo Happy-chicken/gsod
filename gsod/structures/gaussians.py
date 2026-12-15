@@ -41,16 +41,16 @@ class Gaussians:
         return cls(**{name: torch.cat([getattr(p, name) for p in parts], dim) for name in names})
 
     def to_world(self, frame: SceneFrame) -> Gaussians:
-        """Scene frame (B, ..., per-Gaussian dims) -> world: centres, orientations and SH rotated by the frame's yaw,
-        then placed."""
+        """Scene frame (B, ..., per-Gaussian dims) -> world: rotated, then placed."""
         lead = self.mu.shape[1:-1]  # e.g. (M,) or (slots, G)
-        out = self.map(lambda v: v.flatten(1, len(lead)))  # (B, M, ...)
-        quat = yaw_quat(frame.yaw).to(out.quat.dtype)[..., None, :].expand_as(out.quat)
-        out.quat = quat_mul(quat, out.quat)
-        if out.sh1 is not None:
-            out.sh1 = rotate_sh1(out.sh1, yaw_matrix(frame.yaw))
-        out.mu = frame.rotate(out.mu)
-        return out.place(frame).map(lambda v: v.unflatten(1, lead))
+        flat = self.map(lambda v: v.flatten(1, len(lead)))  # (B, M, ...)
+        return flat.rotate(frame).place(frame).map(lambda v: v.unflatten(1, lead))
+
+    def rotate(self, frame: SceneFrame) -> Gaussians:
+        """Gaussians (B, M, ...) -> centres, orientations and SH rotated by the frame's yaw."""
+        yaw = yaw_quat(frame.yaw).to(self.quat.dtype)[..., None, :].expand_as(self.quat)
+        sh1 = None if self.sh1 is None else rotate_sh1(self.sh1, yaw_matrix(frame.yaw))
+        return replace(self, mu=frame.rotate(self.mu), quat=quat_mul(yaw, self.quat), sh1=sh1)
 
     def place(self, frame: SceneFrame) -> Gaussians:
         """Gaussians (B, M, ...) -> scaled by the frame's R, moved to its centre: to_world without the rotation."""
