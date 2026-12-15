@@ -4,12 +4,12 @@ This is an unsupervised object-centric learning task: slot attention on view 0 d
 background slot and object slots, each decoded into 3D Gaussians and splatted into every view; trained on
 multi-view reconstruction alone (no masks).
 
-Layout: `gsod/structures/` holds only what crosses package boundaries (Gaussians, Cameras, SceneFrame, ObjectBox,
-View0) with the algorithms on them (frames, box coordinates, to world); a module's own outputs live with it
-(ModelOutput in `model/gsod.py`, Rendered in `model/renderer.py`); `gsod/model/` holds the model's algorithms (the
-renderer, with no parameters, as plain functions); `gsod/utils/` only generic tools (camera / rotation math, gsplat
-wrapper, IO, schedules). View 0 reaches the decoders as one View0, the cameras the splatter as one Cameras, each
-built once by the model.
+Layout: `gsod/structures/` holds only what crosses package boundaries (Gaussians, Cameras, SceneFrame, ObjectBox)
+with the algorithms on them (frames, box coordinates, to world); a module's own outputs live with it (ModelOutput
+in `model/gsod.py`, Rendered in `model/renderer.py`), a module's input with its reader (View0 in `model/decoders/`);
+`gsod/model/` holds the model's algorithms (the renderer, with no parameters, as plain functions); `gsod/utils/` only
+generic tools (camera / rotation math, gsplat wrapper, IO, schedules). View 0 reaches the decoders as one View0, the
+cameras the splatter as one Cameras, each built once by the model.
 
 ## Rules
 

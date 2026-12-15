@@ -11,8 +11,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from gsod.model.decoders.view import View0
 from gsod.model.layers import zero_
-from gsod.structures import Gaussians, View0
+from gsod.structures import Gaussians
 from gsod.utils.geometry import quat_rotate, sphere_directions
 
 N_POINTS = 4  # learned points per head, besides the centre

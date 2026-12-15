@@ -39,6 +39,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders.lifter import PixelLifter
+from gsod.model.decoders.view import View0
 from gsod.model.layers import (
     FFN_RATIO,
     TransformerLayer,
@@ -48,7 +49,7 @@ from gsod.model.layers import (
     shift_colour,
     zero_,
 )
-from gsod.structures import Gaussians, ObjectBox, SceneFrame, View0
+from gsod.structures import Gaussians, ObjectBox, SceneFrame
 from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
 

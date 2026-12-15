@@ -23,11 +23,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
+from gsod.model.decoders import BackgroundDecoder, ObjectDecoder, View0
 from gsod.model.encoders import DinoEncoder, ResUNetEncoder
 from gsod.model.renderer import Rendered, render
 from gsod.model.slot_attention import SlotAttention
-from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame, View0
+from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 
 
 @dataclass

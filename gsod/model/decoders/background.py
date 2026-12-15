@@ -14,8 +14,9 @@ import math
 import torch
 from torch import nn
 
+from gsod.model.decoders.view import View0
 from gsod.model.layers import logit, positional_encoding, shift_colour
-from gsod.structures import Gaussians, View0
+from gsod.structures import Gaussians
 from gsod.structures.frame import FLOOR_HALF, FLOOR_THICKNESS
 from gsod.structures.gaussians import IDENTITY_QUAT
 

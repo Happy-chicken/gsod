@@ -1,4 +1,4 @@
-"""View 0 as the decoders read it: built once by the model, handed to both decoders."""
+"""The decoders' input: view 0 as they read it, built once by the model and handed to both decoders."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import torch
 
-from gsod.structures.frame import SceneFrame
+from gsod.structures import SceneFrame
 
 
 class View0(NamedTuple):
