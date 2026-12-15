@@ -114,7 +114,6 @@ class RegionHead(nn.Module):
         across = torch.stack([-along[:, 1], along[:, 0]], -1)
         shift = BOX_INIT * raw[:, :2]
         return ObjectBox(
-            anchor_init=anchor_init,
             anchor=anchor_init[:, :2] + shift[:, :1] * along + shift[:, 1:] * across,
             extent=BOX_INIT * torch.exp(raw[:, 2:]),
             colour=colour.flatten(0, 1),

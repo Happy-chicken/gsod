@@ -44,12 +44,6 @@ def _rgb(chw: np.ndarray) -> np.ndarray:
     return (np.clip(chw.transpose(1, 2, 0), 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
-def _gray(hw: np.ndarray) -> np.ndarray:
-    """(H, W) in [0, 1] -> (H, W, 3) uint8."""
-    g = (np.clip(hw, 0, 1) * 255 + 0.5).astype(np.uint8)
-    return np.repeat(g[..., None], 3, axis=-1)
-
-
 # Box corners: 0-3 bottom, 4-7 top.
 BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
 
@@ -57,15 +51,14 @@ BOX_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0,
 def draw_boxes(
     image: np.ndarray,
     box: np.ndarray,
-    anchor_init: np.ndarray,
     cam2world: np.ndarray,
     intrinsics: np.ndarray,
     slots: list[int],
 ) -> np.ndarray:
-    """Image (H, W, 3), world box corners (K-1, 8, 3), anchor_init (K-1, 3), the view's cam2world
-    and K -> the image with slot k's box in its mask colour, anchor_init (ring), anchor (dot)."""
+    """Image (H, W, 3), world box corners (K-1, 8, 3), the view's cam2world and K -> the image with slot k's box
+    and anchor (dot) in its mask colour."""
     anchor = box[:, :4].mean(1, keepdims=True)  # bottom centre
-    points = np.concatenate([box, anchor_init[:, None], anchor], 1)  # (K-1, 10, 3)
+    points = np.concatenate([box, anchor], 1)  # (K-1, 9, 3)
     # Project (pinhole, pixel centres at integers).
     world2cam = np.linalg.inv(cam2world)
     cam = points @ world2cam[:3, :3].T + world2cam[:3, 3]
@@ -80,15 +73,14 @@ def draw_boxes(
         colour = tuple(int(c) for c in PALETTE[(k - 1) % len(PALETTE)])
         for i, j in BOX_EDGES:
             draw.line([p[i], p[j]], fill=colour)
-        (x, y), (a, b) = p[8], p[9]
-        draw.ellipse([x - 3, y - 3, x + 3, y + 3], outline=colour)  # anchor_init
+        a, b = p[8]
         draw.ellipse([a - 2, b - 2, a + 2, b + 2], fill=colour, outline=(255, 255, 255))  # anchor
     return np.asarray(canvas)
 
 
 def _slot_caption(row: dict) -> str:
     target = f" #{row['gt_object']}" if row["gt_object"] >= 0 else ""
-    return f"s{row['slot']} {row['role']}{target} occ{row['occupancy']:.2f}"
+    return f"s{row['slot']} {row['role']}{target}"
 
 
 def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
@@ -97,15 +89,12 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
     gt = rec["gt"]
 
     def view(v: int) -> dict[str, Tiles]:
-        # Boxes of the slots that draw something; ring = anchor_init, dot = anchor.
+        # Boxes of the slots that draw something; dot = anchor.
         shown = [row["slot"] for row in rows if row["role"] != "empty"]
-        foreground = draw_boxes(
-            _rgb(rec["fg_rgb"][v]), rec["box"], rec["anchor_init"], rec["cam2world"][v], rec["intrinsics"][v], shown
-        )
+        foreground = draw_boxes(_rgb(rec["fg_rgb"][v]), rec["box"], rec["cam2world"][v], rec["intrinsics"][v], shown)
         images = [
             (_rgb(rec["target"][v]), "input"),
             (_rgb(rec["rgb"][v]), "render"),
-            (_rgb(rec["rgb_pre"][v]), "render before refine"),
             (foreground, "foreground"),
             (_rgb(rec["bg_rgb"][v]), "background"),
         ]
@@ -117,9 +106,7 @@ def panels(rec: dict, rows: list[dict]) -> dict[str, dict[str, Tiles]]:
 
     out = {"view0": view(0)}
     attn_up = np.stack([upsample_labels(a, size) for a in rec["attn"]])
-    out["view0"]["attention"] = [(colorize(attn_up.argmax(0)), "attention mask")] + [
-        (_gray(a), f"{'bg' if k == 0 else f's{k}'} {float(a.mean()):.0%}") for k, a in enumerate(attn_up)
-    ]
+    out["view0"]["attention"] = [(colorize(attn_up.argmax(0)), "attention mask")]
     if rec["rgb"].shape[0] > 1:
         out["view1"] = view(1)
     return out

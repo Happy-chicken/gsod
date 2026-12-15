@@ -89,7 +89,8 @@ class GSODLoss(nn.Module):
                 terms["box"] = outputs.box.extent.mean()
                 weights["box"] = cfg.box
             if cfg.opacity > 0:  # useful Gaussians opaque, useless ones (hidden, unseen) transparent
-                terms["opacity"] = opacity_l1(outputs.opacity, outputs.box.per_scene(outputs.box.presence))
+                opacity = torch.cat([g.opacity for g in outputs.stages[1:]], -1)  # all but the sketch's
+                terms["opacity"] = opacity_l1(opacity, outputs.box.per_scene(outputs.box.presence))
                 weights["opacity"] = cfg.opacity
             if cfg.entropy > 0:  # each pixel all object or all background: thin parts solid for the masks
                 terms["entropy"] = pixel_entropy(outputs.rendered.object_alpha)

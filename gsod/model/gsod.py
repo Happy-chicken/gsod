@@ -8,8 +8,8 @@ batch of scenes at once.
                               (slot alone), the refine (reading view 0), the grid
                               (a Gaussian per cell of a grid tiling the box)
     bg_decoder                background slot -> flat Gaussians on the floor
-    render (renderer.py)      all Gaussians blended together; masks from the
-                              same blending; the earlier stages rendered for the aux losses
+    render (renderer.py)      all Gaussians blended together; in training, the earlier
+                              stages rendered for the aux losses
 
 Decoders work in view 0's scene frame (structures/frame.py). Slot 0 is the
 background.
@@ -32,17 +32,20 @@ from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 
 @dataclass
 class ModelOutput:
-    """The final world Gaussians: objects (B, K-1, G, ...), background (B, M, ...), and their render; slot attention
-    attn (B, K, s*s); view 0's frame and the object slots' boxes in it; the refine's and grid's opacities
-    (B, K-1, G), for the opacity loss."""
+    """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last, world background (B, M, ...), and
+    their render; slot attention attn (B, K, s*s); view 0's frame and the object slots' boxes in it."""
 
-    objects: Gaussians
+    stages: list[Gaussians]
     background: Gaussians
     rendered: Rendered
     attn: torch.Tensor
     frame: SceneFrame
     box: ObjectBox
-    opacity: torch.Tensor
+
+    @property
+    def objects(self) -> Gaussians:
+        """The final object Gaussians (B, K-1, G, ...)."""
+        return self.stages[-1]
 
 
 class GSODModel(nn.Module):
@@ -81,6 +84,10 @@ class GSODModel(nn.Module):
             "PixelEncoder": self.pixel_encoder,
         }
 
+    def cameras(self, cam2world: torch.Tensor, intrinsics: torch.Tensor) -> Cameras:
+        """cam2world (B, V, 4, 4), K (B, V, 3, 3) -> the Cameras the model renders with."""
+        return Cameras(cam2world, intrinsics, self.image_size, self.near)
+
     def encode(self, images: torch.Tensor) -> torch.Tensor:
         """images (B, 3, H, W) -> DINO encoder tokens (B, s*s, C), s = input_size."""
         return self.encoder(images).flatten(2).transpose(1, 2)
@@ -89,7 +96,7 @@ class GSODModel(nn.Module):
         """images (B, V, 3, H, W) in [0, 1], cam2world (B, V, 4, 4), K (B, V, 3, 3) in pixels of
         the images -> the final Gaussians and their render, attention and boxes."""
         image = images[:, 0]
-        cams = Cameras(cam2world, intrinsics, self.image_size, self.near)
+        cams = self.cameras(cam2world, intrinsics)
         frame = SceneFrame.from_view0(cams)
         bg_slot, slots, attn = self.slot_attention(self.encode(image))
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
@@ -97,12 +104,5 @@ class GSODModel(nn.Module):
         background = self.bg_decoder(bg_slot, maps, frame).aligned_to_world(frame)  # placed, not turned
         stages, box = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
         stages = [g.to_world(frame) for g in stages]
-        return ModelOutput(
-            objects=stages[-1],
-            background=background,
-            rendered=render(stages, background, cams, self.training),
-            attn=attn,
-            frame=frame,
-            box=box,
-            opacity=torch.cat([g.opacity for g in stages[1:]], -1),  # all but the sketch's
-        )
+        rendered = render(stages, background, cams, self.training)
+        return ModelOutput(stages, background, rendered, attn, frame, box)

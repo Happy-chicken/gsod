@@ -11,10 +11,9 @@ from gsod.structures.frame import FLOOR_THICKNESS, SceneFrame
 
 @dataclass
 class ObjectBox:
-    """anchor_init (B*K, 3) on the floor, anchor (B*K, 2), half sizes extent (B*K, 3), the slot's
-    colour (B*K, 3) and presence (B*K,); shape (B, K). The box spans x, y: anchor +- (ex, ey), z: [0, 2 ez]."""
+    """Anchor (B*K, 2) on the floor, half sizes extent (B*K, 3), the slot's colour (B*K, 3) and presence (B*K,);
+    shape (B, K). The box spans x, y: anchor +- (ex, ey), z: [0, 2 ez]."""
 
-    anchor_init: torch.Tensor
     anchor: torch.Tensor
     extent: torch.Tensor
     colour: torch.Tensor
@@ -44,10 +43,6 @@ class ObjectBox:
     def world_corners(self, frame: SceneFrame) -> torch.Tensor:
         """-> corners per scene, world (B, K, 8, 3)."""
         return frame.points_to_world(self.per_scene(self.corners()))
-
-    def world_anchor_init(self, frame: SceneFrame) -> torch.Tensor:
-        """-> anchor_init per scene, world (B, K, 3)."""
-        return frame.points_to_world(self.per_scene(self.anchor_init))
 
     def half_spans(self) -> torch.Tensor:
         """-> points per unit of box coordinate along x, y, z (B*K, 3): point_at's slope."""

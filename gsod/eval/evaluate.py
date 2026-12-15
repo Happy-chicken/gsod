@@ -22,6 +22,7 @@ from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
 from gsod.eval.visualize import Tiles, scene_images
 from gsod.model.gsod import GSODModel, ModelOutput
 from gsod.model.losses import ssim
+from gsod.model.renderer import decompose
 
 SEGMENTATION_KEYS = ("ari", "fg_ari", "nv_ari")
 RECONSTRUCTION_KEYS = ("psnr", "ssim", "lpips")
@@ -39,10 +40,6 @@ SLOT_COLUMNS = (
     "role",
     "gt_object",
     "iou",
-    "occupancy",
-    "extent_x",
-    "extent_y",
-    "extent_z",
 )
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
@@ -102,8 +99,9 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     """One forward pass, as numpy."""
     images = item["images"].to(device)
     result = forward_item(model, item, device)
-    rendered, box, frame = result.rendered, result.box, result.frame
-    rgb = rendered.rgb[0].clamp(0, 1)
+    cams = model.cameras(*(item[key].to(device)[None] for key in ("cam2world", "intrinsics")))
+    parts = decompose(result.objects, result.background, cams)
+    rgb = result.rendered.rgb[0].clamp(0, 1)
     n_views = images.shape[0]
     novel_ssim = [float(ssim(rgb[v : v + 1], images[v : v + 1])) for v in range(1, n_views)]
     novel_lpips = NAN
@@ -112,24 +110,17 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
 
     side = model.input_size
     gt = item.get("masks")
-    attn = _numpy(result.attn[0])
-    count = attn[1:].sum(-1)
-    occupancy = (attn[1:] ** 2).sum(-1) / np.maximum(count, 1e-8)
     return {
         "scene": int(item["scene"]),
         "target": _numpy(images),
         "rgb": _numpy(rgb),
-        "fg_rgb": _numpy(rendered.fg_rgb[0].clamp(0, 1)),
-        "rgb_pre": _numpy(rendered.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
-        "bg_rgb": _numpy(rendered.bg_rgb[0].clamp(0, 1)),
-        "slot_rgb": _numpy(rendered.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
-        "alpha": _numpy(rendered.slot_alpha[0]),  # (V, K, H, W), 0 = uncovered
-        "mask_idx": rendered.mask_idx[0].cpu().numpy(),  # (V, H, W)
-        "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
-        "occupancy": occupancy,
-        "extent": _numpy(box.per_scene(box.extent)[0]),  # (K-1, 3)
-        "box": _numpy(box.world_corners(frame)[0]),  # (K-1, 8, 3) world
-        "anchor_init": _numpy(box.world_anchor_init(frame)[0]),  # (K-1, 3) world
+        "fg_rgb": _numpy(parts.fg_rgb[0].clamp(0, 1)),
+        "bg_rgb": _numpy(parts.bg_rgb[0].clamp(0, 1)),
+        "slot_rgb": _numpy(parts.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
+        "bg_weight": _numpy(parts.slot_alpha[0, 0, 0]),  # (H, W) view 0's background weight, uncovered included
+        "mask_idx": parts.mask_idx[0].cpu().numpy(),  # (V, H, W)
+        "attn": _numpy(result.attn[0]).reshape(-1, side, side),  # (K, s, s), row 0 = background
+        "box": _numpy(result.box.world_corners(result.frame)[0]),  # (K-1, 8, 3) world
         "cam2world": item["cam2world"].float().numpy(),  # (V, 4, 4)
         "intrinsics": item["intrinsics"].float().numpy(),  # (V, 3, 3)
         "ssim": _nanmean(novel_ssim),
@@ -162,7 +153,7 @@ def scene_metrics(rec: dict, rows: list[dict]) -> dict[str, float]:
             "attn_fg_ari": fg_ari(gt[0], attn.argmax(0)),
             "obj_recall": object_recall(gt[0], mask[0]),
             "n_duplicate": float(roles.count("duplicate")),
-            "fg_on_bg": float(1.0 - rec["alpha"][0, 0][bg].mean()) if bg.any() else NAN,
+            "fg_on_bg": float(1.0 - rec["bg_weight"][bg].mean()) if bg.any() else NAN,
         }
     )
     return out
@@ -173,7 +164,7 @@ def slot_table(rec: dict) -> list[dict]:
     gt = rec["gt"]
     mask0 = rec["mask_idx"][0]
     rows = []
-    for k in range(1, rec["occupancy"].shape[0] + 1):
+    for k in range(1, rec["attn"].shape[0]):
         pixels = mask0 == k
         row = {
             "scene": rec["scene"],
@@ -181,8 +172,6 @@ def slot_table(rec: dict) -> list[dict]:
             "role": "empty",
             "gt_object": -1,
             "iou": NAN,
-            "occupancy": float(rec["occupancy"][k - 1]),
-            **{f"extent_{axis}": float(e) for axis, e in zip("xyz", rec["extent"][k - 1])},
         }
         if pixels.sum() >= MIN_SLOT_PIXELS:
             row["role"] = "draws"
