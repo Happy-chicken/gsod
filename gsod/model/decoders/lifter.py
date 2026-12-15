@@ -5,6 +5,8 @@ rgb and its slot's ownership there (an input, not a gate: it sees every pixel)."
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -29,8 +31,10 @@ def sample_own_pixels(points: torch.Tensor, view: View0, image_size: tuple[int, 
     def sample(x: torch.Tensor) -> torch.Tensor:  # (B, C, h, w) -> (B, N, M, C)
         return F.grid_sample(x, grid, align_corners=False).permute(0, 2, 3, 1)
 
+    side = math.isqrt(view.attn.shape[-1])
+    attn = view.attn[:, 1:].unflatten(-1, (side, side))  # the object slots' (B, K, s, s)
     own_slot = torch.arange(k, device=points.device).repeat_interleave(g)  # slot of each Gaussian
-    ownership = sample(view.attn).gather(-1, own_slot.view(1, -1, 1, 1).expand(b, -1, m, 1))
+    ownership = sample(attn).gather(-1, own_slot.view(1, -1, 1, 1).expand(b, -1, m, 1))
     return torch.cat([sample(view.features), sample(view.image), ownership], -1).unflatten(1, (k, g))
 
 

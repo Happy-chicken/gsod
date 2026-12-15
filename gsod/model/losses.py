@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.configs.base import LossConfig
-from gsod.structures import ModelOutput
+from gsod.model.gsod import ModelOutput
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:

@@ -20,9 +20,8 @@ import torch
 
 from gsod.eval.metrics import ari, fg_ari, psnr, upsample_labels
 from gsod.eval.visualize import Tiles, scene_images
-from gsod.model.gsod import GSODModel
+from gsod.model.gsod import GSODModel, ModelOutput
 from gsod.model.losses import ssim
-from gsod.structures import ModelOutput
 
 SEGMENTATION_KEYS = ("ari", "fg_ari", "nv_ari")
 RECONSTRUCTION_KEYS = ("psnr", "ssim", "lpips")
@@ -103,8 +102,8 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
     """One forward pass, as numpy."""
     images = item["images"].to(device)
     result = forward_item(model, item, device)
-    render, box, frame = result.render.map(lambda v: v[0]), result.box, result.frame
-    rgb = render.rgb.clamp(0, 1)
+    render, box, frame = result.render, result.box, result.frame
+    rgb = render.rgb[0].clamp(0, 1)
     n_views = images.shape[0]
     novel_ssim = [float(ssim(rgb[v : v + 1], images[v : v + 1])) for v in range(1, n_views)]
     novel_lpips = NAN
@@ -120,12 +119,12 @@ def collect(model: GSODModel, item: dict, device: torch.device) -> dict:
         "scene": int(item["scene"]),
         "target": _numpy(images),
         "rgb": _numpy(rgb),
-        "fg_rgb": _numpy(render.fg_rgb.clamp(0, 1)),
+        "fg_rgb": _numpy(render.fg_rgb[0].clamp(0, 1)),
         "rgb_pre": _numpy(result.rgb_aux[0, 0].clamp(0, 1)),  # the sketch
-        "bg_rgb": _numpy(render.bg_rgb.clamp(0, 1)),
-        "slot_rgb": _numpy(render.slot_rgb.clamp(0, 1)),  # (V, K-1, 3, H, W)
-        "alpha": _numpy(render.slot_alpha),  # (V, K, H, W), 0 = uncovered
-        "mask_idx": render.mask_idx.cpu().numpy(),  # (V, H, W)
+        "bg_rgb": _numpy(render.bg_rgb[0].clamp(0, 1)),
+        "slot_rgb": _numpy(render.slot_rgb[0].clamp(0, 1)),  # (V, K-1, 3, H, W)
+        "alpha": _numpy(render.slot_alpha[0]),  # (V, K, H, W), 0 = uncovered
+        "mask_idx": render.mask_idx[0].cpu().numpy(),  # (V, H, W)
         "attn": attn.reshape(-1, side, side),  # (K, s, s), row 0 = background
         "occupancy": occupancy,
         "extent": _numpy(box.per_scene(box.extent)[0]),  # (K-1, 3)

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, replace
 
 import torch
 
-from gsod.structures.fields import TensorFields
 from gsod.structures.frame import SceneFrame
 from gsod.utils.geometry import quat_mul, rotate_sh1, yaw_matrix, yaw_quat
 
@@ -16,7 +15,7 @@ IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)  # wxyz
 
 
 @dataclass
-class Gaussians(TensorFields):
+class Gaussians:
     """Centres mu (..., 3), std devs along their axes scale (..., 3), wxyz unit rotations quat (..., 4),
     opacity (...); colour rgb (..., 3) in [0, 1] and degree-1 SH sh1 (..., 3, 3), where there is one."""
 
@@ -26,6 +25,10 @@ class Gaussians(TensorFields):
     opacity: torch.Tensor
     rgb: torch.Tensor | None = None
     sh1: torch.Tensor | None = None
+
+    def map(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Gaussians:
+        """fn on every attribute there is (None kept) -> Gaussians."""
+        return replace(self, **{f.name: fn(v) for f in fields(self) if (v := getattr(self, f.name)) is not None})
 
     def detach(self) -> Gaussians:
         """-> the same Gaussians without gradient."""

@@ -100,11 +100,12 @@ class RegionHead(nn.Module):
         self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
-    def forward(self, slots: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> ObjectBox:
-        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's SceneFrames
-        -> the boxes, slots flattened; scene frame."""
-        anchor_init, colour = init_attention_anchor(attn, colours, frame, self.image_size)
-        ray = F.normalize(anchor_init - frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
+    def forward(self, slots: torch.Tensor, view: View0) -> ObjectBox:
+        """Object slots (B, K, C), view 0 (their attention, colours, frame) -> the boxes, slots flattened;
+        scene frame."""
+        attn = view.attn[:, 1:]  # the object slots' (B, K, N)
+        anchor_init, colour = init_attention_anchor(attn, view.colours, view.frame, self.image_size)
+        ray = F.normalize(anchor_init - view.frame.origin[:, None], dim=-1).flatten(0, 1)  # camera -> anchor_init
         anchor_init = anchor_init.flatten(0, 1)
         raw = self.mlp(slots.flatten(0, 1))
         along = F.normalize(ray[:, :2], dim=-1)  # the ray, seen from above
@@ -308,22 +309,12 @@ class ObjectDecoder(nn.Module):
         self.grid_layer = GridLayer(z_dim, d, image_size)
         self.grid_head = GridHead(d)
 
-    def forward(
-        self,
-        slots: torch.Tensor,
-        attn: torch.Tensor,
-        colours: torch.Tensor,
-        frame: SceneFrame,
-        image: torch.Tensor,
-        features: torch.Tensor,
-    ) -> tuple[list[Gaussians], ObjectBox]:
-        """Object slots (B, K, C), their attention (B, K, N), token colours (B, N, 3), view 0's
-        SceneFrames, image and pixel features (B, C', H, W) -> each stage's Gaussians (B, K, G, ...):
+    def forward(self, slots: torch.Tensor, view: View0) -> tuple[list[Gaussians], ObjectBox]:
+        """Object slots (B, K, C), view 0 -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the refine, the grid (the final ones)]; the boxes; scene frame."""
-        side = math.isqrt(attn.shape[-1])
-        box = self.region(slots, attn, colours, frame)
+        frame = view.frame
+        box = self.region(slots, view)
         slots = slots.flatten(0, 1)
-        view = View0(image=image, features=features, attn=attn.unflatten(2, (side, side)), frame=frame)
 
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, frame)

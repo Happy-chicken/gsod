@@ -15,7 +15,7 @@ import torch
 from torch import nn
 
 from gsod.model.layers import logit, positional_encoding, shift_colour
-from gsod.structures import Gaussians, SceneFrame
+from gsod.structures import Gaussians, View0
 from gsod.structures.boxes import FLOOR_THICKNESS
 from gsod.structures.gaussians import IDENTITY_QUAT
 
@@ -65,12 +65,14 @@ class BackgroundDecoder(nn.Module):
         self.register_buffer("anchors", _anchors(), persistent=False)
         self.register_buffer("pattern", _cell_pattern(), persistent=False)
 
-    def forward(self, latent: torch.Tensor, attn: torch.Tensor, colours: torch.Tensor, frame: SceneFrame) -> Gaussians:
-        """latent (B, C), background attention (B, N), token colours (B, N, 3),
-        view 0's SceneFrames -> Gaussians (B, A*G, ...)."""
+    def forward(self, latent: torch.Tensor, view: View0) -> Gaussians:
+        """Background slots (B, C), view 0 (its slot-0 attention, colours, frame) -> Gaussians (B, A*G, ...),
+        world-aligned scene frame."""
         b = latent.shape[0]
-        mean = (attn[..., None] * colours).sum(-2) / attn.sum(-1, keepdim=True).clamp_min(1e-6)  # (B, 3)
-        azimuth = torch.stack([torch.cos(frame.yaw), torch.sin(frame.yaw)], -1).to(latent.dtype)
+        attn = view.attn[:, 0]  # (B, N)
+        mean = (attn[..., None] * view.colours).sum(-2) / attn.sum(-1, keepdim=True).clamp_min(1e-6)  # (B, 3)
+        yaw = view.frame.yaw
+        azimuth = torch.stack([torch.cos(yaw), torch.sin(yaw)], -1).to(latent.dtype)
         n_anchor = self.anchors.shape[0]
         pe = positional_encoding(self.anchors / FLOOR_HALF, _PE_BANDS).expand(b, -1, -1)
         scene = torch.cat([latent, azimuth], -1)[:, None].expand(-1, n_anchor, -1)
