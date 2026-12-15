@@ -40,12 +40,16 @@ class SceneFrame:
         return cls(yaw, centre, scale, replace(view0, cam2world=cam2frame, intrinsics=view0.intrinsics.to(o.dtype)))
 
     def to_world(self, points: torch.Tensor) -> torch.Tensor:
-        """Scene-frame points (B, ..., 3) -> world: turned by the frame's yaw, then placed."""
+        """Scene-frame points (B, ..., 3) -> world: rotated, then placed."""
+        return self.place(self.rotate(points))
+
+    def rotate(self, points: torch.Tensor) -> torch.Tensor:
+        """Points (B, ..., 3) -> rotated by the frame's yaw about +z."""
         flat = points.flatten(1, -2) @ yaw_matrix(self.yaw).to(points.dtype).mT  # (B, M, 3)
-        return self.place(flat.view(points.shape))
+        return flat.view(points.shape)
 
     def place(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (B, ..., 3) -> scaled by R, moved to the centre: to_world without the turn (the background's)."""
+        """Points (B, ..., 3) -> scaled by R, moved to the centre: to_world without the rotation (the background's)."""
         flat = points.flatten(1, -2)  # (B, M, 3)
         flat = flat * self.scale.to(points.dtype)[..., None, None] + self.centre.to(points.dtype)[..., None, :]
         return flat.view(points.shape)

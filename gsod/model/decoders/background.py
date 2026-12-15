@@ -4,7 +4,7 @@ A 10 x 10 grid of anchors over [-FLOOR_HALF, FLOOR_HALF]^2, each with GAUSSIANS_
 flat Gaussians (z = 0); walls are drawn on the far floor. Colour = the
 background's mean view-0 colour + MLP(PE(anchor), latent, view-0 azimuth)
 residual, which also gives per-Gaussian offsets, sizes and opacity. Nothing is
-read per pixel, so the background cannot copy an object. Not turned with view 0: placed (Gaussians.place).
+read per pixel, so the background cannot copy an object. Not rotated with view 0: placed (Gaussians.place).
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ class BackgroundDecoder(nn.Module):
 
     def forward(self, latent: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> Gaussians:
         """Background slots (B, C), view 0's maps (slot-0 attention, colours), its frame -> Gaussians (B, A*G, ...),
-        not turned with view 0, to be placed."""
+        not rotated with view 0, to be placed."""
         b = latent.shape[0]
         attn = maps.attn[:, 0]  # (B, N)
         mean = (attn[..., None] * maps.colours).sum(-2) / attn.sum(-1, keepdim=True).clamp_min(1e-6)  # (B, 3)
