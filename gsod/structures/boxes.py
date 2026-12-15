@@ -1,4 +1,4 @@
-"""Each object slot's box on the floor, slots flattened (B*K, ...); scene frame."""
+"""Each object slot's box on the floor, any leading dims ((B, K) or flattened (B*K,)); scene frame."""
 
 from __future__ import annotations
 
@@ -11,21 +11,18 @@ from gsod.structures.frame import FLOOR_THICKNESS, SceneFrame
 
 @dataclass
 class ObjectBox:
-    """Anchor (B*K, 2) on the floor, half sizes extent (B*K, 3), the slot's colour (B*K, 3) and presence (B*K,);
-    shape (B, K). The box spans x, y: anchor +- (ex, ey), z: [0, 2 ez]."""
+    """Anchor (..., 2) on the floor, half sizes extent (..., 3); the box spans x, y: anchor +- (ex, ey),
+    z: [0, 2 ez]."""
 
     anchor: torch.Tensor
     extent: torch.Tensor
-    colour: torch.Tensor
-    presence: torch.Tensor
-    shape: tuple[int, int]
 
-    def per_scene(self, x: torch.Tensor) -> torch.Tensor:
-        """(B*K, ...) -> (B, K, ...)."""
-        return x.unflatten(0, self.shape)
+    def flatten(self) -> ObjectBox:
+        """(B, K, ...) -> (B*K, ...)."""
+        return ObjectBox(self.anchor.flatten(0, 1), self.extent.flatten(0, 1))
 
     def corners(self) -> torch.Tensor:
-        """-> 8 corners (B*K, 8, 3); 0-3 bottom, 4-7 top, both counter-clockwise."""
+        """-> 8 corners (..., 8, 3); 0-3 bottom, 4-7 top, both counter-clockwise."""
         sx = self.anchor.new_tensor([-1.0, 1.0, 1.0, -1.0] * 2)
         sy = self.anchor.new_tensor([-1.0, -1.0, 1.0, 1.0] * 2)
         top = self.anchor.new_tensor([0.0] * 4 + [1.0] * 4)
@@ -35,15 +32,15 @@ class ObjectBox:
         return torch.stack([x, y, z], -1)
 
     def point_at(self, t: torch.Tensor) -> torch.Tensor:
-        """Box coordinates (B*K, N, 3) in [-1, 1]^3 -> points (B*K, N, 3); heights kept above the background."""
-        xy = self.anchor[:, None] + self.extent[:, None, :2] * t[..., :2]
-        hi = (2.0 * self.extent[:, 2])[:, None, None]
+        """Box coordinates (..., N, 3) in [-1, 1]^3 -> points (..., N, 3); heights kept above the background."""
+        xy = self.anchor[..., None, :] + self.extent[..., None, :2] * t[..., :2]
+        hi = (2.0 * self.extent[..., 2])[..., None, None]
         return torch.cat([xy, FLOOR_THICKNESS + (hi - FLOOR_THICKNESS) * 0.5 * (t[..., 2:] + 1.0)], -1)
 
     def world_corners(self, frame: SceneFrame) -> torch.Tensor:
-        """-> corners per scene, world (B, K, 8, 3)."""
-        return frame.to_world(self.per_scene(self.corners()))
+        """Boxes (B, K) -> their corners in the world (B, K, 8, 3)."""
+        return frame.to_world(self.corners())
 
     def half_spans(self) -> torch.Tensor:
-        """-> points per unit of box coordinate along x, y, z (B*K, 3): point_at's slope."""
-        return torch.cat([self.extent[:, :2], self.extent[:, 2:] - 0.5 * FLOOR_THICKNESS], -1)
+        """-> points per unit of box coordinate along x, y, z (..., 3): point_at's slope."""
+        return torch.cat([self.extent[..., :2], self.extent[..., 2:] - 0.5 * FLOOR_THICKNESS], -1)

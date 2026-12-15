@@ -33,7 +33,8 @@ from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 @dataclass
 class ModelOutput:
     """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last, world background (B, M, ...), and
-    their render; slot attention attn (B, K, s*s); view 0's frame and the object slots' boxes in it."""
+    their render; slot attention attn (B, K, s*s); view 0's frame, the object slots' boxes in it (B, K-1) and how
+    present each slot is (B, K-1)."""
 
     stages: list[Gaussians]
     background: Gaussians
@@ -41,6 +42,7 @@ class ModelOutput:
     attn: torch.Tensor
     frame: SceneFrame
     box: ObjectBox
+    presence: torch.Tensor
 
     @property
     def objects(self) -> Gaussians:
@@ -102,7 +104,7 @@ class GSODModel(nn.Module):
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
         background = self.bg_decoder(bg_slot, maps, frame).place(frame)
-        stages, box = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
+        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)
-        return ModelOutput(stages, background, rendered, attn, frame, box)
+        return ModelOutput(stages, background, rendered, attn, frame, box, presence)
