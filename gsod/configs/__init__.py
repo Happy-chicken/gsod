@@ -1,6 +1,6 @@
 """Configuration: base config and dataset profiles."""
 
-from gsod.configs.base import BaseConfig, LossConfig
+from gsod.configs.base import BaseConfig, LossConfig, latest_run_dir
 from gsod.configs.datasets import (
     DATASETS,
     Clevr567Config,
@@ -13,7 +13,6 @@ from gsod.configs.datasets import (
     run_config,
     split_root,
 )
-from gsod.configs.runs import latest_run_dir
 
 __all__ = [
     "BaseConfig",

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 
-from gsod.configs.runs import default_out_dir
+RUNS_ROOT = Path("checkpoints")  # a run: RUNS_ROOT/<dataset_mode>_<YYYYmmdd_HHMMSS>
 
 
 @dataclass
@@ -55,8 +57,14 @@ class BaseConfig:
     monitor_scenes: int = 50  # test scenes scored during training
     data_root: str = ""
     test_root: str | None = None
-    out_dir: str = ""  # default: checkpoints/<dataset_mode>_<time>
+    out_dir: str = ""  # default: a new run under RUNS_ROOT
 
     def __post_init__(self) -> None:
         if not self.out_dir:
-            self.out_dir = default_out_dir(self.dataset_mode)
+            self.out_dir = str(RUNS_ROOT / f"{self.dataset_mode}_{datetime.now():%Y%m%d_%H%M%S}")
+
+
+def latest_run_dir(dataset_mode: str) -> str | None:
+    """The profile's run with a latest checkpoint written last, if any."""
+    runs = [run for run in RUNS_ROOT.glob(f"{dataset_mode}_*") if any(run.glob("latest_net_*.pth"))]
+    return str(max(runs, key=lambda run: (run.stat().st_mtime, run.name))) if runs else None
