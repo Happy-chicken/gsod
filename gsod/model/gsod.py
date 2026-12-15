@@ -101,7 +101,7 @@ class GSODModel(nn.Module):
         bg_slot, slots, attn = self.slot_attention(self.encode(image))
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
-        background = self.bg_decoder(bg_slot, maps, frame).aligned_to_world(frame)  # placed, not turned
+        background = self.bg_decoder(bg_slot, maps, frame).place(frame)
         stages, box = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)

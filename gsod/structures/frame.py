@@ -41,10 +41,10 @@ class SceneFrame:
     def to_world(self, points: torch.Tensor) -> torch.Tensor:
         """Scene-frame points (B, ..., 3) -> world: turned by the frame's yaw, then placed."""
         flat = points.flatten(1, -2) @ yaw_matrix(self.yaw).to(points.dtype).mT  # (B, M, 3)
-        return self.aligned_to_world(flat.view(points.shape))
+        return self.place(flat.view(points.shape))
 
-    def aligned_to_world(self, points: torch.Tensor) -> torch.Tensor:
-        """World-aligned scene-frame points (B, ..., 3; the background's) -> world: scaled and moved, not turned."""
+    def place(self, points: torch.Tensor) -> torch.Tensor:
+        """Points (B, ..., 3) -> scaled by R, moved to the centre: to_world without the turn (the background's)."""
         flat = points.flatten(1, -2)  # (B, M, 3)
         flat = flat * self.scale.to(points.dtype)[..., None, None] + self.centre.to(points.dtype)[..., None, :]
         return flat.view(points.shape)

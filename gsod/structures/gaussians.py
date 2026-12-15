@@ -41,22 +41,21 @@ class Gaussians:
         return cls(**{name: torch.cat([getattr(p, name) for p in parts], dim) for name in names})
 
     def to_world(self, frame: SceneFrame) -> Gaussians:
-        """Scene frame (B, ..., per-Gaussian dims) -> world: orientations and SH turned by the frame's yaw,
-        then placed as aligned_to_world."""
+        """Scene frame (B, ..., per-Gaussian dims) -> world: centres, orientations and SH turned by the frame's yaw,
+        then placed."""
         lead = self.mu.shape[1:-1]  # e.g. (M,) or (slots, G)
         out = self.map(lambda v: v.flatten(1, len(lead)))  # (B, M, ...)
         quat = yaw_quat(frame.yaw).to(out.quat.dtype)[..., None, :].expand_as(out.quat)
         out.quat = quat_mul(quat, out.quat)
         if out.sh1 is not None:
             out.sh1 = rotate_sh1(out.sh1, yaw_matrix(frame.yaw))
-        out.mu = frame.to_world(out.mu)
-        out.scale = out.scale * frame.scale.to(out.scale.dtype)[..., None, None]
-        return out.map(lambda v: v.unflatten(1, lead))
+        out.mu = out.mu @ yaw_matrix(frame.yaw).to(out.mu.dtype).mT
+        return out.place(frame).map(lambda v: v.unflatten(1, lead))
 
-    def aligned_to_world(self, frame: SceneFrame) -> Gaussians:
-        """World-aligned scene-frame Gaussians (B, M, ...; the background's) -> world: moved and scaled, not turned."""
+    def place(self, frame: SceneFrame) -> Gaussians:
+        """Gaussians (B, M, ...) -> scaled by the frame's R, moved to its centre: to_world without the turn."""
         scale = self.scale * frame.scale.to(self.scale.dtype)[..., None, None]
-        return replace(self, mu=frame.aligned_to_world(self.mu), scale=scale)
+        return replace(self, mu=frame.place(self.mu), scale=scale)
 
     def sh_coefficients(self) -> tuple[torch.Tensor, int | None]:
         """gsplat colours: rgb (..., N, 3), or with sh1 SH coefficients (..., N, 4, 3); the SH degree."""
