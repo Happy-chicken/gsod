@@ -8,7 +8,7 @@ from dataclasses import dataclass, fields, replace
 import torch
 
 from gsod.structures.frame import SceneFrame
-from gsod.utils.geometry import quat_mul, rotate_sh1, yaw_matrix, yaw_quat
+from gsod.utils.rotations import quat_mul, rotate_sh1, yaw_matrix, yaw_quat
 
 SH_C0 = 0.28209479177387814  # degree-0 real SH constant (gsplat / 3DGS)
 IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)  # wxyz

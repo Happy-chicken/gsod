@@ -1,5 +1,6 @@
-"""View 0's scene frame: world turned so view 0 looks along +x, centred where its optical axis meets the
-floor, scaled by 1 / R (R: radius of the largest floor disc view 0 sees about that point)."""
+"""View 0's scene frame (the world: +z up, the floor at z = 0): world turned so view 0 looks along +x, centred where
+its optical axis meets the floor, scaled by 1 / R (R: radius of the largest floor disc view 0 sees about that
+point)."""
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from gsod.structures.cameras import Cameras
-from gsod.utils.geometry import yaw_matrix
+from gsod.utils.rotations import yaw_matrix
 
 _BORDER_SAMPLES = 64  # image-border points cast onto the floor for R
 FLOOR_HALF = 3.0  # the floor the background covers: [-FLOOR_HALF, FLOOR_HALF]^2, past view 0's camera

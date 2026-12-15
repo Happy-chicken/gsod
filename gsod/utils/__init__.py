@@ -1,1 +1,1 @@
-"""Helpers: geometry, splatter, io, schedule."""
+"""Helpers: rotations, splatter, io, schedule."""

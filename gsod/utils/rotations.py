@@ -1,39 +1,8 @@
-"""Geometry tools: pinhole cameras, rotations (matrices, quaternions, degree-1 SH), sphere directions.
-
-World: +z up, floor at z = 0; cameras OpenCV, cam2world 4x4; intrinsics K
-3x3 in pixels of the (resized) image, pixel centres at integers.
-"""
+"""Rotations: about +z (yaw), wxyz quaternions, degree-1 SH."""
 
 from __future__ import annotations
 
-import math
-
 import torch
-
-# Cameras: K, pixels <-> rays.
-
-
-def default_intrinsics(size: tuple[int, int], focal_ratio) -> torch.Tensor:
-    """Image (H, W), focal ratio (fx / W, fy / H) -> K (3, 3), principal point at the centre."""
-    h, w = size
-    return torch.tensor(
-        [[focal_ratio[0] * w, 0.0, (w - 1) / 2], [0.0, focal_ratio[1] * h, (h - 1) / 2], [0.0, 0.0, 1.0]]
-    )
-
-
-def camera_directions(uv: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
-    """Pixels (..., N, 2), K (..., 3, 3) -> camera-frame ray directions (..., N, 3), z = 1."""
-    uv1 = torch.cat([uv, torch.ones_like(uv[..., :1])], -1)
-    return uv1 @ torch.linalg.inv(intrinsics).to(uv.dtype).mT
-
-
-def project(points: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
-    """Camera-frame points (..., N, 3), K (..., 3, 3) -> pixels (..., N, 2)."""
-    p = points @ intrinsics.to(points.dtype).mT
-    return p[..., :2] / p[..., 2:].clamp_min(1e-4)
-
-
-# Rotations: about +z (yaw), quaternions, degree-1 SH; directions on the sphere.
 
 
 def yaw_matrix(angle: torch.Tensor) -> torch.Tensor:
@@ -72,15 +41,6 @@ def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     w, u = q[..., :1], q[..., 1:]
     t = 2.0 * torch.cross(u, v, dim=-1)
     return v + w * t + torch.cross(u, t, dim=-1)
-
-
-def sphere_directions(n: int) -> torch.Tensor:
-    """(n, 3) unit vectors spread over the sphere (Fibonacci)."""
-    i = torch.arange(n, dtype=torch.float32) + 0.5
-    z = 1.0 - 2.0 * i / n
-    r = (1.0 - z**2).sqrt()
-    angle = i * math.pi * (3.0 - math.sqrt(5.0))
-    return torch.stack([r * angle.cos(), r * angle.sin(), z], -1)
 
 
 def rotate_sh1(sh1: torch.Tensor, rot: torch.Tensor) -> torch.Tensor:

@@ -14,9 +14,18 @@ from torch import nn
 from gsod.model.decoders.maps import ImageMaps
 from gsod.model.layers import zero_
 from gsod.structures import Gaussians, SceneFrame
-from gsod.utils.geometry import quat_rotate, sphere_directions
+from gsod.utils.rotations import quat_rotate
 
 N_POINTS = 4  # learned points per head, besides the centre
+
+
+def _sphere_directions(n: int) -> torch.Tensor:
+    """(n, 3) unit vectors spread over the sphere (Fibonacci)."""
+    i = torch.arange(n, dtype=torch.float32) + 0.5
+    z = 1.0 - 2.0 * i / n
+    r = (1.0 - z**2).sqrt()
+    angle = i * math.pi * (3.0 - math.sqrt(5.0))
+    return torch.stack([r * angle.cos(), r * angle.sin(), z], -1)
 
 
 def sample_own_pixels(points: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> torch.Tensor:
@@ -55,7 +64,7 @@ class PixelLifter(nn.Module):
         self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
         with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
             self.to_offsets.weight.zero_()
-            self.to_offsets.bias.copy_(sphere_directions(n_heads * N_POINTS).flatten())
+            self.to_offsets.bias.copy_(_sphere_directions(n_heads * N_POINTS).flatten())
         zero_(self.to_weights, self.out)
 
     def forward(self, q: torch.Tensor, gaussians: Gaussians, maps: ImageMaps, frame: SceneFrame) -> torch.Tensor:

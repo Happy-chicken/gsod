@@ -1,4 +1,5 @@
-"""Pinhole cameras: the views a batch is splatted into, or one view (view 0 in the scene frame)."""
+"""Pinhole cameras: the views a batch is splatted into, or one view (view 0 in the scene frame). OpenCV axes,
+cam2world 4x4; K 3x3 in pixels of the (resized) images, pixel centres at integers."""
 
 from __future__ import annotations
 
@@ -6,8 +7,6 @@ from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
-
-from gsod.utils.geometry import camera_directions, project
 
 
 @dataclass(frozen=True)
@@ -40,7 +39,8 @@ class Cameras:
 
     def rays(self, uv: torch.Tensor) -> torch.Tensor:
         """Pixels (..., N, 2) -> ray directions (..., N, 3) through them, not normalised; one view per scene."""
-        return camera_directions(uv, self.intrinsics) @ self.rot.mT
+        uv1 = torch.cat([uv, torch.ones_like(uv[..., :1])], -1)
+        return uv1 @ torch.linalg.inv(self.intrinsics).to(uv.dtype).mT @ self.rot.mT
 
     def grid_rays(self, side: int) -> torch.Tensor:
         """-> unit rays through the centres of a side x side grid over the image (..., side^2, 3)."""
@@ -55,7 +55,8 @@ class Cameras:
 
     def pixels(self, points: torch.Tensor) -> torch.Tensor:
         """Points (..., N, 3) -> pixels (..., N, 2); one view per scene."""
-        return project(self.to_camera(points), self.intrinsics)
+        p = self.to_camera(points) @ self.intrinsics.to(points.dtype).mT
+        return p[..., :2] / p[..., 2:].clamp_min(1e-4)
 
     def pixel_size(self, points: torch.Tensor) -> torch.Tensor:
         """Points (..., N, 3) -> one pixel at their depth (..., N), in their units; no gradient; one view per scene."""
