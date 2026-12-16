@@ -1,5 +1,5 @@
-"""StyleGAN2's discriminator, as uORF uses it (at most MAX_CHANNELS wide): an image -> one realism logit.
-Equalised learning rate, blurred downsampling, residual blocks, minibatch stddev."""
+"""StyleGAN2's discriminator, as uORF uses it (at most MAX_CHANNELS wide, on PATCH x PATCH crops): an image ->
+one realism logit. Equalised learning rate, blurred downsampling, residual blocks, minibatch stddev."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+PATCH = 64  # each image judged on one random PATCH x PATCH crop (uORF's fine stage)
 MAX_CHANNELS = 128  # uORF's cap; StyleGAN2's widths are all above it up to 128 x 128
 BLUR = (1.0, 3.0, 3.0, 1.0)  # the low-pass before each stride-2 conv
 LEAKY_SLOPE = 0.2
@@ -91,6 +92,16 @@ class ResBlock(nn.Module):
         return (self.conv(x) + self.skip(x)) / math.sqrt(2)
 
 
+def random_patches(images: torch.Tensor) -> torch.Tensor:
+    """Images (N, C, H, W), H, W >= PATCH -> one random PATCH x PATCH crop of each (N, C, PATCH, PATCH)."""
+    n, _, h, w = images.shape
+    y = torch.randint(0, h - PATCH + 1, (n, 1, 1), device=images.device)
+    x = torch.randint(0, w - PATCH + 1, (n, 1, 1), device=images.device)
+    side = torch.arange(PATCH, device=images.device)
+    scene = torch.arange(n, device=images.device)[:, None, None]
+    return images.permute(0, 2, 3, 1)[scene, y + side[:, None], x + side].permute(0, 3, 1, 2)
+
+
 def minibatch_stddev(x: torch.Tensor) -> torch.Tensor:
     """(N, C, H, W) -> (N, C + 1, H, W): + the features' stddev across each group of images (variety)."""
     n, c, h, w = x.shape
@@ -101,16 +112,16 @@ def minibatch_stddev(x: torch.Tensor) -> torch.Tensor:
 
 
 class Discriminator(nn.Module):
-    """Images (N, 3, size, size) in [0, 1] -> logits (N,); real > 0."""
+    """Images (N, 3, H, W) in [0, 1], H, W >= PATCH -> logits (N,), each from a random patch; real > 0."""
 
-    def __init__(self, size: int):
+    def __init__(self):
         super().__init__()
         c = MAX_CHANNELS
-        n_blocks = int(math.log2(size // FINAL_SIDE))
+        n_blocks = int(math.log2(PATCH // FINAL_SIDE))
         self.convs = nn.Sequential(ConvLayer(3, c, 1), *(ResBlock(c, c) for _ in range(n_blocks)))
         self.final_conv = ConvLayer(c + 1, c, 3)
         self.final = nn.Sequential(EqualLinear(c * FINAL_SIDE**2, c), ScaledLeakyReLU(), EqualLinear(c, 1))
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
-        x = self.final_conv(minibatch_stddev(self.convs(2.0 * images - 1.0)))
+        x = self.final_conv(minibatch_stddev(self.convs(2.0 * random_patches(images) - 1.0)))
         return self.final(x.flatten(1))[:, 0]

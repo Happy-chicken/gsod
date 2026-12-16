@@ -60,7 +60,7 @@ class GSODTraining(L.LightningModule):
         self.automatic_optimization = False  # two optimizers with a discriminator; clipping by hand
         self.model = model
         self.cfg = cfg
-        self.critic = Discriminator(cfg.dataset_image_size) if cfg.loss.adv > 0 else None
+        self.critic = Discriminator() if cfg.loss.adv > 0 else None
         self.criterion = GSODLoss(cfg.loss, self.critic)
         self.val_set = val_set
         self.monitor_set = monitor_set
