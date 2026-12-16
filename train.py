@@ -239,6 +239,8 @@ def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> No
         start_epoch=start_epoch,
         best_psnr=best_psnr,
     )
+    if module.critic is not None:
+        module.critic.compile()  # as the model's networks (main)
 
     logger = WandbLogger(project=WANDB_PROJECT, name=out.name, save_dir=str(out), config=asdict(cfg))
     for counter in ("trainer/global_step", "epoch"):

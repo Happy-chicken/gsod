@@ -14,7 +14,6 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.func import functional_call
 
 from gsod.configs.base import LossConfig
 from gsod.model.discriminator import Discriminator
@@ -76,14 +75,17 @@ def critic_loss(critic: Discriminator, real: torch.Tensor, fake: torch.Tensor) -
 def r1_penalty(critic: Discriminator, real: torch.Tensor) -> torch.Tensor:
     """Images (N, 3, H, W) -> the squared gradient norm of the discriminator at them (R1)."""
     real = real.detach().requires_grad_(True)
-    (grad,) = torch.autograd.grad(critic(real).sum(), real, create_graph=True)
+    # forward, not the compiled call: compiled graphs have no double backward.
+    (grad,) = torch.autograd.grad(critic.forward(real).sum(), real, create_graph=True)
     return grad.square().flatten(1).sum(1).mean()
 
 
 def fool(critic: Discriminator, fake: torch.Tensor) -> torch.Tensor:
     """Renders (N, 3, H, W) -> the generator's non-saturating loss; the discriminator's weights frozen."""
-    frozen = {name: p.detach() for name, p in critic.named_parameters()}
-    return F.softplus(-functional_call(critic, frozen, (fake,))).mean()
+    critic.requires_grad_(False)
+    loss = F.softplus(-critic(fake)).mean()
+    critic.requires_grad_(True)
+    return loss
 
 
 class GSODLoss(nn.Module):
