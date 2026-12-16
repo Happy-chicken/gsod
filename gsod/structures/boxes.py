@@ -1,4 +1,4 @@
-"""Each object slot's box on the floor, any leading dims ((B, K) or flattened (B*K,)); scene frame."""
+"""Each object slot's box on the floor, any leading dims (e.g. (B, K)); scene frame."""
 
 from __future__ import annotations
 
@@ -16,10 +16,6 @@ class ObjectBox:
 
     anchor: torch.Tensor
     extent: torch.Tensor
-
-    def flatten(self) -> ObjectBox:
-        """(B, K, ...) -> (B*K, ...)."""
-        return ObjectBox(self.anchor.flatten(0, 1), self.extent.flatten(0, 1))
 
     def corners(self) -> torch.Tensor:
         """-> 8 corners (..., 8, 3); 0-3 bottom, 4-7 top, both counter-clockwise."""
