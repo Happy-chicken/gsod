@@ -34,6 +34,8 @@ from gsod.utils.io import load_networks, save_networks
 from gsod.utils.schedule import cosine
 
 IMAGE_SCENES = 4
+CRITIC_LR = 1e-3  # the discriminator's Adam (uORF's), no schedule
+CRITIC_BETAS = (0.0, 0.9)
 
 
 class GSODTraining(L.LightningModule):
@@ -70,17 +72,23 @@ class GSODTraining(L.LightningModule):
         return self.start_epoch + self.current_epoch
 
     def configure_optimizers(self):
-        opt = torch.optim.Adam(self.model.parameters(), lr=self.cfg.lr)
         start = self.start_epoch * self.steps_per_epoch
-        schedule = torch.optim.lr_scheduler.LambdaLR(
-            opt,
-            lambda i: _lr_factor(self.cfg, (start + i + 1) / self.steps_per_epoch),
-        )
+        groups = [{"params": self.model.parameters()}]
+        factors = [lambda i: _lr_factor(self.cfg, (start + i + 1) / self.steps_per_epoch)]
+        if self.criterion.critic is not None:
+            groups.append({"params": self.criterion.critic.parameters(), "lr": CRITIC_LR, "betas": CRITIC_BETAS})
+            factors.append(lambda i: 1.0)
+        opt = torch.optim.Adam(groups, lr=self.cfg.lr)
+        schedule = torch.optim.lr_scheduler.LambdaLR(opt, factors)
         return [opt], [{"scheduler": schedule, "interval": "step"}]
+
+    def _critics(self) -> dict[str, torch.nn.Module]:
+        """The loss's networks (checkpoint files): the discriminator, if any."""
+        return {} if self.criterion.critic is None else {"Discriminator": self.criterion.critic}
 
     def on_fit_start(self) -> None:
         if self.resume is not None:
-            load_networks(self.out, self.resume, {}, self.trainer.optimizers, device=self.device)
+            load_networks(self.out, self.resume, self._critics(), self.trainer.optimizers, device=self.device)
 
     def on_train_start(self) -> None:
         if self.resume is None:
@@ -152,7 +160,7 @@ class GSODTraining(L.LightningModule):
 
     def _save(self, suffix: str, epoch: int) -> None:
         """epoch: epochs done (where --resume starts)."""
-        save_networks(self.out, suffix, self.model.networks(), self.trainer.optimizers)
+        save_networks(self.out, suffix, {**self.model.networks(), **self._critics()}, self.trainer.optimizers)
         (self.out / f"{suffix}_state.json").write_text(json.dumps({"epoch": epoch, "best_psnr": self.best_psnr}))
 
 
