@@ -49,17 +49,24 @@ class Cameras:
         vv, uu = torch.meshgrid(idx * h / side - 0.5, idx * w / side - 0.5, indexing="ij")
         return F.normalize(self.rays(torch.stack([uu, vv], -1).reshape(-1, 2)), dim=-1)
 
+    def _flat(self, points: torch.Tensor) -> torch.Tensor:
+        """Points (L, ..., 3), L the cameras' leading dims (or broadcast to them) -> (L, N, 3)."""
+        return points.flatten(self.origin.dim() - 1, -2)
+
     def to_camera(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (..., N, 3), leading dims broadcast against the cameras' -> each camera's frame (..., N, 3)."""
-        return (points - self.origin[..., None, :]) @ self.rot
+        """Points (L, ..., 3) -> in each camera's frame (L, ..., 3)."""
+        p = (self._flat(points) - self.origin[..., None, :]) @ self.rot
+        return p.unflatten(-2, points.shape[self.origin.dim() - 1 : -1])
 
     def pixels(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (..., N, 3), as to_camera -> pixels (..., N, 2)."""
-        p = self.to_camera(points) @ self.intrinsics.to(points.dtype).mT
-        return p[..., :2] / p[..., 2:].clamp_min(1e-4)
+        """Points (L, ..., 3) -> pixels (L, ..., 2)."""
+        p = self._flat(self.to_camera(points)) @ self.intrinsics.to(points.dtype).mT
+        uv = p[..., :2] / p[..., 2:].clamp_min(1e-4)
+        return uv.unflatten(-2, points.shape[self.origin.dim() - 1 : -1])
 
     def pixel_size(self, points: torch.Tensor) -> torch.Tensor:
-        """Points (..., N, 3) -> one pixel at their depth (..., N), in their units; no gradient."""
-        depth = self.to_camera(points.detach())[..., 2].clamp_min(1e-4)
+        """Points (L, ..., 3) -> one pixel at their depth (L, ...), in their units; no gradient."""
+        depth = self._flat(self.to_camera(points.detach()))[..., 2].clamp_min(1e-4)
         k = self.intrinsics
-        return depth / (k[..., 0, 0] * k[..., 1, 1]).sqrt()[..., None]
+        size = depth / (k[..., 0, 0] * k[..., 1, 1]).sqrt()[..., None]
+        return size.unflatten(-1, points.shape[self.origin.dim() - 1 : -1])

@@ -14,6 +14,7 @@ from gsod.model.decoders.maps import ImageMaps
 from gsod.model.layers import (
     FFN_RATIO,
     TransformerLayer,
+    attend,
     logit,
     mlp,
     positional_encoding,
@@ -104,8 +105,8 @@ class SketchLayer(nn.Module):
         self.layers = nn.ModuleList(TransformerLayer(d, N_HEADS) for _ in range(N_SKETCH_LAYERS))
 
     def forward(self, queries: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
-        """Learned queries (G, d), slots (K, C) -> (K, G, d)."""
-        shift, scale = self.modulation(slot)[:, None].chunk(2, -1)
+        """Learned queries (G, d), slots (B, K, C) -> (B, K, G, d)."""
+        shift, scale = self.modulation(slot)[..., None, :].chunk(2, -1)
         x = self.norm(queries) * (1 + scale) + shift
         for layer in self.layers:
             x = layer(x)
@@ -141,12 +142,11 @@ class SketchHead(nn.Module):
         frame: SceneFrame,
         prev: torch.Tensor | None = None,
     ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B*K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); prev (see position) ->
-        Gaussians (B, K, G, ...), p (B, K, G, 3)."""
-        raw = self.mlp(feat).unflatten(0, presence.shape)  # (B, K, G, _)
-        raw_mu, log_scale, quat, opacity, rgb, sh1 = raw.split(_HEAD_SIZES, -1)
+        """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); prev (see position)
+        -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
+        raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
         mu, p = self.position(raw_mu, box, prev)
-        pixel = frame.view0.pixel_size(mu.flatten(1, 2)).view(mu.shape[:-1])[..., None]  # scale floor: a view-0 pixel
+        pixel = frame.view0.pixel_size(mu)[..., None]  # scale floor: a view-0 pixel
 
         gaussians = Gaussians(
             mu=mu,
@@ -172,9 +172,9 @@ class SketchHead(nn.Module):
 # Stage 2, the refine: each Gaussian reads view 0.
 def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
     """Box coordinates t (B, K, G, 3) or (G, 3), the Gaussians (B, K, G, ...) -> [t, log(scale / box half size)]
-    (B*K, G, 6), no gradient: what the position embeddings see."""
+    (B, K, G, 6), no gradient: what the position embeddings see."""
     size = (gaussians.scale / box.extent[..., None, :]).log()
-    return torch.cat([t.expand_as(size), size], -1).flatten(0, 1).detach()
+    return torch.cat([t.expand_as(size), size], -1).detach()
 
 
 class RefineLayer(nn.Module):
@@ -196,8 +196,8 @@ class RefineLayer(nn.Module):
         maps: ImageMaps,
         frame: SceneFrame,
     ) -> torch.Tensor:
-        """q (B*K, G, d); where the Gaussians start: p (B, K, G, 3), box coordinates before tanh, and
-        the Gaussians (B, K, G, ...) -> q (B*K, G, d)."""
+        """q (B, K, G, d); where the Gaussians start: p (B, K, G, 3), box coordinates before tanh, and
+        the Gaussians (B, K, G, ...) -> q (B, K, G, d)."""
         q = q + self.lifter(q, gaussians, maps, frame)
         return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
 
@@ -248,13 +248,13 @@ class GridLayer(nn.Module):
         refine_t: torch.Tensor,
         refine: Gaussians,
     ) -> torch.Tensor:
-        """Cells: q (B*K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
-        refine stage's q (B*K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B*K, M, d)."""
+        """Cells: q (B, K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
+        refine stage's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
         q = q + self.lifter(q, gaussians, maps, frame)
         h, kv = self.norm_q(q), self.norm_kv(refine_q)
         pos = self.pos_embed(position_input(t, gaussians, box))
         pos_refine = self.pos_embed(position_input(refine_t, refine, box))
-        q = q + self.cross_attn(h + pos, kv + pos_refine, kv, need_weights=False)[0]
+        q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
         return q + self.mlp(self.norm_mlp(q))
 
 
@@ -297,13 +297,11 @@ class ObjectDecoder(nn.Module):
         [the sketch, the refine, the grid (the final ones)]; the boxes (B, K); the presence (B, K); scene frame."""
         box, colour = self.region(slots, maps, frame)
         presence = slot_presence(maps.attn[:, 1:])
-        slots = slots.flatten(0, 1)  # the features per slot (B*K); everything else per scene (B, K)
-
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, colour, presence, frame, p)
-        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[:, None]
+        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[..., None, :]
         cells = self.grid_cells(box)
         q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p_refine), refine)
         grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)

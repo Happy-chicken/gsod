@@ -45,6 +45,12 @@ def shift_colour(base: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(torch.logit(base.clamp(0.02, 0.98)) + residual)
 
 
+def attend(attn: nn.MultiheadAttention, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Attention within each set: q (..., N, d), k, v (..., M, d), any leading dims -> (..., N, d)."""
+    out = attn(q.flatten(0, -3), k.flatten(0, -3), v.flatten(0, -3), need_weights=False)[0]
+    return out.unflatten(0, q.shape[:-2])
+
+
 class TransformerLayer(nn.Module):
     """Self-attention among a set of tokens (pos, if given, added to queries and keys: DAB-DETR's
     positional queries), then an FFN; pre-norm."""
@@ -57,8 +63,8 @@ class TransformerLayer(nn.Module):
         self.mlp = mlp(d_model, FFN_RATIO * d_model, d_model, act=nn.GELU)
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
-        """x (B, N, d), pos (B, N, d) -> (B, N, d)."""
+        """x (..., N, d), pos (..., N, d) -> (..., N, d)."""
         h = self.norm_self(x)
         qk = h if pos is None else h + pos
-        x = x + self.self_attn(qk, qk, h, need_weights=False)[0]
+        x = x + attend(self.self_attn, qk, qk, h)
         return x + self.mlp(self.norm_mlp(x))
