@@ -20,7 +20,7 @@ class LossConfig:
     opacity: float = 0.01  # mean object opacity, refine and grid (only what the views need stays opaque)
     entropy: float = 0.01  # binary entropy of each pixel's object weight (all object or all background)
     adv: float = 0.0  # non-saturating GAN, renders vs images (uORF); 0 = no discriminator
-    r1: float = 10.0  # R1 penalty on the discriminator at the images
+    r1: float = 10.0  # R1 penalty on the discriminator at the images (lazy: every R1_EVERY steps, in train.py)
 
 
 @dataclass

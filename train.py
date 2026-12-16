@@ -28,18 +28,21 @@ from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import evaluate
 from gsod.eval.report import WANDB_PROJECT, grouped_metrics, wandb_media
 from gsod.model import build_model
+from gsod.model.discriminator import Discriminator
 from gsod.model.gsod import GSODModel
-from gsod.model.losses import GSODLoss
+from gsod.model.losses import GSODLoss, critic_loss, r1_penalty
 from gsod.utils.io import load_networks, save_networks
 from gsod.utils.schedule import cosine
 
 IMAGE_SCENES = 4
 CRITIC_LR = 1e-3  # the discriminator's Adam (uORF's), no schedule
 CRITIC_BETAS = (0.0, 0.9)
+R1_EVERY = 16  # lazy R1: every R1_EVERY steps, weighted by R1_EVERY (StyleGAN2, uORF)
 
 
 class GSODTraining(L.LightningModule):
-    """View 0 is a random view of the scene; the others are novel views."""
+    """View 0 is a random view of the scene; the others are novel views. With adv > 0, each step first trains
+    the discriminator on that step's renders, then the model (uORF's alternation)."""
 
     def __init__(
         self,
@@ -54,9 +57,11 @@ class GSODTraining(L.LightningModule):
         best_psnr: float = float("-inf"),
     ):
         super().__init__()
+        self.automatic_optimization = False  # two optimizers with a discriminator; clipping by hand
         self.model = model
         self.cfg = cfg
-        self.criterion = GSODLoss(cfg.loss)
+        self.critic = Discriminator(cfg.dataset_image_size) if cfg.loss.adv > 0 else None
+        self.criterion = GSODLoss(cfg.loss, self.critic)
         self.val_set = val_set
         self.monitor_set = monitor_set
         self.steps_per_epoch = steps_per_epoch
@@ -72,19 +77,20 @@ class GSODTraining(L.LightningModule):
         return self.start_epoch + self.current_epoch
 
     def configure_optimizers(self):
+        opt = torch.optim.Adam(self.model.parameters(), lr=self.cfg.lr)
         start = self.start_epoch * self.steps_per_epoch
-        groups = [{"params": self.model.parameters()}]
-        factors = [lambda i: _lr_factor(self.cfg, (start + i + 1) / self.steps_per_epoch)]
-        if self.criterion.critic is not None:
-            groups.append({"params": self.criterion.critic.parameters(), "lr": CRITIC_LR, "betas": CRITIC_BETAS})
-            factors.append(lambda i: 1.0)
-        opt = torch.optim.Adam(groups, lr=self.cfg.lr)
-        schedule = torch.optim.lr_scheduler.LambdaLR(opt, factors)
-        return [opt], [{"scheduler": schedule, "interval": "step"}]
+        schedule = torch.optim.lr_scheduler.LambdaLR(
+            opt,
+            lambda i: _lr_factor(self.cfg, (start + i + 1) / self.steps_per_epoch),
+        )
+        opts = [opt]
+        if self.critic is not None:
+            opts.append(torch.optim.Adam(self.critic.parameters(), lr=CRITIC_LR, betas=CRITIC_BETAS))
+        return opts, [{"scheduler": schedule, "interval": "step"}]
 
     def _critics(self) -> dict[str, torch.nn.Module]:
-        """The loss's networks (checkpoint files): the discriminator, if any."""
-        return {} if self.criterion.critic is None else {"Discriminator": self.criterion.critic}
+        """The networks outside the model (checkpoint files): the discriminator, if any."""
+        return {} if self.critic is None else {"Discriminator": self.critic}
 
     def on_fit_start(self) -> None:
         if self.resume is not None:
@@ -107,22 +113,39 @@ class GSODTraining(L.LightningModule):
         scenes = torch.arange(b, device=views[0].device)[:, None]
         return tuple(x[scenes, orders] for x in views)
 
-    def training_step(self, item: dict, batch_idx: int) -> torch.Tensor:
+    def training_step(self, item: dict, batch_idx: int) -> None:
         images, cams, ks = self._shuffle_views(item["images"], item["cam2world"], item["intrinsics"])
         # Batches seen. Noise annealed by scenes seen.
         step = self.epoch * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
         outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
+        opt, *critic_opt = self.optimizers() if self.critic is not None else [self.optimizers()]
+        if critic_opt and progress >= self.cfg.loss.late_start:
+            # The plain optimizer: global_step counts the model's steps only.
+            self._critic_step(critic_opt[0].optimizer, images.flatten(0, 1), outputs.rendered.rgb.flatten(0, 1), step)
         loss, terms = self.criterion(outputs, images, progress)
         for name, value in terms.items():
             self.log(f"train/{name}", value, prog_bar=name == "recon", batch_size=1)
-        return loss
-
-    def on_before_optimizer_step(self, optimizer) -> None:
-        """Clip the model's gradients; log the norm before clipping (one GPU op, no sync)."""
+        opt.zero_grad()
+        self.manual_backward(loss)
+        # Clip the model's gradients; log the norm before clipping (one GPU op, no sync).
         max_norm = self.cfg.grad_clip if self.cfg.grad_clip > 0 else float("inf")
         self.log("train/grad_norm", torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm), batch_size=1)
+        opt.step()
+        self.lr_schedulers().step()
+
+    def _critic_step(self, opt: torch.optim.Optimizer, real: torch.Tensor, fake: torch.Tensor, step: int) -> None:
+        """One discriminator step on images and renders (N, 3, H, W); lazy R1 every R1_EVERY steps."""
+        loss = critic_loss(self.critic, real, fake)
+        self.log("train/critic", loss.detach(), batch_size=1)
+        if step % R1_EVERY == 0:
+            r1 = r1_penalty(self.critic, real)
+            self.log("train/r1", r1.detach(), batch_size=1)
+            loss = loss + self.cfg.loss.r1 / 2 * R1_EVERY * r1
+        opt.zero_grad()
+        self.manual_backward(loss)
+        opt.step()
 
     def on_train_epoch_end(self) -> None:
         epoch = self.epoch + 1  # this epoch is done

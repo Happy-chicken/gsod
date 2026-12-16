@@ -5,7 +5,7 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
           aux_refine), each with the same weight as the final one (DETR's aux losses)
         + box * mean object box half size + opacity * mean opacity of the refine and the grid
         + entropy * mean binary entropy of each pixel's object weight
-        + adv * non-saturating GAN on every view's render, with its discriminator's own loss and R1 (uORF),
+        + adv * non-saturating GAN on every view's render (uORF; the discriminator trained apart, critic_loss),
           all four from late_start of training on
 """
 
@@ -68,14 +68,16 @@ def photometric(rendered: torch.Tensor, images: torch.Tensor) -> tuple[torch.Ten
     return F.mse_loss(2.0 * rendered - 1.0, 2.0 * images - 1.0), 1.0 - ssim(rendered, images)
 
 
-def critic_loss(critic: Discriminator, real: torch.Tensor, fake: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Images and renders (N, 3, H, W), no gradient to either -> the discriminator's non-saturating loss,
-    its R1 penalty (squared gradient norm at the images)."""
+def critic_loss(critic: Discriminator, real: torch.Tensor, fake: torch.Tensor) -> torch.Tensor:
+    """Images and renders (N, 3, H, W) -> the discriminator's logistic loss; no gradient to the renders."""
+    return F.softplus(critic(fake.detach())).mean() + F.softplus(-critic(real)).mean()
+
+
+def r1_penalty(critic: Discriminator, real: torch.Tensor) -> torch.Tensor:
+    """Images (N, 3, H, W) -> the squared gradient norm of the discriminator at them (R1)."""
     real = real.detach().requires_grad_(True)
-    logits = critic(real)
-    (grad,) = torch.autograd.grad(logits.sum(), real, create_graph=True)
-    loss = F.softplus(critic(fake.detach())).mean() + F.softplus(-logits).mean()
-    return loss, grad.square().flatten(1).sum(1).mean()
+    (grad,) = torch.autograd.grad(critic(real).sum(), real, create_graph=True)
+    return grad.square().flatten(1).sum(1).mean()
 
 
 def fool(critic: Discriminator, fake: torch.Tensor) -> torch.Tensor:
@@ -85,12 +87,12 @@ def fool(critic: Discriminator, fake: torch.Tensor) -> torch.Tensor:
 
 
 class GSODLoss(nn.Module):
-    """The loss; holds the discriminator when adv > 0 (trained by the same step: it gets only its own loss)."""
+    """The model's loss; critic: the discriminator the adv term fools (None when adv = 0)."""
 
-    def __init__(self, cfg: LossConfig):
+    def __init__(self, cfg: LossConfig, critic: Discriminator | None = None):
         super().__init__()
         self.cfg = cfg
-        self.critic = Discriminator() if cfg.adv > 0 else None
+        self.critic = critic
 
     def forward(
         self, outputs: ModelOutput, images: torch.Tensor, progress: float = 1.0
@@ -119,10 +121,8 @@ class GSODLoss(nn.Module):
                 terms["entropy"] = pixel_entropy(outputs.rendered.object_alpha)
                 weights["entropy"] = cfg.entropy
             if self.critic is not None:  # renders as real as the images (uORF)
-                fake, real = outputs.rendered.rgb.flatten(0, 1), images.flatten(0, 1)
-                terms["adv"] = fool(self.critic, fake)
-                terms["critic"], terms["r1"] = critic_loss(self.critic, real, fake)
-                weights.update(adv=cfg.adv, critic=1.0, r1=cfg.r1 / 2)
+                terms["adv"] = fool(self.critic, outputs.rendered.rgb.flatten(0, 1))
+                weights["adv"] = cfg.adv
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
