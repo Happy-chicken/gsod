@@ -37,7 +37,7 @@ from gsod.utils.schedule import cosine
 IMAGE_SCENES = 4
 CRITIC_LR = 1e-3  # the discriminator's Adam (uORF's), no schedule
 CRITIC_BETAS = (0.0, 0.9)
-R1_EVERY = 16  # lazy R1: every R1_EVERY steps, weighted by R1_EVERY (StyleGAN2, uORF)
+R1_EVERY = 32  # R1 every R1_EVERY steps, its own step, weight r1 unscaled (uORF)
 
 
 class GSODTraining(L.LightningModule):
@@ -136,16 +136,18 @@ class GSODTraining(L.LightningModule):
         self.lr_schedulers().step()
 
     def _critic_step(self, opt: torch.optim.Optimizer, real: torch.Tensor, fake: torch.Tensor, step: int) -> None:
-        """One discriminator step on images and renders (N, 3, H, W); lazy R1 every R1_EVERY steps."""
+        """One discriminator step on images and renders (N, 3, H, W); every R1_EVERY steps an R1 step too."""
         loss = critic_loss(self.critic, real, fake)
         self.log("train/critic", loss.detach(), batch_size=1)
-        if step % R1_EVERY == 0:
-            r1 = r1_penalty(self.critic, real)
-            self.log("train/r1", r1.detach(), batch_size=1)
-            loss = loss + self.cfg.loss.r1 / 2 * R1_EVERY * r1
         opt.zero_grad()
         self.manual_backward(loss)
         opt.step()
+        if step % R1_EVERY == 0:
+            r1 = r1_penalty(self.critic, real)
+            self.log("train/r1", r1.detach(), batch_size=1)
+            opt.zero_grad()
+            self.manual_backward(self.cfg.loss.r1 * r1)
+            opt.step()
 
     def on_train_epoch_end(self) -> None:
         epoch = self.epoch + 1  # this epoch is done
