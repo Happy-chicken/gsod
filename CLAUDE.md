@@ -15,6 +15,7 @@ decoders, the Cameras for the splatter.
 ## Rules
 
 * Docstrings and comments are short: one or two lines saying the inputs, outputs and the point. No long explanations.
+  Say what the code does, not where it comes from: no "as uORF", "uORF's", "like X", "X-style".
 * No new config fields or CLI flags, except loss weights, which all live in `LossConfig`; hardcode other values as
   named constants (no bare magic numbers).
 * Don't run training or the model; check changes statically (`ruff check --select F`, lines ≤ 120, grep for leftovers).
