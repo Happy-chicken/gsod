@@ -1,4 +1,4 @@
-"""uORF's discriminator (its StyleGAN2 variant, ndf 64) on one random PATCH x PATCH crop per image: an image ->
+"""A residual discriminator on one random PATCH x PATCH crop per image: an image ->
 one realism logit. Equalised learning rate, average-pool downsampling, residual blocks, minibatch stddev."""
 
 from __future__ import annotations
@@ -9,9 +9,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-PATCH = 64  # each image judged on one random PATCH x PATCH crop (uORF's supervision size)
-WIDTHS = {64: 32, 32: 64, 16: 64, 8: 128, 4: 128}  # feature side -> channels (uORF's, ndf 64)
-GAIN = 1.4  # uORF's gain after each block (about sqrt(2))
+PATCH = 64  # each image judged on one random PATCH x PATCH crop
+WIDTHS = {64: 32, 32: 64, 16: 64, 8: 128, 4: 128}  # feature side -> channels
+GAIN = 1.4  # gain after each block (about sqrt(2))
 LEAKY_SLOPE = 0.2
 STDDEV_GROUP = 4  # images per minibatch-stddev group
 
@@ -42,7 +42,7 @@ class EqualLinear(nn.Module):
 
 
 class ConvLayer(nn.Sequential):
-    """[2x2 average pool,] conv [, leaky ReLU]; padding as uORF's (1 by default, the 1x1 first layer's too)."""
+    """[2x2 average pool,] conv [, leaky ReLU]; padding 1 by default (the 1x1 first layer's too)."""
 
     def __init__(self, c_in: int, c_out: int, kernel: int, down: bool = False, act: bool = True, padding: int = 1):
         layers: list[nn.Module] = [nn.AvgPool2d(2)] if down else []

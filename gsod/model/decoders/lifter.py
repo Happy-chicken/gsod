@@ -1,4 +1,4 @@
-"""PixelLifter: the refine layers' read of view 0, Deformable DETR's attention on GaussianFormer's 3D
+"""PixelLifter: the refine layers' read of view 0, deformable attention from 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's ResUNet) and
 rgb and its slot's ownership there (an input, not a gate: it sees every pixel)."""

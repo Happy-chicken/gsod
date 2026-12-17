@@ -2,10 +2,10 @@
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
-          aux_refine), each with the same weight as the final one (DETR's aux losses)
+          aux_refine), each with the same weight as the final one
         + box * mean object box half size + opacity * mean opacity of the refine and the grid
         + entropy * mean binary entropy of each pixel's object weight
-        + adv * non-saturating GAN on every view's render (uORF; the discriminator trained apart, critic_loss),
+        + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss),
           all four from late_start of training on
 """
 
@@ -49,7 +49,7 @@ def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -
 
 def opacity_l1(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
     """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean opacity before presence, slots
-    weighted by presence: presses every Gaussian down, so only those the views need stay opaque (3DGS-MCMC)."""
+    weighted by presence: presses every Gaussian down, so only those the views need stay opaque."""
     o = opacity / presence[..., None].clamp_min(1e-6)
     return (presence * o.mean(-1)).sum() / presence.sum().clamp_min(1e-6)
 
@@ -122,7 +122,7 @@ class GSODLoss(nn.Module):
             if cfg.entropy > 0:  # each pixel all object or all background: thin parts solid for the masks
                 terms["entropy"] = pixel_entropy(outputs.rendered.object_alpha)
                 weights["entropy"] = cfg.entropy
-            if self.critic is not None:  # renders as real as the images (uORF)
+            if self.critic is not None:  # renders as real as the images
                 terms["adv"] = fool(self.critic, outputs.rendered.rgb.flatten(0, 1))
                 weights["adv"] = cfg.adv
         total = sum(weights[name] * value for name, value in terms.items())

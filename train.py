@@ -35,14 +35,14 @@ from gsod.utils.io import load_networks, save_networks
 from gsod.utils.schedule import cosine
 
 IMAGE_SCENES = 4
-CRITIC_LR = 1e-3  # the discriminator's Adam (uORF's), no schedule
+CRITIC_LR = 1e-3  # the discriminator's Adam, no schedule
 CRITIC_BETAS = (0.0, 0.9)
-R1_EVERY = 32  # R1 every R1_EVERY steps, its own step, weight r1 unscaled (uORF)
+R1_EVERY = 32  # R1 every R1_EVERY steps, its own step, weight r1 unscaled
 
 
 class GSODTraining(L.LightningModule):
     """View 0 is a random view of the scene; the others are novel views. With adv > 0, each step first trains
-    the discriminator on that step's renders, then the model (uORF's alternation)."""
+    the discriminator on that step's renders, then the model."""
 
     def __init__(
         self,

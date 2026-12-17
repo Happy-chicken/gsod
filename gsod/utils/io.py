@@ -1,4 +1,4 @@
-"""Checkpoints (uORF layout: {suffix}_net_{name}.pth) and a PNG writer."""
+"""Checkpoints ({suffix}_net_{name}.pth) and a PNG writer."""
 
 from __future__ import annotations
 

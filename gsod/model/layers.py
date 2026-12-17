@@ -52,8 +52,8 @@ def attend(attn: nn.MultiheadAttention, q: torch.Tensor, k: torch.Tensor, v: tor
 
 
 class TransformerLayer(nn.Module):
-    """Self-attention among a set of tokens (pos, if given, added to queries and keys: DAB-DETR's
-    positional queries), then an FFN; pre-norm."""
+    """Self-attention among a set of tokens (pos, if given, added to queries and
+    keys), then an FFN; pre-norm."""
 
     def __init__(self, d_model: int, n_heads: int):
         super().__init__()

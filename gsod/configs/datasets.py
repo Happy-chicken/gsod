@@ -38,7 +38,7 @@ class RoomDiverseConfig(BaseConfig):
     test_root: str | None = "data/room_diverse/room_diverse_test"
     num_slots: int = 5
     input_size: int = 128
-    loss: LossConfig = field(default_factory=lambda: LossConfig(adv=0.05))  # GAN as uORF on Room-Diverse
+    loss: LossConfig = field(default_factory=lambda: LossConfig(adv=0.05))  # GAN on Room-Diverse
 
 
 @dataclass

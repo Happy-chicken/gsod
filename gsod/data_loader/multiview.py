@@ -1,4 +1,4 @@
-"""Multi-view scenes in a flat directory (uORF format): ``*sc0000*.png``
+"""Multi-view scenes in a flat directory: ``*sc0000*.png``
 with ``_RT.txt`` (cam2world), optional ``_intrinsics.txt`` and ``_mask.png``."""
 
 from __future__ import annotations

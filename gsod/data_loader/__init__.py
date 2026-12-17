@@ -1,4 +1,4 @@
-"""Datasets: multi-view scenes in flat directories (uORF format: CLEVR-567,
+"""Datasets: multi-view scenes in flat directories (CLEVR-567,
 Room-*), one item per scene."""
 
 from __future__ import annotations
