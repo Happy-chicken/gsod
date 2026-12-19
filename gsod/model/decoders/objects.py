@@ -250,7 +250,7 @@ class Cells(NamedTuple):
         mass = F.max_pool3d(mass.view(-1, 1, s, s, s), 3, stride=1, padding=1).view_as(mass)
         mass = torch.gather(mass, 2, self.index(self.center))
         order = gate.detach().argsort(-1, descending=True)
-        return take(order, take(mass, order).argsort(-1, descending=True, stable=True))
+        return take(order, take(mass, order).argsort(dim=-1, descending=True, stable=True))
 
     def children(self, idx: torch.Tensor) -> Cells:
         """The cells at idx (B, K, n) -> their 8 children each (B, K, 8n), the next level."""
