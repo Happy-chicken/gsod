@@ -28,10 +28,10 @@ from gsod.structures.gaussians import IDENTITY_QUAT
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Octree in each box, from the box (1 cell per side) down: cells split at each level, sides 1, 2, 4, 8 (the rest
-# stay leaves); the finest level's cells per side, all leaves.
-SPLITS = (1, 8, 32, 160)
-FINE_SIDE = 2 ** len(SPLITS)
+# Octree in each box: the first level's cells per side (all made); cells split at each level, sides 4 and 8, where
+# the refine's opacity is densest (the rest stay leaves); the finest level's cells per side, all leaves.
+ROOT_SIDE, SPLITS = 4, (32, 160)
+FINE_SIDE = ROOT_SIDE * 2 ** len(SPLITS)
 # How far a cell's Gaussian may move (cells); its opacity at first (low: many faint cells stack along a ray);
 # frequency bands of the cells' position encoding; a cell's occupancy at first (near 1: products over its
 # ancestors stay high).
@@ -230,10 +230,38 @@ class Cells(NamedTuple):
     side: int
 
 
+def box_grid(side: int) -> torch.Tensor:
+    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
+    c = (torch.arange(side) + 0.5) / side * 2 - 1
+    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
+
+
+def cell_index(t: torch.Tensor, side: int) -> torch.Tensor:
+    """Box coordinates (..., 3) -> the index of the side^3 cell holding each point (...)."""
+    i = ((t + 1) / 2 * side).long().clamp(0, side - 1)
+    return (i[..., 0] * side + i[..., 1]) * side + i[..., 2]
+
+
+def refine_mass(cells: Cells, refine_t: torch.Tensor, refine: Gaussians) -> torch.Tensor:
+    """Cells; the refine's box coordinates (B, K, G, 3) and Gaussians -> the refine's opacity in each cell and its
+    neighbours (B, K, N), no gradient: where the object is, to split."""
+    s = cells.side
+    opacity = refine.opacity.detach()
+    mass = opacity.new_zeros(*opacity.shape[:2], s**3).scatter_add_(2, cell_index(refine_t.detach(), s), opacity)
+    mass = F.max_pool3d(mass.view(-1, 1, s, s, s), 3, stride=1, padding=1).view_as(mass)
+    return torch.gather(mass, 2, cell_index(cells.t, s))
+
+
 def take(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     """x (B, K, N, ...), idx (B, K, n) -> x at idx along dim 2 (B, K, n, ...)."""
     idx = idx.view(*idx.shape, *(1,) * (x.dim() - 3)).expand(*idx.shape, *x.shape[3:])
     return torch.gather(x, 2, idx)
+
+
+def split_order(mass: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """The refine's mass and the cells' gates (B, K, N) -> the cells, most mass first, ties by gate (B, K, N)."""
+    order = gate.detach().argsort(-1, descending=True)
+    return take(order, take(mass, order).argsort(-1, descending=True, stable=True))
 
 
 class GridLayer(nn.Module):
@@ -300,11 +328,12 @@ class ObjectDecoder(nn.Module):
         signs = torch.tensor([-1.0, 1.0])
         octants = torch.stack(torch.meshgrid(signs, signs, signs, indexing="ij"), -1).flatten(0, 2)
         self.register_buffer("octants", octants, persistent=False)  # a child's direction from its parent (8, 3)
+        self.register_buffer("root", box_grid(ROOT_SIDE), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
         self.grid_slot = nn.Linear(z_dim, d)
         self.grid_layer = GridLayer(z_dim, d)  # every level's, as the head and the occupancy
         self.grid_head = GridHead(d)
-        self.occupancy = nn.Linear(d, 1)  # a cell's: anything in it, multiplies its and its descendants' opacity
+        self.occupancy = nn.Linear(d, 1)  # a cell's: anything in it, gates its and its descendants' opacity
         with torch.no_grad():
             self.occupancy.weight.zero_()
             self.occupancy.bias.fill_(logit(OCCUPANCY_INIT))
@@ -322,14 +351,14 @@ class ObjectDecoder(nn.Module):
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, colour, presence[..., None], frame, p)
         refined = (q, torch.tanh(p_refine), refine)
-        t = presence.new_zeros(*presence.shape, 1, 3)  # the root cell: the whole box (B, K, 1, 3)
+        t = self.root.expand(*presence.shape, -1, -1)  # the first level's cells (B, K, N, 3)
         q = self.grid_embed(positional_encoding(t, GRID_PE_BANDS)) + self.grid_slot(slots)[..., None, :]
         above = presence[..., None]  # presence x the ancestors' occupancy (B, K, N)
         leaves = []
         for level, n_split in enumerate(SPLITS):
-            side = 2**level
+            side = ROOT_SIDE * 2**level
             q, gate, gaussians = self.level(q, Cells(t, side), above, box, colour, maps, frame, refined)
-            order = self.split_order(gate)
+            order = split_order(refine_mass(Cells(t, side), *refined[1:]), gate)
             split, rest = order[..., :n_split], order[..., n_split:]
             if rest.shape[-1]:
                 leaves.append(gaussians.map(lambda v: take(v, rest)))
@@ -355,13 +384,6 @@ class ObjectDecoder(nn.Module):
         q = self.grid_layer(q, cells.t, self.grid_cells(box, cells), box, maps, frame, *refined)
         gate = above * torch.sigmoid(self.occupancy(q)[..., 0])
         return q, gate, self.grid_head(q, box, colour, gate, frame, cells)[0]
-
-    def split_order(self, gate: torch.Tensor) -> torch.Tensor:
-        """Gates (B, K, N) -> the cells, most occupied first (B, K, N); Gumbel-perturbed in training."""
-        score = gate.detach().clamp_min(1e-12).log()
-        if self.training:
-            score = score - torch.empty_like(score).exponential_().log()  # + Gumbel noise
-        return score.argsort(-1, descending=True)
 
     def grid_cells(self, box: ObjectBox, cells: Cells) -> Gaussians:
         """Boxes (B, K), cells -> a Gaussian per cell (B, K, N, ...): at its centre, half a cell wide, where
