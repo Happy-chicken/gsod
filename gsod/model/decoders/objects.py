@@ -259,8 +259,9 @@ class Cells(NamedTuple):
         center = take(self.center, idx)[..., None, :] + octants / (2 * self.side)
         return Cells(center.flatten(2, 3), 2 * self.side)
 
-    def gaussians(self, box: ObjectBox) -> Gaussians:
-        """Boxes (B, K) -> a Gaussian per cell (B, K, N, ...): at its centre, half a cell wide, where it reads."""
+    def footprint(self, box: ObjectBox) -> Gaussians:
+        """Boxes (B, K) -> each cell's extent as a Gaussian (B, K, N, ...): at its centre, half a cell wide; where
+        the lifter reads, not rendered."""
         mu = box.point_at(self.center)
         return Gaussians(
             mu=mu,
@@ -389,6 +390,6 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, Gaussians]:
         """An octree level: cells' q (B, K, N, d), above (B, K, N); the refine's q, box coordinates, Gaussians
         -> q, gate = above x occupancy (B, K, N), the cells' Gaussians (B, K, N, ...)."""
-        q = self.grid_layer(q, cells.center, cells.gaussians(box), box, maps, frame, *refined)
+        q = self.grid_layer(q, cells.center, cells.footprint(box), box, maps, frame, *refined)
         gate = above * torch.sigmoid(self.occupancy(q)[..., 0])
         return q, gate, self.grid_head(q, box, colour, gate, frame, cells)[0]
