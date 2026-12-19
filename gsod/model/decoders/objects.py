@@ -230,8 +230,8 @@ class Cells(NamedTuple):
     side: int
 
     @classmethod
-    def tiling(cls, side: int, like: torch.Tensor) -> Cells:
-        """side^3 cells tiling the box, for each slot of like (B, K)."""
+    def root(cls, side: int, like: torch.Tensor) -> Cells:
+        """The octree's first level: side^3 cells tiling the box, for each slot of like (B, K)."""
         c = (torch.arange(side, device=like.device, dtype=like.dtype) + 0.5) / side * 2 - 1
         center = torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
         return cls(center.expand(*like.shape, -1, -1), side)
@@ -360,7 +360,7 @@ class ObjectDecoder(nn.Module):
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, colour, presence[..., None], frame, p)
         refined = (q, torch.tanh(p_refine), refine)
-        cells = Cells.tiling(ROOT_SIDE, presence)
+        cells = Cells.root(ROOT_SIDE, presence)
         q = self.grid_embed(positional_encoding(cells.center, GRID_PE_BANDS)) + self.grid_slot(slots)[..., None, :]
         above = presence[..., None]  # presence x the ancestors' occupancy (B, K, N)
         leaves = []
