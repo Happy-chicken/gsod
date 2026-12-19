@@ -30,7 +30,7 @@ class BaseConfig:
     z_dim: int = 64
     num_slots: int = 6  # background + K-1 objects
     attn_iter: int = 3
-    gaussians_per_slot: int = 128  # sketch / refine; then GRID_SIDE^3 grid Gaussians
+    gaussians_per_slot: int = 128  # sketch / refine; then the octree's leaves
     decoder_hidden_dim: int = 128
     near: float = 0.1
 

@@ -5,8 +5,8 @@ batch of scenes at once.
                               and colours: the ImageMaps both decoders read, in view 0's frame
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
-                              (slot alone), the refine (reading view 0), the grid
-                              (a Gaussian per cell of a grid tiling the box)
+                              (slot alone), the refine (reading view 0), the octree
+                              (a Gaussian per leaf of cells split from the box down)
     bg_decoder                background slot -> flat Gaussians on the floor
     render (renderer.py)      all Gaussians blended together; in training, the earlier
                               stages rendered for the aux losses
@@ -64,7 +64,7 @@ class GSODModel(nn.Module):
         near: float,
     ):
         """num_slots: K, the background slot included; gaussians_per_slot: sketch / refine Gaussians per slot
-        (GRID_SIDE^3 grid Gaussians per slot in the end)."""
+        (the octree's leaves per slot in the end)."""
         super().__init__()
         self.image_size = tuple(image_size)
         self.input_size = input_size
@@ -104,7 +104,7 @@ class GSODModel(nn.Module):
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
         background = self.bg_decoder(bg_slot, maps, frame).place(frame)
-        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
+        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the octree
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)
         return ModelOutput(stages, background, rendered, attn, frame, box, presence)

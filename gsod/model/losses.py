@@ -3,7 +3,7 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_refine), each with the same weight as the final one
-        + box * mean object box half size + opacity * mean opacity of the refine and the grid
+        + box * mean object box half size + opacity * mean opacity of the refine and the octree
         + entropy * mean binary entropy of each pixel's object weight
         + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss),
           all four from late_start of training on
