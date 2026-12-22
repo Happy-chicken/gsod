@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from gsod.structures import Cameras, Gaussians
 from gsod.utils.splatter import splat
 
-# Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
+# Views the earlier stages' renders (the sketch) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others).
 AUX_VIEWS = 2
 

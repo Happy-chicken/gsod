@@ -5,11 +5,10 @@ batch of scenes at once.
                               and colours: the ImageMaps both decoders read, in view 0's frame
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
-                              (slot alone), the refine (reading view 0), the octree
-                              (a Gaussian per leaf of cells split from the box down)
+                              (slot alone), the refine (reading view 0)
     bg_decoder                background slot -> flat Gaussians on the floor
-    render (renderer.py)      all Gaussians blended together; in training, the earlier
-                              stages rendered for the aux losses
+    render (renderer.py)      all Gaussians blended together; in training, the sketch
+                              rendered for the aux loss
 
 Decoders work in view 0's scene frame (structures/frame.py). Slot 0 is the
 background.
@@ -63,8 +62,7 @@ class GSODModel(nn.Module):
         decoder_hidden_dim: int,
         near: float,
     ):
-        """num_slots: K, the background slot included; gaussians_per_slot: sketch / refine Gaussians per slot
-        (the octree's leaves per slot in the end)."""
+        """num_slots: K, the background slot included; gaussians_per_slot: Gaussians per slot (sketch and refine)."""
         super().__init__()
         self.image_size = tuple(image_size)
         self.input_size = input_size
@@ -104,7 +102,7 @@ class GSODModel(nn.Module):
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
         background = self.bg_decoder(bg_slot, maps, frame).place(frame)
-        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the octree
+        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)
         return ModelOutput(stages, background, rendered, attn, frame, box, presence)
