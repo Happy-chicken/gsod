@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from gsod.configs.base import BaseConfig, LossConfig
+from gsod.configs.base import BaseConfig
 
 
 @dataclass
@@ -38,7 +38,6 @@ class RoomDiverseConfig(BaseConfig):
     test_root: str | None = "data/room_diverse/room_diverse_test"
     num_slots: int = 5
     input_size: int = 128
-    loss: LossConfig = field(default_factory=lambda: LossConfig(adv=0.05))  # GAN on Room-Diverse
 
 
 @dataclass
