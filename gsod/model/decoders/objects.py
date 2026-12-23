@@ -1,9 +1,11 @@
 """Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, in two stages
-(sketch, grid), each with its own render; opacity is gated by the slot's attention area (presence)."""
+(sketch, grid), each with its own render; opacity is gated by the slot's attention area (presence), the grid's also
+by the sketch."""
 
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -24,12 +26,15 @@ from gsod.model.layers import (
 from gsod.structures import Gaussians, ObjectBox, SceneFrame
 from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
+from gsod.utils.rotations import quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
 # Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
 # GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
 GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
+# The sketch Gaussians' size in the grid's gate, times their own (room for what the sketch misses at its edges).
+GATE_SPREAD = 2.0
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -238,6 +243,19 @@ class GridHead(SketchHead):
         return box.half_spans()[..., None, :] / GRID_SIDE
 
 
+def sketch_gate(points: torch.Tensor, sketch: Gaussians, presence: torch.Tensor) -> torch.Tensor:
+    """Points (B, K, N, 3), the slots' sketch Gaussians (B, K, G, ...) and presence (B, K) -> how much of the sketch
+    is at each point (B, K, N) in [0, 1]: 1 - prod(1 - opacity * exp(-d^2 / 2)), presence left out of opacity."""
+    eye = torch.eye(3, device=points.device, dtype=points.dtype)
+    axes = quat_rotate(sketch.quat[..., None, :].expand(*sketch.quat.shape[:-1], 3, 4), eye.expand(*sketch.mu.shape, 3))
+    whiten = axes / (GATE_SPREAD * sketch.scale)[..., None]  # (B, K, G, 3, 3): offsets -> std devs along the axes
+    centre = torch.einsum("...gij,...gj->...gi", whiten, sketch.mu)
+    d = torch.einsum("...gij,...nj->...ngi", whiten, points) - centre[..., None, :, :]  # (B, K, N, G, 3)
+    opacity = sketch.opacity / presence[..., None].clamp_min(1e-6)
+    covered = opacity[..., None, :] * torch.exp(-0.5 * d.square().sum(-1))
+    return -torch.expm1(torch.log1p(-covered.clamp(max=1 - 1e-6)).sum(-1))
+
+
 class ObjectDecoder(nn.Module):
     """Object slots -> Gaussians, scene frame."""
 
@@ -266,6 +284,8 @@ class ObjectDecoder(nn.Module):
         cells = self.grid_cells(box)
         q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p), sketch)
         grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)
+        # Only where the slot's sketch is; with its gradient: the final render shapes the sketch, so the slot, too.
+        grid = replace(grid, opacity=grid.opacity * sketch_gate(grid.mu, sketch, presence))
         return [sketch, grid], box, presence
 
     def grid_cells(self, box: ObjectBox) -> Gaussians:
