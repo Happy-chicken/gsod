@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.lifter import PixelLifter
+from gsod.model.decoders.lifter import PixelLifter, sample_own_pixels
 from gsod.model.decoders.maps import ImageMaps
 from gsod.model.layers import (
     FFN_RATIO,
@@ -240,8 +240,8 @@ class Cells(NamedTuple):
     used: torch.Tensor
 
     def footprint(self, box: ObjectBox) -> Gaussians:
-        """Boxes (B, K) -> each cell's extent as a Gaussian (B, K, N, ...): at its centre, half a cell wide; where
-        the lifter reads, not rendered."""
+        """Boxes (B, K) -> each cell's extent as a Gaussian (B, K, N, ...): at its centre, half a cell wide;
+        not rendered."""
         mu = box.point_at(self.center)
         return Gaussians(
             mu=mu,
@@ -306,12 +306,13 @@ def split_cells(grid: torch.Tensor, octants: torch.Tensor, peak: torch.Tensor) -
 
 
 class GridLayer(nn.Module):
-    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> + what each
-    cell reads of view 0 (PixelLifter) -> FFN; pre-norm. Linear in the number of cells."""
+    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> + what
+    each cell reads of view 0, at its centre only (its neighbours read around it) -> FFN; pre-norm. Linear in the
+    number of cells."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS)
+        self.read = nn.Linear(z_dim + 4, d)  # a pixel's [features, rgb, ownership]
         self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
         self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
         self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
@@ -336,7 +337,7 @@ class GridLayer(nn.Module):
         pos = self.pos_embed(position_input(cells.center, footprint, box))
         pos_refine = self.pos_embed(position_input(refine_t, refine, box))
         q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
-        q = q + self.lifter(q, footprint, maps, frame)
+        q = q + self.read(sample_own_pixels(footprint.mu[..., None, :], maps, frame)[..., 0, :])
         return q + self.mlp(self.norm_mlp(q))
 
 
