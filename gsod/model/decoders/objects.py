@@ -371,10 +371,10 @@ class ObjectDecoder(nn.Module):
 
     def forward(
         self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
-    ) -> tuple[list[Gaussians], ObjectBox, ObjectBox, torch.Tensor]:
+    ) -> tuple[list[Gaussians], ObjectBox, torch.Tensor]:
         """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the refine, the grid (the final ones; opacity 0: no Gaussian, only room)]; the boxes
-        the sketch and the refine are kept in (B, K); the grid's (B, K); the presence (B, K); scene frame."""
+        the sketch and the refine are kept in (B, K); the presence (B, K); scene frame."""
         box, colour = self.region(slots, maps, frame)
         presence = slot_presence(maps.attn[:, 1:])
         q = self.sketch_layer(self.queries, slots)
@@ -389,4 +389,4 @@ class ObjectDecoder(nn.Module):
         q_grid = self.grid_layer(q_grid, cells, grid_box, maps, frame, q, t, refine)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
-        return [sketch, refine, grid], box, grid_box, presence
+        return [sketch, refine, grid], box, presence
