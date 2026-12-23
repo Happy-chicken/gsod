@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.lifter import PixelLifter, sample_own_pixels
+from gsod.model.decoders.lifter import PixelLifter
 from gsod.model.decoders.maps import ImageMaps
 from gsod.model.layers import (
     FFN_RATIO,
@@ -184,10 +184,10 @@ class SketchHead(nn.Module):
 
 
 # Stage 2, the refine: each Gaussian reads view 0.
-def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
-    """Box coordinates t (B, K, G, 3) or (G, 3), the Gaussians (B, K, G, ...) -> [t, log(scale / box half size)]
+def position_input(t: torch.Tensor, scale: torch.Tensor, box: ObjectBox) -> torch.Tensor:
+    """Box coordinates t (B, K, G, 3) or (G, 3), scales (B, K, G, 3) -> [t, log(scale / box half size)]
     (B, K, G, 6), no gradient: what the position embeddings see."""
-    size = (gaussians.scale / box.extent[..., None, :]).log()
+    size = (scale / box.extent[..., None, :]).log()
     return torch.cat([t.expand_as(size), size], -1).detach()
 
 
@@ -213,7 +213,7 @@ class RefineLayer(nn.Module):
         """q (B, K, G, d); where the Gaussians start: p (B, K, G, 3), box coordinates before tanh, and
         the Gaussians (B, K, G, ...) -> q (B, K, G, d)."""
         q = q + self.lifter(q, gaussians, maps, frame)
-        return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
+        return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians.scale, box)))
 
 
 class RefineHead(SketchHead):
@@ -239,16 +239,9 @@ class Cells(NamedTuple):
     half: torch.Tensor
     used: torch.Tensor
 
-    def footprint(self, box: ObjectBox) -> Gaussians:
-        """Boxes (B, K) -> each cell's extent as a Gaussian (B, K, N, ...): at its centre, half a cell wide;
-        not rendered."""
-        mu = box.point_at(self.center)
-        return Gaussians(
-            mu=mu,
-            scale=box.half_spans()[..., None, :] * self.half,
-            quat=mu.new_tensor(IDENTITY_QUAT).expand(*mu.shape[:-1], 4),
-            opacity=mu.new_ones(mu.shape[:-1]),
-        )
+    def scale(self, box: ObjectBox) -> torch.Tensor:
+        """Boxes (B, K) -> half of each cell along each axis (B, K, N, 3)."""
+        return box.half_spans()[..., None, :] * self.half
 
 
 def box_grid(side: int) -> torch.Tensor:
@@ -306,13 +299,11 @@ def split_cells(grid: torch.Tensor, octants: torch.Tensor, peak: torch.Tensor) -
 
 
 class GridLayer(nn.Module):
-    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> + what
-    each cell reads of view 0, at its centre only (its neighbours read around it) -> FFN; pre-norm. Linear in the
-    number of cells."""
+    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> FFN;
+    pre-norm. Linear in the number of cells."""
 
-    def __init__(self, z_dim: int, d: int):
+    def __init__(self, d: int):
         super().__init__()
-        self.read = nn.Linear(z_dim + 4, d)  # a pixel's [features, rgb, ownership]
         self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
         self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
         self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
@@ -324,20 +315,16 @@ class GridLayer(nn.Module):
         q: torch.Tensor,
         cells: Cells,
         box: ObjectBox,
-        maps: ImageMaps,
-        frame: SceneFrame,
         refine_q: torch.Tensor,
         refine_t: torch.Tensor,
         refine: Gaussians,
     ) -> torch.Tensor:
         """The cells' q (B, K, N, d); the refine stage's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...)
         -> the cells' q (B, K, N, d)."""
-        footprint = cells.footprint(box)
         h, kv = self.norm_q(q), self.norm_kv(refine_q)
-        pos = self.pos_embed(position_input(cells.center, footprint, box))
-        pos_refine = self.pos_embed(position_input(refine_t, refine, box))
+        pos = self.pos_embed(position_input(cells.center, cells.scale(box), box))
+        pos_refine = self.pos_embed(position_input(refine_t, refine.scale, box))
         q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
-        q = q + self.read(sample_own_pixels(footprint.mu[..., None, :], maps, frame)[..., 0, :])
         return q + self.mlp(self.norm_mlp(q))
 
 
@@ -354,7 +341,7 @@ class GridHead(RefineHead):
 
     def unit(self, box: ObjectBox, g: int, prev: Cells) -> torch.Tensor:
         """-> half a cell along each axis (B, K, G, 3)."""
-        return box.half_spans()[..., None, :] * prev.half
+        return prev.scale(box)
 
 
 class ObjectDecoder(nn.Module):
@@ -370,7 +357,7 @@ class ObjectDecoder(nn.Module):
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
         self.register_buffer("octants", box_grid(2) / GRID_SIDE, persistent=False)  # a cell's children, from its centre
         self.grid_embed = mlp(4 + 6 * GRID_PE_BANDS, d, d)  # a cell's position and log half size -> its q
-        self.grid_layer = GridLayer(z_dim, d)
+        self.grid_layer = GridLayer(d)
         self.grid_head = GridHead(d)
 
     def forward(
@@ -389,7 +376,7 @@ class ObjectDecoder(nn.Module):
         t = grid_box.coords(refine.mu)
         cells = split_cells(self.grid, self.octants, peak_opacity(t, refine, grid_box))
         q_grid = self.grid_embed(torch.cat([positional_encoding(cells.center, GRID_PE_BANDS), cells.half.log()], -1))
-        q_grid = self.grid_layer(q_grid, cells, grid_box, maps, frame, q, t, refine)
+        q_grid = self.grid_layer(q_grid, cells, grid_box, q, t, refine)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
         return [sketch, refine, grid], box, presence
