@@ -93,18 +93,21 @@ def _slot_caption(row: dict) -> str:
 
 @figure("images")
 def images(scene: Scene, v: int) -> Tiles:
-    """Input, render, foreground with the boxes of the slots that draw something, background, GT and render masks."""
+    """Input, render, foreground with the boxes of the slots that draw something, background, GT and render masks,
+    foreground with those slots' grid boxes."""
     parts = scene.parts
     shown = [row["slot"] for row in scene.slots if row["role"] != "empty"]
+    foreground = _rgb(parts.fg_rgb[0, v])
     tiles = [
         (_rgb(scene.images[v]), "input"),
         (_rgb(scene.rgb[v]), "render"),
-        (draw_boxes(_rgb(parts.fg_rgb[0, v]), scene.box_uv[v], shown), "foreground"),
+        (draw_boxes(foreground, scene.box_uv[v], shown), "foreground"),
         (_rgb(parts.bg_rgb[0, v]), "background"),
     ]
     if scene.gt is not None:
         tiles.append((colorize(scene.gt[v]), "GT mask"))
-    return [*tiles, (colorize(scene.mask[v]), "render mask")]
+    tiles.append((colorize(scene.mask[v]), "render mask"))
+    return [*tiles, (draw_boxes(foreground, scene.grid_box_uv[v], shown), "grid boxes")]
 
 
 @figure("slots")

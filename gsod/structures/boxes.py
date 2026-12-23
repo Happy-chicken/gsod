@@ -33,6 +33,12 @@ class ObjectBox:
         hi = (2.0 * self.extent[..., 2])[..., None, None]
         return torch.cat([xy, FLOOR_THICKNESS + (hi - FLOOR_THICKNESS) * 0.5 * (t[..., 2:] + 1.0)], -1)
 
+    def coords(self, points: torch.Tensor) -> torch.Tensor:
+        """Points (..., N, 3) -> their box coordinates (..., N, 3): point_at's inverse; past [-1, 1]: outside."""
+        origin = torch.cat([self.anchor, torch.full_like(self.anchor[..., :1], FLOOR_THICKNESS)], -1)
+        t = (points - origin[..., None, :]) / self.half_spans()[..., None, :]
+        return torch.cat([t[..., :2], t[..., 2:] - 1.0], -1)
+
     def world_corners(self, frame: SceneFrame) -> torch.Tensor:
         """Boxes (B, K) -> their corners in the world (B, K, 8, 3)."""
         return frame.to_world(self.corners())

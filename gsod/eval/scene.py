@@ -12,7 +12,7 @@ import torch
 from gsod.eval.metrics import upsample_labels
 from gsod.model.gsod import GSODModel, ModelOutput
 from gsod.model.renderer import Decomposition, decompose
-from gsod.structures import Cameras
+from gsod.structures import Cameras, ObjectBox
 
 # Share of a drawing slot's view-0 pixels that must be on GT objects for it to be an object (else haze).
 ON_OBJECTS = 0.5
@@ -84,9 +84,18 @@ class Scene:
 
     @cached_property
     def box_uv(self) -> np.ndarray:
-        """Each object slot's box corners and anchor (bottom centre) in every view's pixels (V, K-1, 9, 2);
+        """The object slots' boxes in pixels (see _box_uv)."""
+        return self._box_uv(self.output.box)
+
+    @cached_property
+    def grid_box_uv(self) -> np.ndarray:
+        """Their grids' boxes in pixels (see _box_uv)."""
+        return self._box_uv(self.output.grid_box)
+
+    def _box_uv(self, box: ObjectBox) -> np.ndarray:
+        """Boxes (1, K-1) -> their corners and anchor (bottom centre) in every view's pixels (V, K-1, 9, 2);
         nan behind the camera."""
-        corners = self.output.box.world_corners(self.output.frame)  # (1, K-1, 8, 3)
+        corners = box.world_corners(self.output.frame)  # (1, K-1, 8, 3)
         points = torch.cat([corners, corners[..., :4, :].mean(-2, keepdim=True)], -2)
         flat = points.flatten(1, 2)[:, None]  # (1, 1, (K-1) * 9, 3), seen from every view
         uv = self.cams.pixels(flat).masked_fill(self.cams.to_camera(flat)[..., 2:] <= 0, NAN)
