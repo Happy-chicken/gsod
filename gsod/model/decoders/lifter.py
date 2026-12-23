@@ -67,15 +67,22 @@ class PixelLifter(nn.Module):
             self.to_offsets.bias.copy_(_sphere_directions(n_heads * N_POINTS).flatten())
         zero_(self.to_weights, self.out)
 
+    def split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        """The centre, then every head's points (..., 1 + h * N_POINTS, C) -> per head, the centre and its points
+        (..., h, N_POINTS + 1, C)."""
+        own = x[..., 1:, :].unflatten(-2, (self.n_heads, N_POINTS))
+        return torch.cat([x[..., None, :1, :].expand(*own.shape[:-2], 1, -1), own], -2)
+
     def forward(self, q: torch.Tensor, gaussians: Gaussians, maps: ImageMaps, frame: SceneFrame) -> torch.Tensor:
         """q (B, K, G, d), the Gaussians it reads at (B, K, G, ...), view 0's maps and frame -> (B, K, G, d)."""
         g = gaussians.detach()  # no gradient to them
         h, per_head = self.n_heads, N_POINTS + 1
-        local = self.to_offsets(q).unflatten(-1, (h, N_POINTS, 3))
-        local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre: (B, K, G, h, per_head, 3)
-        quat = g.quat[..., None, None, :].expand(*local.shape[:-1], 4)
-        points = g.mu[..., None, None, :] + quat_rotate(quat, g.scale[..., None, None, :] * local)
-        samples = sample_own_pixels(points.flatten(3, 4), maps, frame).unflatten(3, (h, per_head))
+        local = self.to_offsets(q).unflatten(-1, (h * N_POINTS, 3))
+        local = torch.cat([torch.zeros_like(local[..., :1, :]), local], -2)  # and the centre, read once for all heads
+        quat = g.quat[..., None, :].expand(*local.shape[:-1], 4)
+        points = g.mu[..., None, :] + quat_rotate(quat, g.scale[..., None, :] * local)
+        samples = sample_own_pixels(points, maps, frame)  # (B, K, G, 1 + h * N_POINTS, C + 4)
+        samples, local = self.split_heads(samples), self.split_heads(local)  # (B, K, G, h, per_head, .)
         x = torch.cat([samples, local], -1)
         w = self.value.weight.view(h, -1, x.shape[-1])  # each head its own value projection
         values = torch.einsum("...hmc,hdc->...hmd", x, w) + self.value.bias.view(h, 1, -1)

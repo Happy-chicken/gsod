@@ -232,8 +232,8 @@ class RefineHead(SketchHead):
 
 # Stage 3, the grid: the refine carried on to a Gaussian per cell of the box, the cells finer where the refine is.
 class Cells(NamedTuple):
-    """Every slot's cells, coarse then fine: centres center (B, K, N, 3) and half sizes half (N, 1) in box
-    coordinates; used (B, K, N): False for split cells and for the room a slot does not need."""
+    """Every slot's cells, uneven in size, tiling its box: centres center (B, K, N, 3) and half sizes half (B, K, N, 1)
+    in box coordinates; used (B, K, N): False for the room a slot does not need."""
 
     center: torch.Tensor
     half: torch.Tensor
@@ -287,18 +287,20 @@ def peak_opacity(t: torch.Tensor, refine: Gaussians, box: ObjectBox) -> torch.Te
 @torch.no_grad()
 def split_cells(grid: torch.Tensor, octants: torch.Tensor, peak: torch.Tensor) -> Cells:
     """The coarse cells' centres (M, 3), a cell's 8 children's offsets (8, 3), peak_opacity (B, K, M) -> the Cells:
-    the coarse ones, those the refine passes through split; as many as each slot needs, up to MAX_SPLITS."""
+    the coarse ones, those the refine passes through split (the first child in the cell's place, the others after);
+    as many as each slot needs, up to MAX_SPLITS."""
     split = peak > SPLIT_OPACITY * peak.amax(-1, keepdim=True)
     n = min(math.ceil(int(split.sum(-1).max()) / SPLIT_STEP) * SPLIT_STEP, MAX_SPLITS)  # the batch's room
     idx = peak.topk(n, dim=-1).indices  # (B, K, n)
     chosen = split.gather(-1, idx)
-    whole = ~torch.zeros_like(split).scatter(-1, idx, chosen)
-    children = (grid[idx][..., None, :] + octants).flatten(2, 3)
-    half = torch.cat([grid.new_full((len(grid), 1), 1 / GRID_SIDE), grid.new_full((8 * n, 1), 0.5 / GRID_SIDE)])
+    split = torch.zeros_like(split).scatter(-1, idx, chosen)  # without those past MAX_SPLITS
+    others = (grid[idx][..., None, :] + octants[1:]).flatten(2, 3)
+    used = chosen.repeat_interleave(len(octants) - 1, -1)
+    fine = torch.cat([split, torch.ones_like(used)], -1)
     return Cells(
-        center=torch.cat([grid.expand(*peak.shape[:2], -1, -1), children], 2),
-        half=half,
-        used=torch.cat([whole, chosen.repeat_interleave(8, -1)], -1),
+        center=torch.cat([grid + octants[0] * split[..., None], others], 2),
+        half=((1.0 - 0.5 * fine) / GRID_SIDE)[..., None],
+        used=torch.cat([torch.ones_like(split), used], -1),
     )
 
 
@@ -384,8 +386,7 @@ class ObjectDecoder(nn.Module):
         grid_box = fit_box(refine)
         t = grid_box.coords(refine.mu)
         cells = split_cells(self.grid, self.octants, peak_opacity(t, refine, grid_box))
-        size = cells.half.log().expand(*cells.center.shape[:-1], 1)
-        q_grid = self.grid_embed(torch.cat([positional_encoding(cells.center, GRID_PE_BANDS), size], -1))
+        q_grid = self.grid_embed(torch.cat([positional_encoding(cells.center, GRID_PE_BANDS), cells.half.log()], -1))
         q_grid = self.grid_layer(q_grid, cells, grid_box, maps, frame, q, t, refine)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
