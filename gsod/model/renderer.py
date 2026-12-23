@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from gsod.structures import Cameras, Gaussians
-from gsod.utils.splatter import splat
+from gsod.utils.splatter import splat, view_colours
 
 # Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
 # (a random novel view: training shuffles the others).
@@ -48,17 +48,18 @@ def render(stages: list[Gaussians], background: Gaussians, cams: Cameras, traini
     cameras (B, V views) -> Rendered; the loss's extras in training only."""
     *earlier, objects = stages
     every = merge(objects, background)
-    rgb, _ = splat(every, cams)
     if not training:
-        return Rendered(rgb)
+        return Rendered(splat(every, cams)[0])
+    # Colours and object weights in one pass.
+    colours = view_colours(every, cams)  # (B, V, N, 3)
     n_obj = objects.mu.shape[1] * objects.mu.shape[2]
-    is_object = (torch.arange(every.mu.shape[1], device=rgb.device) < n_obj).to(every.mu.dtype)  # (N,), objects first
-    is_object = is_object[:, None].expand(rgb.shape[0], -1, -1)  # (B, N, 1)
+    is_object = (torch.arange(every.mu.shape[1], device=colours.device) < n_obj).to(colours.dtype)  # objects first
+    blended, _ = splat(every, cams, torch.cat([colours, is_object[:, None].expand_as(colours[..., :1])], -1))
     aux_cams = cams.first(AUX_VIEWS)
     return Rendered(
-        rgb=rgb,
+        rgb=blended[:, :, :3],
         rgb_aux=torch.stack([splat(merge(g, background), aux_cams)[0] for g in earlier], 1),
-        object_alpha=splat(every, cams, is_object)[0][:, :, 0],
+        object_alpha=blended[:, :, 3],
     )
 
 

@@ -11,20 +11,31 @@ FAR = 100.0
 EPS2D = 0.3
 
 
+def view_colours(gaussians: Gaussians, cams: Cameras) -> torch.Tensor:
+    """Gaussians (..., N, .), cameras (..., V views) -> each one's colour seen from each view (..., V, N, 3)."""
+    from gsplat import spherical_harmonics
+
+    n_views = cams.cam2world.shape[-3]
+    if gaussians.sh1 is None:
+        rgb = gaussians.rgb.float()
+        return rgb[..., None, :, :].expand(*rgb.shape[:-2], n_views, -1, -1)
+    coefficients = gaussians.sh_coefficients()  # (..., N, 4, 3)
+    coefficients = coefficients[..., None, :, :, :].expand(*coefficients.shape[:-3], n_views, -1, -1, -1)
+    dirs = gaussians.mu.float()[..., None, :, :] - cams.origin.float()[..., None, :]
+    return (spherical_harmonics(1, dirs, coefficients) + 0.5).clamp_min(0.0)
+
+
 def splat(
     gaussians: Gaussians, cams: Cameras, features: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gaussians (..., N, .), cameras (..., V views), features (..., N, D) in place of their colours if given ->
-    the colours or features blended (..., V, 3 or D, H, W), alpha (..., V, 1, H, W)."""
+    """Gaussians (..., N, .), cameras (..., V views), features (..., N, D) or per view (..., V, N, D) in place of
+    their colours if given -> the colours or features blended (..., V, 3 or D, H, W), alpha (..., V, 1, H, W)."""
     if not gaussians.mu.is_cuda:
         raise RuntimeError("splat needs CUDA tensors; this project requires CUDA")
 
     from gsplat import rasterization
 
-    if features is None:
-        colors, sh_degree = gaussians.sh_coefficients()
-    else:
-        colors, sh_degree = features.float().contiguous(), None
+    colors = view_colours(gaussians, cams) if features is None else features.float()
     h, w = cams.image_size
     device = gaussians.mu.device
     mu = gaussians.mu.float().contiguous()
@@ -43,7 +54,7 @@ def splat(
         quats=quat,
         scales=scale,
         opacities=opacity,
-        colors=colors,
+        colors=colors.contiguous(),
         viewmats=viewmats,
         Ks=Ks,
         width=w,
@@ -52,7 +63,6 @@ def splat(
         far_plane=FAR,
         radius_clip=0.0,
         eps2d=EPS2D,
-        sh_degree=sh_degree,
         packed=False,
         render_mode="RGB",
         rasterize_mode="classic",
