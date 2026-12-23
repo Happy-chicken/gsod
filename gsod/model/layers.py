@@ -7,7 +7,7 @@ import math
 import torch
 from torch import nn
 
-FFN_RATIO = 2  # TransformerLayer FFN width / d_model
+FFN_RATIO = 2  # FFN width / d_model
 
 
 def mlp(d_in: int, hidden: int, d_out: int, *, norm: bool = False, act=nn.ReLU) -> nn.Sequential:
@@ -49,22 +49,3 @@ def attend(attn: nn.MultiheadAttention, q: torch.Tensor, k: torch.Tensor, v: tor
     """Attention within each set: q (..., N, d), k, v (..., M, d), any leading dims -> (..., N, d)."""
     out = attn(q.flatten(0, -3), k.flatten(0, -3), v.flatten(0, -3), need_weights=False)[0]
     return out.unflatten(0, q.shape[:-2])
-
-
-class TransformerLayer(nn.Module):
-    """Self-attention among a set of tokens (pos, if given, added to queries and
-    keys), then an FFN; pre-norm."""
-
-    def __init__(self, d_model: int, n_heads: int):
-        super().__init__()
-        self.norm_self = nn.LayerNorm(d_model)
-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d_model)
-        self.mlp = mlp(d_model, FFN_RATIO * d_model, d_model, act=nn.GELU)
-
-    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
-        """x (..., N, d), pos (..., N, d) -> (..., N, d)."""
-        h = self.norm_self(x)
-        qk = h if pos is None else h + pos
-        x = x + attend(self.self_attn, qk, qk, h)
-        return x + self.mlp(self.norm_mlp(x))
