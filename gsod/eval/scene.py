@@ -19,7 +19,7 @@ ON_OBJECTS = 0.5
 # An object slot owning fewer view-0 pixels than this draws nothing.
 MIN_SLOT_PIXELS = 20
 NAN = float("nan")
-SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou")  # Scene.slots' rows
+SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou", "gaussians")  # Scene.slots' rows
 
 
 @dataclass
@@ -94,12 +94,15 @@ class Scene:
 
     @cached_property
     def slots(self) -> list[dict]:
-        """One row per object slot k = 1..K-1: scene, slot, role, gt_object (-1: none), iou (view 0)."""
+        """One row per object slot k = 1..K-1: scene, slot, role, gt_object (-1: none), iou (view 0),
+        gaussians (how many it has)."""
         gt, mask0 = self.gt, self.mask[0]
+        counts = (self.output.objects.opacity[0] > 0).sum(-1).tolist()
         rows = []
         for k in range(1, self.attn.shape[0]):
             pixels = mask0 == k
             row = {"scene": self.id, "slot": k, "role": "empty", "gt_object": -1, "iou": NAN}
+            row["gaussians"] = counts[k - 1]
             if pixels.sum() >= MIN_SLOT_PIXELS:
                 row["role"] = "draws"
                 if gt is not None:

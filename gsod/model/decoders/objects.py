@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -24,12 +26,20 @@ from gsod.model.layers import (
 from gsod.structures import Gaussians, ObjectBox, SceneFrame
 from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
+from gsod.utils.rotations import quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
-# Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
-# GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
-GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
+# Grid: coarse cells per box side (all made); those a refine Gaussian passes through split into 2 x 2 x 2.
+GRID_SIDE = 8
+# Which refine Gaussians split cells: opacity above this share of the slot's highest; where each passes: these
+# std devs along each of its axes.
+SPLIT_OPACITY, SPLIT_REACH = 0.1, (-1.0, -0.5, 0.0, 0.5, 1.0)
+# Cells split per slot, at most; the batch's room for them, a multiple of SPLIT_STEP (few shapes to compile).
+MAX_SPLITS, SPLIT_STEP = 256, 32
+# How far a cell's Gaussian may move (cells); its opacity at first (low: a box side's faint cells stack along a
+# ray); frequency bands of the cells' position encoding.
+CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 0.5, 0.01, 4
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -140,7 +150,7 @@ class SketchHead(nn.Module):
         colour: torch.Tensor,
         presence: torch.Tensor,
         frame: SceneFrame,
-        prev: torch.Tensor | None = None,
+        prev: torch.Tensor | Cells | None = None,
     ) -> tuple[Gaussians, torch.Tensor]:
         """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); prev (see position)
         -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
@@ -150,7 +160,7 @@ class SketchHead(nn.Module):
 
         gaussians = Gaussians(
             mu=mu,
-            scale=pixel + self.unit(box, mu.shape[2]) * torch.exp(log_scale),
+            scale=pixel + self.unit(box, mu.shape[2], prev) * torch.exp(log_scale),
             quat=F.normalize(quat, dim=-1),
             opacity=torch.sigmoid(opacity[..., 0]) * presence[..., None],
             rgb=shift_colour(colour[..., None, :], rgb),  # the slot's colour + a residual
@@ -164,7 +174,7 @@ class SketchHead(nn.Module):
         """raw: box coordinates before tanh (B, K, G, 3) -> centres (B, K, G, 3), raw."""
         return box.point_at(torch.tanh(raw)), raw
 
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
+    def unit(self, box: ObjectBox, g: int, prev: torch.Tensor | Cells | None) -> torch.Tensor:
         """-> the scale unit (B, K, 1, 1): G Gaussians tile the box."""
         return box.extent.mean(-1)[..., None, None] / math.sqrt(g)
 
@@ -216,11 +226,64 @@ class RefineHead(SketchHead):
         return box.point_at(torch.tanh(p)), p
 
 
-# Stage 3, the grid: the refine carried on to a Gaussian per cell of the box.
+# Stage 3, the grid: the refine carried on to a Gaussian per cell of the box, the cells finer where the refine is.
+class Cells(NamedTuple):
+    """Every slot's cells, coarse then fine: centres center (B, K, N, 3) and half sizes half (N, 1) in box
+    coordinates; used (B, K, N): False for split cells and for the room a slot does not need."""
+
+    center: torch.Tensor
+    half: torch.Tensor
+    used: torch.Tensor
+
+    def footprint(self, box: ObjectBox) -> Gaussians:
+        """Boxes (B, K) -> each cell's extent as a Gaussian (B, K, N, ...): at its centre, half a cell wide; where
+        the lifter reads, not rendered."""
+        mu = box.point_at(self.center)
+        return Gaussians(
+            mu=mu,
+            scale=box.half_spans()[..., None, :] * self.half,
+            quat=mu.new_tensor(IDENTITY_QUAT).expand(*mu.shape[:-1], 4),
+            opacity=mu.new_ones(mu.shape[:-1]),
+        )
+
+
 def box_grid(side: int) -> torch.Tensor:
     """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
     c = (torch.arange(side) + 0.5) / side * 2 - 1
     return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
+
+
+@torch.no_grad()
+def peak_opacity(t: torch.Tensor, refine: Gaussians, box: ObjectBox) -> torch.Tensor:
+    """The refine's box coordinates t (B, K, G, 3) and Gaussians, the boxes (B, K) -> per coarse cell the highest
+    opacity of a Gaussian passing through it (B, K, GRID_SIDE^3), 0: none."""
+    eye = torch.eye(3, device=t.device, dtype=t.dtype).expand(*t.shape, 3)
+    axes = quat_rotate(refine.quat[..., None, :].expand(*t.shape, 4), eye) * refine.scale[..., None]  # one std dev each
+    offsets = (t.new_tensor(SPLIT_REACH)[:, None, None] * axes[..., None, :, :]).flatten(-3, -2)
+    points = t[..., None, :] + offsets / box.half_spans()[..., None, None, :]  # (B, K, G, P, 3)
+    i = ((points + 1) / 2 * GRID_SIDE).long().clamp(0, GRID_SIDE - 1)
+    cell = (i[..., 0] * GRID_SIDE + i[..., 1]) * GRID_SIDE + i[..., 2]  # box_grid's order
+    opacity = refine.opacity[..., None].expand(cell.shape)
+    peak = opacity.new_zeros(*t.shape[:2], GRID_SIDE**3)
+    return peak.scatter_reduce(2, cell.flatten(2), opacity.flatten(2), "amax")
+
+
+@torch.no_grad()
+def split_cells(grid: torch.Tensor, octants: torch.Tensor, peak: torch.Tensor) -> Cells:
+    """The coarse cells' centres (M, 3), a cell's 8 children's offsets (8, 3), peak_opacity (B, K, M) -> the Cells:
+    the coarse ones, those the refine passes through split; as many as each slot needs, up to MAX_SPLITS."""
+    split = peak > SPLIT_OPACITY * peak.amax(-1, keepdim=True)
+    n = min(math.ceil(int(split.sum(-1).max()) / SPLIT_STEP) * SPLIT_STEP, MAX_SPLITS)  # the batch's room
+    idx = peak.topk(n, dim=-1).indices  # (B, K, n)
+    chosen = split.gather(-1, idx)
+    whole = ~torch.zeros_like(split).scatter(-1, idx, chosen)
+    children = (grid[idx][..., None, :] + octants).flatten(2, 3)
+    half = torch.cat([grid.new_full((len(grid), 1), 1 / GRID_SIDE), grid.new_full((8 * n, 1), 0.5 / GRID_SIDE)])
+    return Cells(
+        center=torch.cat([grid.expand(*peak.shape[:2], -1, -1), children], 2),
+        half=half,
+        used=torch.cat([whole, chosen.repeat_interleave(8, -1)], -1),
+    )
 
 
 class GridLayer(nn.Module):
@@ -239,8 +302,7 @@ class GridLayer(nn.Module):
     def forward(
         self,
         q: torch.Tensor,
-        t: torch.Tensor,
-        gaussians: Gaussians,
+        cells: Cells,
         box: ObjectBox,
         maps: ImageMaps,
         frame: SceneFrame,
@@ -248,13 +310,14 @@ class GridLayer(nn.Module):
         refine_t: torch.Tensor,
         refine: Gaussians,
     ) -> torch.Tensor:
-        """Cells: q (B, K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
-        refine stage's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
+        """The cells' q (B, K, N, d); the refine stage's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...)
+        -> the cells' q (B, K, N, d)."""
+        footprint = cells.footprint(box)
         h, kv = self.norm_q(q), self.norm_kv(refine_q)
-        pos = self.pos_embed(position_input(t, gaussians, box))
+        pos = self.pos_embed(position_input(cells.center, footprint, box))
         pos_refine = self.pos_embed(position_input(refine_t, refine, box))
         q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
-        q = q + self.lifter(q, gaussians, maps, frame)
+        q = q + self.lifter(q, footprint, maps, frame)
         return q + self.mlp(self.norm_mlp(q))
 
 
@@ -264,14 +327,14 @@ class GridHead(RefineHead):
 
     opacity = GRID_OPACITY
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """prev: the cells' centres (G, 3), box coordinates -> centres (B, K, G, 3), box coordinates."""
-        t = prev + CELL_JITTER * 2 / GRID_SIDE * torch.tanh(raw)
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: Cells) -> tuple[torch.Tensor, torch.Tensor]:
+        """prev: the cells -> centres (B, K, G, 3), box coordinates."""
+        t = prev.center + CELL_JITTER * 2 * prev.half * torch.tanh(raw)
         return box.point_at(t), t
 
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
-        """-> half a cell along each axis (B, K, 1, 3)."""
-        return box.half_spans()[..., None, :] / GRID_SIDE
+    def unit(self, box: ObjectBox, g: int, prev: Cells) -> torch.Tensor:
+        """-> half a cell along each axis (B, K, G, 3)."""
+        return box.half_spans()[..., None, :] * prev.half
 
 
 class ObjectDecoder(nn.Module):
@@ -285,7 +348,8 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
-        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q
+        self.register_buffer("octants", box_grid(2) / GRID_SIDE, persistent=False)  # a cell's children, from its centre
+        self.grid_embed = mlp(4 + 6 * GRID_PE_BANDS, d, d)  # a cell's position and log half size -> its q
         self.grid_layer = GridLayer(z_dim, d)
         self.grid_head = GridHead(d)
 
@@ -293,26 +357,19 @@ class ObjectDecoder(nn.Module):
         self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
     ) -> tuple[list[Gaussians], ObjectBox, torch.Tensor]:
         """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the refine, the grid (the final ones)]; the boxes (B, K); the presence (B, K); scene frame."""
+        [the sketch, the refine, the grid (the final ones; opacity 0: no Gaussian, only room)]; the boxes (B, K);
+        the presence (B, K); scene frame."""
         box, colour = self.region(slots, maps, frame)
         presence = slot_presence(maps.attn[:, 1:])
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, colour, presence, frame, p)
-        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
-        cells = self.grid_cells(box)
-        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p_refine), refine)
-        grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)
+        t = torch.tanh(p_refine)
+        cells = split_cells(self.grid, self.octants, peak_opacity(t, refine, box))
+        size = cells.half.log().expand(*cells.center.shape[:-1], 1)
+        q_grid = self.grid_embed(torch.cat([positional_encoding(cells.center, GRID_PE_BANDS), size], -1))
+        q_grid = self.grid_layer(q_grid, cells, box, maps, frame, q, t, refine)
+        grid, _ = self.grid_head(q_grid, box, colour, presence, frame, cells)
+        grid = replace(grid, opacity=grid.opacity * cells.used)
         return [sketch, refine, grid], box, presence
-
-    def grid_cells(self, box: ObjectBox) -> Gaussians:
-        """Boxes (B, K) -> a Gaussian per cell (B, K, M, ...): at its centre, half a cell wide, where the cells
-        first read."""
-        mu = box.point_at(self.grid)
-        return Gaussians(
-            mu=mu,
-            scale=(box.half_spans()[..., None, :] / GRID_SIDE).expand_as(mu),
-            quat=mu.new_tensor(IDENTITY_QUAT).expand(*mu.shape[:-1], 4),
-            opacity=mu.new_ones(mu.shape[:-1]),
-        )

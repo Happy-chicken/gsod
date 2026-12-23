@@ -6,7 +6,8 @@ batch of scenes at once.
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
                               (slot alone), the refine (reading view 0), the grid
-                              (a Gaussian per cell of a grid tiling the box)
+                              (a Gaussian per cell of a grid tiling the box, the
+                              cells finer where the refine is)
     bg_decoder                background slot -> flat Gaussians on the floor
     render (renderer.py)      all Gaussians blended together; in training, the earlier
                               stages rendered for the aux losses
@@ -32,9 +33,9 @@ from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 
 @dataclass
 class ModelOutput:
-    """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last, world background (B, M, ...), and
-    their render; slot attention attn (B, K, s*s); view 0's frame, the object slots' boxes in it (B, K-1) and how
-    present each slot is (B, K-1)."""
+    """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last (opacity 0: no Gaussian), world
+    background (B, M, ...), and their render; slot attention attn (B, K, s*s); view 0's frame,
+    the object slots' boxes in it (B, K-1) and how present each slot is (B, K-1)."""
 
     stages: list[Gaussians]
     background: Gaussians
@@ -64,7 +65,7 @@ class GSODModel(nn.Module):
         near: float,
     ):
         """num_slots: K, the background slot included; gaussians_per_slot: sketch / refine Gaussians per slot
-        (GRID_SIDE^3 grid Gaussians per slot in the end)."""
+        (the grid's in the end: as many as its cells, by object)."""
         super().__init__()
         self.image_size = tuple(image_size)
         self.input_size = input_size

@@ -48,10 +48,11 @@ def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -
 
 
 def opacity_l1(opacity: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
-    """Object opacities (B, K-1, G), the slots' presence (B, K-1) -> mean opacity before presence, slots
-    weighted by presence: presses every Gaussian down, so only those the views need stay opaque."""
+    """Object opacities (B, K-1, G), 0: no Gaussian there, the slots' presence (B, K-1) -> mean opacity before
+    presence, slots weighted by presence: presses every Gaussian down, so only those the views need stay opaque."""
     o = opacity / presence[..., None].clamp_min(1e-6)
-    return (presence * o.mean(-1)).sum() / presence.sum().clamp_min(1e-6)
+    mean = o.sum(-1) / (opacity > 0).sum(-1).clamp_min(1)
+    return (presence * mean).sum() / presence.sum().clamp_min(1e-6)
 
 
 def pixel_entropy(object_alpha: torch.Tensor) -> torch.Tensor:

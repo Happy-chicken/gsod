@@ -7,6 +7,7 @@ Metrics (nan without GT masks), averaged per scene:
             obj_recall         GT objects with an owning slot
             n_duplicate        objects split over slots
             fg_on_bg           GT background drawn by object slots
+            n_gaussians        Gaussians per slot that draws something
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ DIAGNOSTIC_KEYS = (
     "obj_recall",
     "n_duplicate",
     "fg_on_bg",
+    "n_gaussians",
 )
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
@@ -80,6 +82,7 @@ def scene_metrics(scene: Scene) -> dict[str, float]:
         out["psnr"] = psnr(float(((rgb - target) ** 2).mean()))
         out["ssim"] = _nanmean([float(ssim(rgb[v : v + 1], target[v : v + 1])) for v in range(len(rgb))])
         out["lpips"] = float(_lpips(rgb.device)(2 * rgb - 1, 2 * target - 1).mean())  # inputs in [-1, 1]
+    out["n_gaussians"] = _nanmean([row["gaussians"] for row in scene.slots if row["role"] != "empty"])
     gt, mask = scene.gt, scene.mask
     if gt is None:
         return out
