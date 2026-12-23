@@ -216,11 +216,19 @@ class RefineHead(SketchHead):
         return box.point_at(torch.tanh(p)), p
 
 
-# Stage 3, the grid: a Gaussian per cell of the box.
+# Stage 3, the grid: the refine carried on to a Gaussian per cell of the box.
 def box_grid(side: int) -> torch.Tensor:
     """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
     c = (torch.arange(side) + 0.5) / side * 2 - 1
     return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
+
+
+def resample(q: torch.Tensor, t: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Gaussians' features q (B, K, G, d) at box coordinates t (B, K, G, 3) -> at the cells' centres grid (M, 3): the
+    mean of those about a cell away, nearest most (B, K, M, d); no gradient to t."""
+    cell = 2 / GRID_SIDE
+    d2 = (grid[:, None] - t.detach()[..., None, :, :]).square().sum(-1)  # (B, K, M, G)
+    return (-0.5 * d2 / cell**2).softmax(-1) @ q
 
 
 class GridLayer(nn.Module):
@@ -285,8 +293,7 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
-        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
-        self.grid_slot = nn.Linear(z_dim, d)
+        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position, added to the refine's q there
         self.grid_layer = GridLayer(z_dim, d)
         self.grid_head = GridHead(d)
 
@@ -301,9 +308,10 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, colour, presence, frame, p)
-        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[..., None, :]
+        t = torch.tanh(p_refine)
+        q_grid = resample(q, t, self.grid) + self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS))
         cells = self.grid_cells(box)
-        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p_refine), refine)
+        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, t, refine)
         grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)
         return [sketch, refine, grid], box, presence
 
