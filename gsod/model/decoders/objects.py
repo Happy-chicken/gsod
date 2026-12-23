@@ -284,6 +284,7 @@ def peak_opacity(t: torch.Tensor, refine: Gaussians, box: ObjectBox) -> torch.Te
     return peak.scatter_reduce(2, cell.flatten(2), opacity.flatten(2), "amax")
 
 
+@torch.compiler.disable  # how many cells depends on the data
 @torch.no_grad()
 def split_cells(grid: torch.Tensor, octants: torch.Tensor, peak: torch.Tensor) -> Cells:
     """The coarse cells' centres (M, 3), a cell's 8 children's offsets (8, 3), peak_opacity (B, K, M) -> the Cells:
