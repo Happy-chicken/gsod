@@ -1,11 +1,9 @@
-"""Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, in two stages
-(sketch, grid), each with its own render; opacity is gated by the slot's attention area (presence), the grid's also
-by the sketch."""
+"""Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, in three stages
+(sketch, refine, grid), each with its own render; opacity is gated by the slot's attention area (presence)."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -26,15 +24,12 @@ from gsod.model.layers import (
 from gsod.structures import Gaussians, ObjectBox, SceneFrame
 from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
-from gsod.utils.rotations import quat_rotate
 
 # Attention area (fraction of tokens) at which a slot is fully present.
 AREA_FULL = 0.006
 # Grid cells per box side; how far a cell's Gaussian may move (cells); its opacity at first (low: up to
 # GRID_SIDE faint cells stack along a ray); frequency bands of the cells' position encoding.
 GRID_SIDE, CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 12, 0.5, 0.01, 4
-# The sketch Gaussians' size in the grid's gate, times their own (room for what the sketch misses at its edges).
-GATE_SPREAD = 2.0
 # Initial box half side (units of R; an initial value, not a limit).
 BOX_INIT = 0.25
 # Spread of the learned queries (how far apart Gaussians start).
@@ -174,14 +169,54 @@ class SketchHead(nn.Module):
         return box.extent.mean(-1)[..., None, None] / math.sqrt(g)
 
 
-# Stage 2, the grid: a Gaussian per cell of the box, reading view 0.
+# Stage 2, the refine: each Gaussian reads view 0.
 def position_input(t: torch.Tensor, gaussians: Gaussians, box: ObjectBox) -> torch.Tensor:
     """Box coordinates t (B, K, G, 3) or (G, 3), the Gaussians (B, K, G, ...) -> [t, log(scale / box half size)]
-    (B, K, G, 6), no gradient: what the position embedding sees."""
+    (B, K, G, 6), no gradient: what the position embeddings see."""
     size = (gaussians.scale / box.extent[..., None, :]).log()
     return torch.cat([t.expand_as(size), size], -1).detach()
 
 
+class RefineLayer(nn.Module):
+    """q + what each Gaussian reads of view 0 (PixelLifter) -> a TransformerLayer
+    whose self-attention knows where each Gaussian is (box coordinates, size against the box)."""
+
+    def __init__(self, z_dim: int, d: int):
+        super().__init__()
+        self.lifter = PixelLifter(z_dim, d, N_HEADS)
+        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
+        self.layer = TransformerLayer(d, N_HEADS)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        p: torch.Tensor,
+        gaussians: Gaussians,
+        box: ObjectBox,
+        maps: ImageMaps,
+        frame: SceneFrame,
+    ) -> torch.Tensor:
+        """q (B, K, G, d); where the Gaussians start: p (B, K, G, 3), box coordinates before tanh, and
+        the Gaussians (B, K, G, ...) -> q (B, K, G, d)."""
+        q = q + self.lifter(q, gaussians, maps, frame)
+        return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians, box)))
+
+
+class RefineHead(SketchHead):
+    """The refine's head: moves the previous stage's Gaussians by a residual on their box coordinates before
+    tanh (none at first)."""
+
+    def init_output(self, out: nn.Linear) -> None:
+        super().init_output(out)
+        out.weight[:_SCALE].zero_()  # where the previous stage left them at first
+
+    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """prev: the previous stage's p (B, K, G, 3) -> centres (B, K, G, 3), prev + raw."""
+        p = prev + raw
+        return box.point_at(torch.tanh(p)), p
+
+
+# Stage 3, the grid: a Gaussian per cell of the box.
 def box_grid(side: int) -> torch.Tensor:
     """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
     c = (torch.arange(side) + 0.5) / side * 2 - 1
@@ -190,12 +225,12 @@ def box_grid(side: int) -> torch.Tensor:
 
 class GridLayer(nn.Module):
     """q + what each cell reads of view 0 (PixelLifter) -> cross-attention to the slot's
-    sketch Gaussians (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of cells."""
+    refine Gaussians (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of cells."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
         self.lifter = PixelLifter(z_dim, d, N_HEADS)
-        self.pos_embed = mlp(6, d, d)  # cells' and sketch Gaussians' positions alike
+        self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
         self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
         self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
         self.norm_mlp = nn.LayerNorm(d)
@@ -209,29 +244,25 @@ class GridLayer(nn.Module):
         box: ObjectBox,
         maps: ImageMaps,
         frame: SceneFrame,
-        sketch_q: torch.Tensor,
-        sketch_t: torch.Tensor,
-        sketch: Gaussians,
+        refine_q: torch.Tensor,
+        refine_t: torch.Tensor,
+        refine: Gaussians,
     ) -> torch.Tensor:
         """Cells: q (B, K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
-        sketch's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
+        refine stage's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
         q = q + self.lifter(q, gaussians, maps, frame)
-        h, kv = self.norm_q(q), self.norm_kv(sketch_q)
+        h, kv = self.norm_q(q), self.norm_kv(refine_q)
         pos = self.pos_embed(position_input(t, gaussians, box))
-        pos_sketch = self.pos_embed(position_input(sketch_t, sketch, box))
-        q = q + attend(self.cross_attn, h + pos, kv + pos_sketch, kv)
+        pos_refine = self.pos_embed(position_input(refine_t, refine, box))
+        q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
         return q + self.mlp(self.norm_mlp(q))
 
 
-class GridHead(SketchHead):
+class GridHead(RefineHead):
     """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
     first, faint (GRID_OPACITY)."""
 
     opacity = GRID_OPACITY
-
-    def init_output(self, out: nn.Linear) -> None:
-        super().init_output(out)
-        out.weight[:_SCALE].zero_()  # at the cell's centre at first
 
     def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """prev: the cells' centres (G, 3), box coordinates -> centres (B, K, G, 3), box coordinates."""
@@ -243,19 +274,6 @@ class GridHead(SketchHead):
         return box.half_spans()[..., None, :] / GRID_SIDE
 
 
-def sketch_gate(points: torch.Tensor, sketch: Gaussians, presence: torch.Tensor) -> torch.Tensor:
-    """Points (B, K, N, 3), the slots' sketch Gaussians (B, K, G, ...) and presence (B, K) -> how much of the sketch
-    is at each point (B, K, N) in [0, 1]: 1 - prod(1 - opacity * exp(-d^2 / 2)), presence left out of opacity."""
-    eye = torch.eye(3, device=points.device, dtype=points.dtype)
-    axes = quat_rotate(sketch.quat[..., None, :].expand(*sketch.quat.shape[:-1], 3, 4), eye.expand(*sketch.mu.shape, 3))
-    whiten = axes / (GATE_SPREAD * sketch.scale)[..., None]  # (B, K, G, 3, 3): offsets -> std devs along the axes
-    centre = torch.einsum("...gij,...gj->...gi", whiten, sketch.mu)
-    d = torch.einsum("...gij,...nj->...ngi", whiten, points) - centre[..., None, :, :]  # (B, K, N, G, 3)
-    opacity = sketch.opacity / presence[..., None].clamp_min(1e-6)
-    covered = opacity[..., None, :] * torch.exp(-0.5 * d.square().sum(-1))
-    return -torch.expm1(torch.log1p(-covered.clamp(max=1 - 1e-6)).sum(-1))
-
-
 class ObjectDecoder(nn.Module):
     """Object slots -> Gaussians, scene frame."""
 
@@ -265,6 +283,7 @@ class ObjectDecoder(nn.Module):
         self.queries = nn.Parameter(torch.randn(gaussians_per_slot, d) * QUERY_STD)
         self.region = RegionHead(z_dim)
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
+        self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q, with the slot's
         self.grid_slot = nn.Linear(z_dim, d)
@@ -275,18 +294,18 @@ class ObjectDecoder(nn.Module):
         self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
     ) -> tuple[list[Gaussians], ObjectBox, torch.Tensor]:
         """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the grid (the final ones)]; the boxes (B, K); the presence (B, K); scene frame."""
+        [the sketch, the refine, the grid (the final ones)]; the boxes (B, K); the presence (B, K); scene frame."""
         box, colour = self.region(slots, maps, frame)
         presence = slot_presence(maps.attn[:, 1:])
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
+        q = self.refine_layer(q, p, sketch, box, maps, frame)
+        refine, p_refine = self.refine_head(q, box, colour, presence, frame, p)
         q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)) + self.grid_slot(slots)[..., None, :]
         cells = self.grid_cells(box)
-        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p), sketch)
+        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p_refine), refine)
         grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)
-        # Only where the slot's sketch is; with its gradient: the final render shapes the sketch, so the slot, too.
-        grid = replace(grid, opacity=grid.opacity * sketch_gate(grid.mu, sketch, presence))
-        return [sketch, grid], box, presence
+        return [sketch, refine, grid], box, presence
 
     def grid_cells(self, box: ObjectBox) -> Gaussians:
         """Boxes (B, K) -> a Gaussian per cell (B, K, M, ...): at its centre, half a cell wide, where the cells

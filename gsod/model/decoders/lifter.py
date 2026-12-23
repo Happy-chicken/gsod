@@ -1,4 +1,4 @@
-"""PixelLifter: the grid's read of view 0, deformable attention from 3D
+"""PixelLifter: the refine layers' read of view 0, deformable attention from 3D
 points. Per head, each Gaussian's centre and learned offsets in its own frame (units of its scale,
 turned by its rotation), projected into view 0; there, its pixel features (the model's ResUNet) and
 rgb and its slot's ownership there (an input, not a gate: it sees every pixel)."""
@@ -61,7 +61,7 @@ class PixelLifter(nn.Module):
         # Each point's [features, rgb, ownership, offset] -> its value, d / n_heads per head
         # (the offset's embedding, linear too, merged in: which side of the Gaussian it was read on).
         self.value = nn.Linear(z_dim + 7, d)
-        self.out = nn.Linear(d, d)  # zero at first: nothing read
+        self.out = nn.Linear(d, d)  # zero at first: the refine starts from the sketch
         with torch.no_grad():  # one sigma out along fixed directions (each head its own) at first
             self.to_offsets.weight.zero_()
             self.to_offsets.bias.copy_(_sphere_directions(n_heads * N_POINTS).flatten())
