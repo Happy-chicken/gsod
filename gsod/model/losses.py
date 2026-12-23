@@ -1,9 +1,9 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
-        + (recon * MSE + ssim * (1 - SSIM)) of the coarse cells' render (aux_coarse), with the
-          same weight as the final one
-        + box * mean object box half size + opacity * mean opacity of the coarse and fine cells
+        + (recon * MSE + ssim * (1 - SSIM)) of the sketch's render (aux_sketch), with the same
+          weight as the final one
+        + box * mean object box half size + opacity * mean opacity of the grid
         + entropy * mean binary entropy of each pixel's object weight
         + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss),
           all four from late_start of training on
@@ -105,17 +105,16 @@ class GSODLoss(nn.Module):
         mse, dssim = photometric(outputs.rendered.rgb, images)
         terms = {"recon": mse, "ssim": dssim}
         weights = {"recon": cfg.recon, "ssim": cfg.ssim}
-        coarse = outputs.rendered.rgb_aux[:, 0]
-        mse, dssim = photometric(coarse, images[:, : coarse.shape[1]])  # the views the coarse cells cover (first V')
-        terms["aux_coarse"] = cfg.recon * mse + cfg.ssim * dssim
-        weights["aux_coarse"] = 1.0
+        sketch = outputs.rendered.rgb_aux[:, 0]
+        mse, dssim = photometric(sketch, images[:, : sketch.shape[1]])  # the views the sketch covers (first V')
+        terms["aux_sketch"] = cfg.recon * mse + cfg.ssim * dssim
+        weights["aux_sketch"] = 1.0
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs.box.extent.mean()
                 weights["box"] = cfg.box
             if cfg.opacity > 0:  # useful Gaussians opaque, useless ones (hidden, unseen) transparent
-                opacity = torch.cat([g.opacity for g in outputs.stages], -1)
-                terms["opacity"] = opacity_l1(opacity, outputs.presence)
+                terms["opacity"] = opacity_l1(outputs.objects.opacity, outputs.presence)
                 weights["opacity"] = cfg.opacity
             if cfg.entropy > 0:  # each pixel all object or all background: thin parts solid for the masks
                 terms["entropy"] = pixel_entropy(outputs.rendered.object_alpha)

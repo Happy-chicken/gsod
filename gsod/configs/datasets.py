@@ -100,6 +100,7 @@ MODEL_FIELDS = (
     "z_dim",
     "num_slots",
     "attn_iter",
+    "gaussians_per_slot",
     "decoder_hidden_dim",
     "near",
 )

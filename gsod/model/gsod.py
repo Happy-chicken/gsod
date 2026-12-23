@@ -4,11 +4,12 @@ batch of scenes at once.
     encode / slot attention   view 0 -> background slot + K-1 object slots; with its pixel features
                               and colours: the ImageMaps both decoders read, in view 0's frame
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
-                              it, fainter as its attention shrinks, a Gaussian per cell
-                              of grids tiling the box: coarse, then fine
+                              it, fainter as its attention shrinks, in stages: the sketch
+                              (slot alone), the grid (a Gaussian per cell of a
+                              grid tiling the box, reading view 0)
     bg_decoder                background slot -> flat Gaussians on the floor
-    render (renderer.py)      all Gaussians blended together; in training, the coarse
-                              cells rendered for the aux loss
+    render (renderer.py)      all Gaussians blended together; in training, the sketch
+                              rendered for the aux loss
 
 Decoders work in view 0's scene frame (structures/frame.py). Slot 0 is the
 background.
@@ -58,10 +59,12 @@ class GSODModel(nn.Module):
         z_dim: int,
         num_slots: int,
         attn_iter: int,
+        gaussians_per_slot: int,
         decoder_hidden_dim: int,
         near: float,
     ):
-        """num_slots: K, the background slot included."""
+        """num_slots: K, the background slot included; gaussians_per_slot: sketch Gaussians per slot
+        (GRID_SIDE^3 grid Gaussians per slot in the end)."""
         super().__init__()
         self.image_size = tuple(image_size)
         self.input_size = input_size
@@ -70,7 +73,7 @@ class GSODModel(nn.Module):
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
         self.pixel_encoder = ResUNetEncoder(z_dim)  # view 0's pixel features (H/4), for the PixelLifter reads
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
-        self.obj_decoder = ObjectDecoder(z_dim, decoder_hidden_dim)
+        self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
 
     def networks(self) -> dict[str, nn.Module]:
@@ -101,7 +104,7 @@ class GSODModel(nn.Module):
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
         background = self.bg_decoder(bg_slot, maps, frame).place(frame)
-        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the coarse, the fine cells
+        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the grid
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)
         return ModelOutput(stages, background, rendered, attn, frame, box, presence)
