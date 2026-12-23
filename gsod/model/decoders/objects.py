@@ -223,17 +223,9 @@ def box_grid(side: int) -> torch.Tensor:
     return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
 
 
-def resample(q: torch.Tensor, t: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
-    """Gaussians' features q (B, K, G, d) at box coordinates t (B, K, G, 3) -> at the cells' centres grid (M, 3): the
-    mean of those about a cell away, nearest most (B, K, M, d); no gradient to t."""
-    cell = 2 / GRID_SIDE
-    d2 = (grid[:, None] - t.detach()[..., None, :, :]).square().sum(-1)  # (B, K, M, G)
-    return (-0.5 * d2 / cell**2).softmax(-1) @ q
-
-
 class GridLayer(nn.Module):
-    """q + what each cell reads of view 0 (PixelLifter) -> cross-attention to the slot's
-    refine Gaussians (positions embedded in queries and keys) -> FFN; pre-norm. Linear in the number of cells."""
+    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> + what each
+    cell reads of view 0 (PixelLifter) -> FFN; pre-norm. Linear in the number of cells."""
 
     def __init__(self, z_dim: int, d: int):
         super().__init__()
@@ -258,11 +250,11 @@ class GridLayer(nn.Module):
     ) -> torch.Tensor:
         """Cells: q (B, K, M, d), centres t (M, 3) in box coordinates, their Gaussians (B, K, M, ...); the
         refine stage's q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
-        q = q + self.lifter(q, gaussians, maps, frame)
         h, kv = self.norm_q(q), self.norm_kv(refine_q)
         pos = self.pos_embed(position_input(t, gaussians, box))
         pos_refine = self.pos_embed(position_input(refine_t, refine, box))
         q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
+        q = q + self.lifter(q, gaussians, maps, frame)
         return q + self.mlp(self.norm_mlp(q))
 
 
@@ -293,7 +285,7 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
-        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position, added to the refine's q there
+        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q
         self.grid_layer = GridLayer(z_dim, d)
         self.grid_head = GridHead(d)
 
@@ -308,10 +300,9 @@ class ObjectDecoder(nn.Module):
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, p_refine = self.refine_head(q, box, colour, presence, frame, p)
-        t = torch.tanh(p_refine)
-        q_grid = resample(q, t, self.grid) + self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS))
+        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
         cells = self.grid_cells(box)
-        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, t, refine)
+        q_grid = self.grid_layer(q_grid, self.grid, cells, box, maps, frame, q, torch.tanh(p_refine), refine)
         grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)
         return [sketch, refine, grid], box, presence
 
