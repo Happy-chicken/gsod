@@ -57,6 +57,7 @@ class Gaussians:
         scale = self.scale * frame.scale.to(self.scale.dtype)[..., None, None]
         return replace(self, mu=frame.place(self.mu), scale=scale)
 
+    @property
     def sh_coefficients(self) -> torch.Tensor:
         """rgb and sh1 -> SH coefficients of degrees 0 and 1 (..., N, 4, 3)."""
         dc = (self.rgb.float() - 0.5) / SH_C0

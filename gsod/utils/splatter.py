@@ -19,7 +19,7 @@ def view_colours(gaussians: Gaussians, cams: Cameras) -> torch.Tensor:
     if gaussians.sh1 is None:
         rgb = gaussians.rgb.float()
         return rgb[..., None, :, :].expand(*rgb.shape[:-2], n_views, -1, -1)
-    coefficients = gaussians.sh_coefficients()  # (..., N, 4, 3)
+    coefficients = gaussians.sh_coefficients  # (..., N, 4, 3)
     coefficients = coefficients[..., None, :, :, :].expand(*coefficients.shape[:-3], n_views, -1, -1, -1)
     dirs = gaussians.mu.float()[..., None, :, :] - cams.origin.float()[..., None, :]
     return (spherical_harmonics(1, dirs, coefficients) + 0.5).clamp_min(0.0)
