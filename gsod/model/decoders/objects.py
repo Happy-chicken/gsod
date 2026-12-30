@@ -62,12 +62,6 @@ def init_attention_anchor(
     return p @ points, p @ colours
 
 
-def slot_presence(attn: torch.Tensor) -> torch.Tensor:
-    """The object slots' attention (B, K, N) -> how present each is (B, K): its area / AREA_FULL, at most 1;
-    no gradient."""
-    return (attn.detach().mean(-1) / AREA_FULL).clamp(max=1.0)
-
-
 class RegionHead(nn.Module):
     """Slots and their attention -> their boxes: anchor = anchor_init + shift along / across view 0's
     ray, half sizes; in units of BOX_INIT, zero at first (a box of half side BOX_INIT at anchor_init)."""
@@ -112,8 +106,8 @@ class SketchLayer(nn.Module):
 
 
 class GaussianHead(nn.Module):
-    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). Each stage's head says
-    where from its start (position)."""
+    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). Each stage's head adds
+    position: its raw output, the boxes, start (where the Gaussians start) -> centres, box coordinates."""
 
     opacity = 0.5  # at first
     moves_at_first = False  # False: the Gaussians are exactly at start at first
@@ -122,20 +116,17 @@ class GaussianHead(nn.Module):
         super().__init__()
         self.mlp = mlp(d_model, d_model, sum(_HEAD_SIZES))
         with torch.no_grad():
-            self.init_output(self.mlp[-1])
-
-    def init_output(self, out: nn.Linear) -> None:
-        """The output layer at first: small, identity rotation, view-independent, opacity self.opacity."""
-        position, *others, sh1 = out.weight.split(_HEAD_SIZES)
-        if not self.moves_at_first:
-            position.zero_()
-        for weight in others:
-            weight.mul_(0.1)
-        sh1.zero_()
-        out.bias.zero_()
-        _, _, quat, opacity, _, _ = out.bias.split(_HEAD_SIZES)
-        quat.copy_(quat.new_tensor(IDENTITY_QUAT))
-        opacity.fill_(logit(self.opacity))
+            out = self.mlp[-1]  # small, identity rotation, view-independent, opacity self.opacity at first
+            position, *others, sh1 = out.weight.split(_HEAD_SIZES)
+            if not self.moves_at_first:
+                position.zero_()
+            for weight in others:
+                weight.mul_(0.1)
+            sh1.zero_()
+            out.bias.zero_()
+            _, _, quat, opacity, _, _ = out.bias.split(_HEAD_SIZES)
+            quat.copy_(quat.new_tensor(IDENTITY_QUAT))
+            opacity.fill_(logit(self.opacity))
 
     def forward(
         self,
@@ -146,7 +137,7 @@ class GaussianHead(nn.Module):
         frame: SceneFrame,
         start: torch.Tensor | Cells | None = None,
     ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); start (see position)
+        """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); start (None: none)
         -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
         raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
         mu, p = self.position(raw_mu, box, start)
@@ -161,12 +152,6 @@ class GaussianHead(nn.Module):
             sh1=sh1.unflatten(-1, (3, 3)),
         )
         return gaussians, p
-
-    def position(
-        self, raw: torch.Tensor, box: ObjectBox, start: torch.Tensor | Cells | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """raw (B, K, G, 3), the boxes (B, K), where the Gaussians start -> centres, box coordinates (B, K, G, 3)."""
-        raise NotImplementedError
 
     def unit(self, box: ObjectBox, g: int, start: torch.Tensor | Cells | None) -> torch.Tensor:
         """-> the scale unit (B, K, 1, 1): G Gaussians tile the box."""
@@ -235,12 +220,6 @@ def box_grid(side: int) -> torch.Tensor:
     return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
 
 
-def cell_at(t: torch.Tensor) -> torch.Tensor:
-    """Box coordinates (..., 3) -> the coarse cell each point is in (...), its index in box_grid(GRID_SIDE)."""
-    x, y, z = ((t + 1) / 2 * GRID_SIDE).long().clamp(0, GRID_SIDE - 1).unbind(-1)
-    return (x * GRID_SIDE + y) * GRID_SIDE + z
-
-
 @torch.no_grad()
 def fit_box(refine: Gaussians) -> ObjectBox:
     """The refine's Gaussians (B, K, G, ...) -> the box about each slot's (B, K), from the opacity-weighted mean and
@@ -301,8 +280,10 @@ def passing_opacity(refine: Gaussians, box: ObjectBox) -> torch.Tensor:
     opacity = refine.opacity[..., None].expand(points.shape[:-1]).flatten(2)  # each point's Gaussian's
     t = box.coords(points.flatten(2, 3))
     inside = (t.abs() <= 1).all(-1)
+    x, y, z = ((t + 1) / 2 * GRID_SIDE).long().clamp(0, GRID_SIDE - 1).unbind(-1)
+    cell = (x * GRID_SIDE + y) * GRID_SIDE + z  # the one each point is in, box_grid's order
     highest = opacity.new_zeros(*opacity.shape[:2], GRID_SIDE**3)
-    highest = highest.scatter_reduce(2, cell_at(t), opacity * inside, "amax")
+    highest = highest.scatter_reduce(2, cell, opacity * inside, "amax")
     passes = highest > SPLIT_OPACITY * highest.amax(-1, keepdim=True)
     return highest * passes
 
@@ -317,10 +298,6 @@ class Cells(NamedTuple):
     source: torch.Tensor
     part: torch.Tensor
     used: torch.Tensor
-
-    def inherit(self, q: torch.Tensor) -> torch.Tensor:
-        """The coarse cells' features (B, K, M, d) -> each cell's, its coarse cell's (B, K, N, d)."""
-        return q.gather(2, self.source[..., None].expand(-1, -1, -1, q.shape[-1]))
 
 
 @torch.compiler.disable  # how many cells depends on the data
@@ -386,7 +363,7 @@ class ObjectDecoder(nn.Module):
         [the sketch, the refine, the grid (the final ones; opacity 0: no Gaussian, only room)]; the boxes
         the sketch and the refine are kept in (B, K); the presence (B, K); scene frame."""
         box, colour = self.region(slots, maps, frame)
-        presence = slot_presence(maps.attn[:, 1:])
+        presence = (maps.attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)
 
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
@@ -399,7 +376,7 @@ class ObjectDecoder(nn.Module):
         q_cells = self.grid_layer(q_cells, self.grid, grid_box, q, refine)
         passing = passing_opacity(refine, grid_box)
         cells = split_cells(passing, self.grid, self.parts)
-        q_grid = cells.inherit(q_cells) + self.part_embed(cells.part)
+        q_grid = torch.take_along_dim(q_cells, cells.source[..., None], 2) + self.part_embed(cells.part)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
         return [sketch, refine, grid], box, presence
