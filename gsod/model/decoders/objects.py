@@ -128,11 +128,12 @@ class SketchLayer(nn.Module):
         return x
 
 
-class SketchHead(nn.Module):
-    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). The sketch's: its
-    position from the feature alone."""
+class GaussianHead(nn.Module):
+    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). Each stage's head says
+    where from its start (position)."""
 
     opacity = 0.5  # at first
+    moves_at_first = False  # False: the Gaussians are exactly at start at first
 
     def __init__(self, d_model: int):
         super().__init__()
@@ -142,6 +143,8 @@ class SketchHead(nn.Module):
 
     def init_output(self, out: nn.Linear) -> None:
         """The output layer at first: small, identity rotation, view-independent, opacity self.opacity."""
+        if not self.moves_at_first:
+            out.weight[:_SCALE].zero_()
         out.weight[_SCALE:].mul_(0.1)
         out.weight[_SH1:].zero_()  # view-independent at first
         out.bias.zero_()
@@ -155,17 +158,17 @@ class SketchHead(nn.Module):
         colour: torch.Tensor,
         presence: torch.Tensor,
         frame: SceneFrame,
-        prev: torch.Tensor | Cells | None = None,
+        start: torch.Tensor | Cells | None = None,
     ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); prev (see position)
+        """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); start (see position)
         -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
         raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
-        mu, p = self.position(raw_mu, box, prev)
+        mu, p = self.position(raw_mu, box, start)
         pixel = frame.view0.pixel_size(mu)[..., None]  # scale floor: a view-0 pixel
 
         gaussians = Gaussians(
             mu=mu,
-            scale=pixel + self.unit(box, mu.shape[2], prev) * torch.exp(log_scale),
+            scale=pixel + self.unit(box, mu.shape[2], start) * torch.exp(log_scale),
             quat=F.normalize(quat, dim=-1),
             opacity=torch.sigmoid(opacity[..., 0]) * presence[..., None],
             rgb=shift_colour(colour[..., None, :], rgb),  # the slot's colour + a residual
@@ -174,14 +177,24 @@ class SketchHead(nn.Module):
         return gaussians, p
 
     def position(
-        self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor | None
+        self, raw: torch.Tensor, box: ObjectBox, start: torch.Tensor | Cells | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """raw: box coordinates before tanh (B, K, G, 3) -> centres (B, K, G, 3), raw."""
-        return box.point_at(torch.tanh(raw)), raw
+        """raw (B, K, G, 3), the boxes (B, K), where the Gaussians start -> centres, box coordinates (B, K, G, 3)."""
+        raise NotImplementedError
 
-    def unit(self, box: ObjectBox, g: int, prev: torch.Tensor | Cells | None) -> torch.Tensor:
+    def unit(self, box: ObjectBox, g: int, start: torch.Tensor | Cells | None) -> torch.Tensor:
         """-> the scale unit (B, K, 1, 1): G Gaussians tile the box."""
         return box.extent.mean(-1)[..., None, None] / math.sqrt(g)
+
+
+class SketchHead(GaussianHead):
+    """The sketch's head: positions from the feature alone."""
+
+    moves_at_first = True
+
+    def position(self, raw: torch.Tensor, box: ObjectBox, start: None) -> tuple[torch.Tensor, torch.Tensor]:
+        """raw: box coordinates before tanh (B, K, G, 3) -> centres (B, K, G, 3), raw."""
+        return box.point_at(torch.tanh(raw)), raw
 
 
 # Stage 2, the refine: each Gaussian reads view 0.
@@ -217,17 +230,13 @@ class RefineLayer(nn.Module):
         return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians.scale, box)))
 
 
-class RefineHead(SketchHead):
+class RefineHead(GaussianHead):
     """The refine's head: moves the previous stage's Gaussians by a residual on their box coordinates before
     tanh (none at first)."""
 
-    def init_output(self, out: nn.Linear) -> None:
-        super().init_output(out)
-        out.weight[:_SCALE].zero_()  # where the previous stage left them at first
-
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """prev: the previous stage's p (B, K, G, 3) -> centres (B, K, G, 3), prev + raw."""
-        p = prev + raw
+    def position(self, raw: torch.Tensor, box: ObjectBox, start: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """start: the previous stage's p (B, K, G, 3) -> centres (B, K, G, 3), start + raw."""
+        p = start + raw
         return box.point_at(torch.tanh(p)), p
 
 
@@ -333,20 +342,20 @@ class GridLayer(nn.Module):
         return q + self.mlp(self.norm_mlp(q))
 
 
-class GridHead(RefineHead):
+class GridHead(GaussianHead):
     """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
     first, faint (GRID_OPACITY)."""
 
     opacity = GRID_OPACITY
 
-    def position(self, raw: torch.Tensor, box: ObjectBox, prev: Cells) -> tuple[torch.Tensor, torch.Tensor]:
-        """prev: the cells -> centres (B, K, G, 3), box coordinates."""
-        t = prev.center + CELL_JITTER * 2 * prev.half * torch.tanh(raw)
+    def position(self, raw: torch.Tensor, box: ObjectBox, start: Cells) -> tuple[torch.Tensor, torch.Tensor]:
+        """start: the cells -> centres (B, K, G, 3), box coordinates."""
+        t = start.center + CELL_JITTER * 2 * start.half * torch.tanh(raw)
         return box.point_at(t), t
 
-    def unit(self, box: ObjectBox, g: int, prev: Cells) -> torch.Tensor:
+    def unit(self, box: ObjectBox, g: int, start: Cells) -> torch.Tensor:
         """-> half a cell along each axis (B, K, G, 3)."""
-        return box.half_spans()[..., None, :] * prev.half
+        return box.half_spans()[..., None, :] * start.half
 
 
 class ObjectDecoder(nn.Module):
