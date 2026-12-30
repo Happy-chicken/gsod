@@ -29,34 +29,17 @@ from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
 from gsod.utils.rotations import quat_rotate
 
-# Attention area (fraction of tokens) at which a slot is fully present.
-AREA_FULL = 0.006
-# Grid: coarse cells per box side (each a feature, and a Gaussian); those a refine Gaussian passes through split into
-# 2 x 2 x 2 (a Gaussian each, from the cell's feature).
-GRID_SIDE = 8
-# The grid's box: half sizes in std devs of the refine's positions (sqrt(3) for an even spread; the rest: room for
-# what it misses), at least (units of R).
-GRID_BOX_STDS, GRID_BOX_MIN = 2.5, 0.05
-# A refine Gaussian passes through the cells it has a point in, at these std devs along each of its axes; it counts
-# if its opacity is above this share of the slot's highest.
-SPLIT_OPACITY, SPLIT_REACH = 0.1, (-1.0, -0.5, 0.0, 0.5, 1.0)
-# Cells split per slot, at most; the batch's room for them, a multiple of SPLIT_STEP (few shapes to compile).
-MAX_SPLITS, SPLIT_STEP = 256, 32
-# How far a cell's Gaussian may move (cells); its opacity at first (low: a box side's faint cells stack along a
-# ray); frequency bands of the cells' position encoding.
-CELL_JITTER, GRID_OPACITY, GRID_PE_BANDS = 0.5, 0.01, 4
-# Initial box half side (units of R; an initial value, not a limit).
-BOX_INIT = 0.25
-# Spread of the learned queries (how far apart Gaussians start).
-QUERY_STD = 2.0
-# Transformer: heads, the sketch's layers; RegionHead MLP width.
+AREA_FULL = 0.006  # attention area (fraction of tokens) at which a slot is fully present
+BOX_INIT = 0.25  # box half side at first (units of R)
+QUERY_STD = 2.0  # spread of the learned queries (how far apart Gaussians start)
 N_HEADS, N_SKETCH_LAYERS = 4, 2
-REGION_HIDDEN = 64
-# anchor_init weights tokens by attn ** this (lean to the stronger core).
-_ANCHOR_SHARPNESS = 2.0
-# A head's raw output per Gaussian: position, log scale, quat, opacity, rgb residual, sh1; where each starts.
-_HEAD_SIZES = (3, 3, 4, 1, 3, 9)
-_SCALE, _QUAT, _OPACITY, _SH1 = 3, 6, 10, 14
+_HEAD_SIZES = (3, 3, 4, 1, 3, 9)  # a head's raw output: position, log scale, quat, opacity, rgb residual, sh1
+
+GRID_SIDE, GRID_PE_BANDS = 8, 4  # coarse cells per box side; frequency bands of their position encoding
+GRID_BOX_STDS, GRID_BOX_MIN = 2.5, 0.05  # its box: half sizes in std devs of the refine's positions, at least (R)
+SPLIT_REACH = (-1.0, -0.5, 0.0, 0.5, 1.0)  # where a refine Gaussian passes: std devs along each of its axes
+SPLIT_OPACITY = 0.1  # it counts above this share of the slot's highest opacity
+MAX_SPLITS, SPLIT_STEP = 256, 32  # cells split per slot, at most; rounded up to a multiple (few shapes to compile)
 
 
 # The box.
@@ -74,8 +57,8 @@ def init_attention_anchor(
     t = (-origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
     xy = (origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
     points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
-    # Attention-weighted mean, weights attn ** _ANCHOR_SHARPNESS normalised.
-    p = (_ANCHOR_SHARPNESS * attn.clamp_min(1e-8).log()).softmax(dim=-1)
+    # Mean weighted by attention squared (leans to the stronger core).
+    p = (2 * attn.clamp_min(1e-8).log()).softmax(dim=-1)
     return p @ points, p @ colours
 
 
@@ -91,7 +74,7 @@ class RegionHead(nn.Module):
 
     def __init__(self, z_dim: int):
         super().__init__()
-        self.mlp = mlp(z_dim, REGION_HIDDEN, 5)  # shift along, shift across, log (ex, ey, ez)
+        self.mlp = mlp(z_dim, z_dim, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
     def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> tuple[ObjectBox, torch.Tensor]:
@@ -143,13 +126,16 @@ class GaussianHead(nn.Module):
 
     def init_output(self, out: nn.Linear) -> None:
         """The output layer at first: small, identity rotation, view-independent, opacity self.opacity."""
+        position, *others, sh1 = out.weight.split(_HEAD_SIZES)
         if not self.moves_at_first:
-            out.weight[:_SCALE].zero_()
-        out.weight[_SCALE:].mul_(0.1)
-        out.weight[_SH1:].zero_()  # view-independent at first
+            position.zero_()
+        for weight in others:
+            weight.mul_(0.1)
+        sh1.zero_()
         out.bias.zero_()
-        out.bias[_QUAT : _QUAT + 4] = out.bias.new_tensor(IDENTITY_QUAT)
-        out.bias[_OPACITY] = logit(self.opacity)
+        _, _, quat, opacity, _, _ = out.bias.split(_HEAD_SIZES)
+        quat.copy_(quat.new_tensor(IDENTITY_QUAT))
+        opacity.fill_(logit(self.opacity))
 
     def forward(
         self,
@@ -361,14 +347,13 @@ def split_cells(passing: torch.Tensor, grid: torch.Tensor, parts: torch.Tensor) 
 
 
 class GridHead(GaussianHead):
-    """A cell's feature -> its Gaussian: kept within CELL_JITTER cells of the cell's centre, a cell wide at
-    first, faint (GRID_OPACITY)."""
+    """A cell's feature -> its Gaussian: its centre kept in the cell, a cell wide at first."""
 
-    opacity = GRID_OPACITY
+    opacity = 0.01  # low: a box side's faint cells stack along a ray
 
     def position(self, raw: torch.Tensor, box: ObjectBox, start: Cells) -> tuple[torch.Tensor, torch.Tensor]:
         """start: the cells -> centres (B, K, G, 3), box coordinates."""
-        t = start.center + CELL_JITTER * 2 * start.half * torch.tanh(raw)
+        t = start.center + start.half * torch.tanh(raw)
         return box.point_at(t), t
 
     def unit(self, box: ObjectBox, g: int, start: Cells) -> torch.Tensor:
@@ -400,28 +385,20 @@ class ObjectDecoder(nn.Module):
         """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the refine, the grid (the final ones; opacity 0: no Gaussian, only room)]; the boxes
         the sketch and the refine are kept in (B, K); the presence (B, K); scene frame."""
-        # Where each object is, its colour, how present it is.
         box, colour = self.region(slots, maps, frame)
         presence = slot_presence(maps.attn[:, 1:])
 
-        # 1. The sketch: free Gaussians in the box, from the slot alone.
         q = self.sketch_layer(self.queries, slots)
         sketch, p = self.sketch_head(q, box, colour, presence, frame)
 
-        # 2. The refine: they read view 0 and move.
         q = self.refine_layer(q, p, sketch, box, maps, frame)
         refine, _ = self.refine_head(q, box, colour, presence, frame, p)
 
-        # 3. The grid. A box about the refine:
         grid_box = fit_box(refine)
-        # a feature per coarse cell, from the refine;
         q_cells = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
         q_cells = self.grid_layer(q_cells, self.grid, grid_box, q, refine)
-        # which cells the refine passes through;
         passing = passing_opacity(refine, grid_box)
-        # those split into 8;
         cells = split_cells(passing, self.grid, self.parts)
-        # a Gaussian per cell, from its coarse cell's feature.
         q_grid = cells.inherit(q_cells) + self.part_embed(cells.part)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
