@@ -8,6 +8,9 @@ Metrics (nan without GT masks), averaged per scene:
             n_duplicate        objects split over slots
             fg_on_bg           GT background drawn by object slots
             n_gaussians        Gaussians per slot that draws something
+            n_effective        those of them that are effective (opacity above EFFECTIVE_OPACITY)
+            effective_share    n_effective / n_gaussians, per slot
+            mean_opacity       their mean opacity, effective or not
 """
 
 from __future__ import annotations
@@ -31,6 +34,9 @@ DIAGNOSTIC_KEYS = (
     "n_duplicate",
     "fg_on_bg",
     "n_gaussians",
+    "n_effective",
+    "effective_share",
+    "mean_opacity",
 )
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
@@ -82,7 +88,11 @@ def scene_metrics(scene: Scene) -> dict[str, float]:
         out["psnr"] = psnr(float(((rgb - target) ** 2).mean()))
         out["ssim"] = _nanmean([float(ssim(rgb[v : v + 1], target[v : v + 1])) for v in range(len(rgb))])
         out["lpips"] = float(_lpips(rgb.device)(2 * rgb - 1, 2 * target - 1).mean())  # inputs in [-1, 1]
-    out["n_gaussians"] = _nanmean([row["gaussians"] for row in scene.slots if row["role"] != "empty"])
+    drawn = [row for row in scene.slots if row["role"] != "empty"]
+    out["n_gaussians"] = _nanmean([row["gaussians"] for row in drawn])
+    out["n_effective"] = _nanmean([row["effective"] for row in drawn])
+    out["effective_share"] = _nanmean([row["effective"] / max(row["gaussians"], 1) for row in drawn])
+    out["mean_opacity"] = _nanmean([row["opacity"] for row in drawn])
     gt, mask = scene.gt, scene.mask
     if gt is None:
         return out
