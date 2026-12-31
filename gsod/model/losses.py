@@ -1,12 +1,12 @@
 """Reconstruction loss (no masks), every view:
 
-total = recon * MSE (images in [-1, 1]) + lpips * LPIPS (from late_start of training on)
-        + (recon * MSE + lpips * LPIPS) of each earlier stage's render (aux_sketch,
-          aux_refine), each with the same weight as the final one
+total = recon * MSE (images in [-1, 1])
+        + recon * MSE of each earlier stage's render (aux_sketch, aux_refine)
+        + lpips * LPIPS of the final render
         + box * mean object box half size + opacity * mean opacity of the refine and the grid
         + entropy * mean binary entropy of each pixel's object weight
         + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss),
-          all four from late_start of training on
+          all five from late_start of training on
 """
 
 from __future__ import annotations
@@ -43,8 +43,9 @@ def photometric(rendered: torch.Tensor, images: torch.Tensor) -> torch.Tensor:
 
 
 def perceptual(rendered: torch.Tensor, images: torch.Tensor) -> torch.Tensor:
-    """Renders and images (..., 3, H, W) in [0, 1] -> LPIPS; every view at once."""
-    return lpips_distance(rendered.flatten(0, -4), images.flatten(0, -4), LPIPS_NET)
+    """Renders and images (..., 3, H, W) in [0, 1] -> LPIPS, in half precision; every view at once."""
+    with torch.autocast(rendered.device.type, torch.bfloat16):
+        return lpips_distance(rendered.flatten(0, -4), images.flatten(0, -4), LPIPS_NET)
 
 
 def critic_loss(critic: Discriminator, real: torch.Tensor, fake: torch.Tensor) -> torch.Tensor:
@@ -82,21 +83,17 @@ class GSODLoss(nn.Module):
         """images (B, V, 3, H, W), progress: fraction of training done -> (total, per-term values for
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
-        late = progress >= cfg.late_start  # late terms, once objects exist
-        with_lpips = late and cfg.lpips > 0
         terms = {"recon": photometric(outputs.rendered.rgb, images)}
         weights = {"recon": cfg.recon}
-        if with_lpips:
-            terms["lpips"] = perceptual(outputs.rendered.rgb, images)
-            weights["lpips"] = cfg.lpips
         rgb_aux = outputs.rendered.rgb_aux
         covered = images[:, : rgb_aux.shape[2]]  # the views the earlier stages cover (first V')
         for name, render in zip(("aux_sketch", "aux_refine"), rgb_aux.unbind(1)):
             terms[name] = cfg.recon * photometric(render, covered)
-            if with_lpips:
-                terms[name] = terms[name] + cfg.lpips * perceptual(render, covered)
             weights[name] = 1.0
-        if late:
+        if progress >= cfg.late_start:  # late terms, once objects exist
+            if cfg.lpips > 0:  # the final render sharp
+                terms["lpips"] = perceptual(outputs.rendered.rgb, images)
+                weights["lpips"] = cfg.lpips
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs.box.extent.mean()
                 weights["box"] = cfg.box
