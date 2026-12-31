@@ -212,8 +212,8 @@ class RefineHead(GaussianHead):
 
 
 # Stage 3, the grid: the refine carried on to Gaussians on a regular grid, denser where the refine is. In order:
-# a box about the refine (fit_box), a feature per coarse cell (GridLayer), which cells the refine passes through
-# (passing_opacity), those split (split_cells), a Gaussian per cell (GridHead).
+# a box about the refine (fit_box), which coarse cells the refine passes through (passing_opacity), those split
+# (split_cells), a feature per cell, from the refine (GridLayer), a Gaussian per cell (GridHead).
 def box_grid(side: int) -> torch.Tensor:
     """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
     c = (torch.arange(side) + 0.5) / side * 2 - 1
@@ -230,36 +230,6 @@ def fit_box(refine: Gaussians) -> ObjectBox:
     top = mean[..., 2:] + GRID_BOX_STDS * std[..., 2:]  # from the floor up
     extent = torch.cat([GRID_BOX_STDS * std[..., :2], 0.5 * top], -1)
     return ObjectBox(mean[..., :2], extent.clamp_min(GRID_BOX_MIN))
-
-
-class GridLayer(nn.Module):
-    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> FFN;
-    pre-norm. Linear in the number of cells."""
-
-    def __init__(self, d: int):
-        super().__init__()
-        self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
-        self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
-        self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d)
-        self.mlp = mlp(d, FFN_RATIO * d, d, act=nn.GELU)
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        t: torch.Tensor,
-        box: ObjectBox,
-        refine_q: torch.Tensor,
-        refine: Gaussians,
-    ) -> torch.Tensor:
-        """The coarse cells' q (B, K, M, d) and centres t (M, 3) in the boxes (B, K); the refine stage's q
-        (B, K, G, d) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
-        h, kv = self.norm_q(q), self.norm_kv(refine_q)
-        scale = (box.half_spans() / GRID_SIDE)[..., None, :].expand(*q.shape[:-1], 3)  # half a cell
-        pos = self.pos_embed(position_input(t, scale, box))
-        pos_refine = self.pos_embed(position_input(box.coords(refine.mu), refine.scale, box))
-        q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
-        return q + self.mlp(self.norm_mlp(q))
 
 
 def points_along(gaussians: Gaussians) -> torch.Tensor:
@@ -290,21 +260,18 @@ def passing_opacity(refine: Gaussians, box: ObjectBox) -> torch.Tensor:
 
 class Cells(NamedTuple):
     """Every slot's cells, uneven in size, tiling its box: centres center (B, K, N, 3) and half sizes half (B, K, N, 1)
-    in box coordinates; source (B, K, N): the coarse cell each comes from; part (B, K, N): 0, all of it, or 1-8, which
-    of its children; used (B, K, N): False for the room a slot does not need."""
+    in box coordinates; used (B, K, N): False for the room a slot does not need."""
 
     center: torch.Tensor
     half: torch.Tensor
-    source: torch.Tensor
-    part: torch.Tensor
     used: torch.Tensor
 
 
 @torch.compiler.disable  # how many cells depends on the data
 @torch.no_grad()
-def split_cells(passing: torch.Tensor, grid: torch.Tensor, parts: torch.Tensor) -> Cells:
-    """passing_opacity (B, K, M), the coarse cells' centres (M, 3), the parts' offsets from them (9, 3) -> the Cells:
-    a cell nothing passes through stays whole, the others become their 8 children."""
+def split_cells(passing: torch.Tensor, grid: torch.Tensor, octants: torch.Tensor) -> Cells:
+    """passing_opacity (B, K, M), the coarse cells' centres (M, 3), a cell's 8 children's offsets (8, 3) -> the
+    Cells: a cell nothing passes through stays whole, the others become their 8 children."""
     # Which to split: the cells passed through, the most opaque first, up to MAX_SPLITS.
     passed = passing > 0
     most = int(passed.sum(-1).max())
@@ -313,14 +280,43 @@ def split_cells(passing: torch.Tensor, grid: torch.Tensor, parts: torch.Tensor) 
     chosen = passed.gather(-1, cell)  # False: room this slot does not need
     split = torch.zeros_like(passed).scatter(-1, cell, chosen)  # (B, K, M)
 
-    # The split: every coarse cell, whole (part 0) or its first child (1); then the 7 other children (2-8) of each.
-    first = torch.arange(len(grid), device=grid.device).expand_as(split)
-    others = torch.arange(2, len(parts), device=grid.device)
-    source = torch.cat([first, cell.repeat_interleave(len(others), -1)], -1)
-    part = torch.cat([split.long(), others.repeat(room).expand(*cell.shape[:2], -1)], -1)
-    used = torch.cat([torch.ones_like(split), chosen.repeat_interleave(len(others), -1)], -1)
-    half = torch.where(part > 0, 0.5 / GRID_SIDE, 1.0 / GRID_SIDE)[..., None]
-    return Cells(grid[source] + parts[part], half, source, part, used)
+    # The split: every coarse cell, whole or its first child in its place; then the 7 other children of each.
+    first = grid + octants[0] * split[..., None]
+    others = (grid[cell][..., None, :] + octants[1:]).flatten(2, 3)
+    used = chosen.repeat_interleave(len(octants) - 1, -1)
+    fine = torch.cat([split, torch.ones_like(used)], -1)
+    half = torch.where(fine, 0.5 / GRID_SIDE, 1.0 / GRID_SIDE)[..., None]
+    return Cells(torch.cat([first, others], 2), half, torch.cat([torch.ones_like(split), used], -1))
+
+
+class GridLayer(nn.Module):
+    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> FFN;
+    pre-norm. Linear in the number of cells."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
+        self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
+        self.norm_mlp = nn.LayerNorm(d)
+        self.mlp = mlp(d, FFN_RATIO * d, d, act=nn.GELU)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        cells: Cells,
+        box: ObjectBox,
+        refine_q: torch.Tensor,
+        refine: Gaussians,
+    ) -> torch.Tensor:
+        """The cells' q (B, K, N, d), the cells, the boxes (B, K); the refine stage's q (B, K, G, d) and Gaussians
+        (B, K, G, ...) -> the cells' q (B, K, N, d)."""
+        h, kv = self.norm_q(q), self.norm_kv(refine_q)
+        half = box.half_spans()[..., None, :] * cells.half
+        pos = self.pos_embed(position_input(cells.center, half, box))
+        pos_refine = self.pos_embed(position_input(box.coords(refine.mu), refine.scale, box))
+        q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
+        return q + self.mlp(self.norm_mlp(q))
 
 
 class GridHead(GaussianHead):
@@ -349,10 +345,8 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
         self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
-        # From a coarse cell's centre: to its own (part 0), to its children's (parts 1-8).
-        self.register_buffer("parts", F.pad(box_grid(2) / GRID_SIDE, (0, 0, 1, 0)), persistent=False)
-        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a coarse cell's position -> its q
-        self.part_embed = nn.Embedding(len(self.parts), d)  # added to that q: which part of the cell a Gaussian is for
+        self.register_buffer("octants", box_grid(2) / GRID_SIDE, persistent=False)  # a cell's children, from its centre
+        self.grid_embed = mlp(4 + 6 * GRID_PE_BANDS, d, d)  # a cell's position and log half size -> its q
         self.grid_layer = GridLayer(d)
         self.grid_head = GridHead(d)
 
@@ -372,11 +366,10 @@ class ObjectDecoder(nn.Module):
         refine, _ = self.refine_head(q, box, colour, presence, frame, p)
 
         grid_box = fit_box(refine)
-        q_cells = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
-        q_cells = self.grid_layer(q_cells, self.grid, grid_box, q, refine)
         passing = passing_opacity(refine, grid_box)
-        cells = split_cells(passing, self.grid, self.parts)
-        q_grid = torch.take_along_dim(q_cells, cells.source[..., None], 2) + self.part_embed(cells.part)
+        cells = split_cells(passing, self.grid, self.octants)
+        q_grid = self.grid_embed(torch.cat([positional_encoding(cells.center, GRID_PE_BANDS), cells.half.log()], -1))
+        q_grid = self.grid_layer(q_grid, cells, grid_box, q, refine)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
         return [sketch, refine, grid], box, presence
