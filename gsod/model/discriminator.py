@@ -1,4 +1,5 @@
-"""A residual discriminator on PATCH x PATCH crops: a crop -> one realism logit, its features. Equalised learning rate,
+"""A conditional residual discriminator on one random PATCH x PATCH crop per image: an image and the
+blurred truth of its view -> one logit, real and true to that view. Equalised learning rate,
 average-pool downsampling, residual blocks, minibatch stddev."""
 
 from __future__ import annotations
@@ -9,7 +10,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-PATCH = 64  # an image is judged on one random PATCH x PATCH crop
+PATCH = 64  # each image judged on one random PATCH x PATCH crop
+BLUR = 8  # the truth is shown averaged over BLUR x BLUR pixels: what is where, no detail
 WIDTHS = {64: 32, 32: 64, 16: 64, 8: 128, 4: 128}  # feature side -> channels
 GAIN = 1.4  # gain after each block (about sqrt(2))
 LEAKY_SLOPE = 0.2
@@ -76,6 +78,11 @@ def random_patches(images: torch.Tensor) -> torch.Tensor:
     return images.permute(0, 2, 3, 1)[scene, y + side[:, None], x + side].permute(0, 3, 1, 2)
 
 
+def blurred(images: torch.Tensor) -> torch.Tensor:
+    """Images (N, C, H, W) -> the same without their detail: BLUR x BLUR means, interpolated back."""
+    return F.interpolate(F.avg_pool2d(images, BLUR), scale_factor=BLUR, mode="bilinear", align_corners=False)
+
+
 def minibatch_stddev(x: torch.Tensor) -> torch.Tensor:
     """(N, C, H, W) -> (N, C + 1, H, W): + the features' stddev across each group of images (variety)."""
     n, c, h, w = x.shape
@@ -86,25 +93,23 @@ def minibatch_stddev(x: torch.Tensor) -> torch.Tensor:
 
 
 class Discriminator(nn.Module):
-    """Patches (N, 3, PATCH, PATCH) in [0, 1] -> logits (N,), real > 0; each block's features (N, C, h, w).
+    """Images and the true images of their views (N, 3, H, W) in [0, 1], H, W >= PATCH -> logits (N,), each
+    from a random patch of the image and of its blurred truth, at the same place; real > 0.
     The padded 1x1 first conv makes the side PATCH + 2; the pools floor it back to 4."""
 
     def __init__(self):
         super().__init__()
         sides = [PATCH >> i for i in range(len(WIDTHS))]  # 64, 32, 16, 8, 4
         blocks = [ResBlock(WIDTHS[a], WIDTHS[b]) for a, b in zip(sides, sides[1:])]
-        self.convs = nn.Sequential(ConvLayer(3, WIDTHS[PATCH], 1), *blocks)
+        self.convs = nn.Sequential(ConvLayer(6, WIDTHS[PATCH], 1), *blocks)
         c = WIDTHS[sides[-1]]
         self.final_conv = ConvLayer(c + 1, c, 3)
         self.hidden = EqualLinear(c * sides[-1] ** 2, c, bias=False)
         self.out = EqualLinear(c, 1)
 
-    def forward(self, patches: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        first, *blocks = self.convs
-        x, features = first(2.0 * patches - 1.0), []
-        for block in blocks:
-            x = block(x)
-            features.append(x)
-        x = self.final_conv(minibatch_stddev(x * GAIN)) * GAIN
+    def forward(self, images: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
+        pairs = random_patches(torch.cat([images, blurred(truth)], 1))
+        x = self.convs(2.0 * pairs - 1.0) * GAIN
+        x = self.final_conv(minibatch_stddev(x)) * GAIN
         x = F.leaky_relu(self.hidden(x.flatten(1)), LEAKY_SLOPE) * GAIN
-        return self.out(x)[:, 0], features
+        return self.out(x)[:, 0]
