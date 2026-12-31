@@ -15,6 +15,7 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
+    score: float = 0.01  # the refine's scores (where the grid splits its cells); trains the score head alone
     late_start: float = 0.3  # box, opacity, entropy and adv from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity, refine and grid (only what the views need stays opaque)

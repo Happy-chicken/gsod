@@ -6,8 +6,8 @@ batch of scenes at once.
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
                               (slot alone), the refine (reading view 0), the grid
-                              (a Gaussian per cell of a grid tiling a box fitted
-                              to the refine, the cells finer where the refine is)
+                              (a Gaussian per cell of a grid, only where the refine
+                              is, the cells finer where its scores are high)
     bg_decoder                background slot -> flat Gaussians on the floor
     render (renderer.py)      all Gaussians blended together; in training, the earlier
                               stages rendered for the aux losses
@@ -34,12 +34,13 @@ from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 @dataclass
 class ModelOutput:
     """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last (opacity 0: no Gaussian), world
-    background (B, M, ...), and their render; slot attention attn (B, K, s*s); view 0's frame,
-    the object slots' boxes in it (B, K-1) and how present each slot is (B, K-1)."""
+    background (B, M, ...), and their render; the refine's scores (B, K-1, G); slot attention attn
+    (B, K, s*s); view 0's frame, the object slots' boxes in it (B, K-1) and how present each slot is (B, K-1)."""
 
     stages: list[Gaussians]
     background: Gaussians
     rendered: Rendered
+    score: torch.Tensor
     attn: torch.Tensor
     frame: SceneFrame
     box: ObjectBox
@@ -105,7 +106,7 @@ class GSODModel(nn.Module):
         small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
         maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
         background = self.bg_decoder(bg_slot, maps, frame).place(frame)
-        stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
+        stages, score, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: sketch, refine, grid
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)
-        return ModelOutput(stages, background, rendered, attn, frame, box, presence)
+        return ModelOutput(stages, background, rendered, score, attn, frame, box, presence)

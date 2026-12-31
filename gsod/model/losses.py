@@ -3,10 +3,11 @@
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_refine), each with the same weight as the final one
+        + score * error of the refine's scores, against aux_refine's gradient at its Gaussians
         + box * mean object box half size + opacity * mean opacity of the refine and the grid
         + entropy * mean binary entropy of each pixel's object weight
         + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss),
-          all four from late_start of training on
+          the last four from late_start of training on
 """
 
 from __future__ import annotations
@@ -62,6 +63,17 @@ def pixel_entropy(object_alpha: torch.Tensor) -> torch.Tensor:
     return -(o * o.log() + (1 - o) * (1 - o).log()).mean()
 
 
+def score_loss(score: torch.Tensor, mu: torch.Tensor, loss: torch.Tensor, presence: torch.Tensor) -> torch.Tensor:
+    """Gaussians' scores (B, K-1, G), their centres, a loss of their render, the slots' presence (B, K-1) -> mean
+    |score - target|, slots weighted by presence; target: how much the loss would change by moving the Gaussian, g,
+    as g / (g + the slot's mean g): 0.5 for an average one."""
+    (grad,) = torch.autograd.grad(loss, mu, retain_graph=True)  # through the render only, not the networks
+    g = grad.norm(dim=-1)
+    target = g / (g + g.mean(-1, keepdim=True)).clamp_min(1e-12)
+    error = (score - target).abs().mean(-1)
+    return (presence * error).sum() / presence.sum().clamp_min(1e-6)
+
+
 def photometric(rendered: torch.Tensor, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Renders and images (..., 3, H, W) in [0, 1] -> MSE (images in [-1, 1]), 1 - SSIM; every view at once."""
     rendered, images = rendered.flatten(0, -4), images.flatten(0, -4)
@@ -112,6 +124,9 @@ class GSODLoss(nn.Module):
             mse, dssim = photometric(render, covered)
             terms[name] = cfg.recon * mse + cfg.ssim * dssim
             weights[name] = 1.0
+        if cfg.score > 0:  # where the refine draws the images worst: where the grid splits its cells
+            terms["score"] = score_loss(outputs.score, outputs.stages[1].mu, terms["aux_refine"], outputs.presence)
+            weights["score"] = cfg.score
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs.box.extent.mean()
