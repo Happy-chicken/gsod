@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.lifter import PixelLifter
+from gsod.model.decoders.lifter import PixelLifter, sample_own_pixels
 from gsod.model.decoders.maps import ImageMaps
 from gsod.model.layers import (
     FFN_RATIO,
@@ -213,7 +213,7 @@ class RefineHead(GaussianHead):
 
 # Stage 3, the grid: the refine carried on to Gaussians on a regular grid, denser where the refine is. In order:
 # a box about the refine (fit_box), a feature per coarse cell (GridLayer), which cells the refine passes through
-# (passing_opacity), those split (split_cells), a Gaussian per cell (GridHead).
+# (passing_opacity), those split (split_cells), view 0's pixel at each cell, a Gaussian per cell (GridHead).
 def box_grid(side: int) -> torch.Tensor:
     """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
     c = (torch.arange(side) + 0.5) / side * 2 - 1
@@ -353,6 +353,7 @@ class ObjectDecoder(nn.Module):
         self.register_buffer("parts", F.pad(box_grid(2) / GRID_SIDE, (0, 0, 1, 0)), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a coarse cell's position -> its q
         self.part_embed = nn.Embedding(len(self.parts), d)  # added to that q: which part of the cell a Gaussian is for
+        self.pixel_embed = nn.Linear(z_dim + 4, d)  # and [features, rgb, ownership] of view 0's pixel at the cell
         self.grid_layer = GridLayer(d)
         self.grid_head = GridHead(d)
 
@@ -377,6 +378,8 @@ class ObjectDecoder(nn.Module):
         passing = passing_opacity(refine, grid_box)
         cells = split_cells(passing, self.grid, self.parts)
         q_grid = torch.take_along_dim(q_cells, cells.source[..., None], 2) + self.part_embed(cells.part)
+        pixels = sample_own_pixels(grid_box.point_at(cells.center)[..., None, :], maps, frame)[..., 0, :]
+        q_grid = q_grid + self.pixel_embed(pixels)
         grid, _ = self.grid_head(q_grid, grid_box, colour, presence, frame, cells)
         grid = replace(grid, opacity=grid.opacity * cells.used)
         return [sketch, refine, grid], box, presence
