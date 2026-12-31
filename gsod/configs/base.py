@@ -15,11 +15,12 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
-    late_start: float = 0.3  # box, opacity, entropy and adv from this fraction of training on
+    late_start: float = 0.3  # box, opacity, entropy, adv and match from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity, refine and grid (only what the views need stays opaque)
     entropy: float = 0.01  # binary entropy of each pixel's object weight (all object or all background)
-    adv: float = 0.01  # non-saturating GAN, renders vs images, given the blurred image; 0 = no discriminator
+    adv: float = 0.01  # non-saturating GAN, renders vs images; 0 = no discriminator
+    match: float = 0.1  # L1 between the discriminator's features of a render and of its image
     r1: float = 10.0  # R1 penalty on the discriminator at the images (every R1_EVERY steps, in train.py)
 
 

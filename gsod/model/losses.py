@@ -5,8 +5,9 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
           aux_refine), each with the same weight as the final one
         + box * mean object box half size + opacity * mean opacity of the refine and the grid
         + entropy * mean binary entropy of each pixel's object weight
-        + adv * non-saturating GAN on every view's render, given its blurred image (the discriminator
-          trained apart, critic_loss), all four from late_start of training on
+        + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss)
+        + match * L1 between the discriminator's features of each render and of its image,
+          all five from late_start of training on
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gsod.configs.base import LossConfig
-from gsod.model.discriminator import Discriminator
+from gsod.model.discriminator import Discriminator, random_patches
 from gsod.model.gsod import ModelOutput
 
 
@@ -69,28 +70,34 @@ def photometric(rendered: torch.Tensor, images: torch.Tensor) -> tuple[torch.Ten
 
 def critic_loss(critic: Discriminator, real: torch.Tensor, fake: torch.Tensor) -> torch.Tensor:
     """Images and renders (N, 3, H, W) -> the discriminator's logistic loss; no gradient to the renders."""
-    return F.softplus(critic(fake.detach(), real)).mean() + F.softplus(-critic(real, real)).mean()
+    fake_logits, _ = critic(random_patches(fake.detach()))
+    real_logits, _ = critic(random_patches(real))
+    return F.softplus(fake_logits).mean() + F.softplus(-real_logits).mean()
 
 
 def r1_penalty(critic: Discriminator, real: torch.Tensor) -> torch.Tensor:
     """Images (N, 3, H, W) -> the squared gradient norm of the discriminator at them (R1)."""
-    truth, real = real, real.detach().requires_grad_(True)
+    real = random_patches(real).requires_grad_(True)
     # forward, not the compiled call: compiled graphs have no double backward.
-    (grad,) = torch.autograd.grad(critic.forward(real, truth).sum(), real, create_graph=True)
+    (grad,) = torch.autograd.grad(critic.forward(real)[0].sum(), real, create_graph=True)
     return grad.square().flatten(1).sum(1).mean()
 
 
-def fool(critic: Discriminator, fake: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
-    """Renders and their images (N, 3, H, W) -> the generator's non-saturating loss; the
-    discriminator's weights frozen."""
+def fool(critic: Discriminator, fake: torch.Tensor, real: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Renders and their images (N, 3, H, W), cropped at the same place -> the generator's non-saturating
+    loss, the mean L1 between the discriminator's features of the two; its weights frozen."""
+    fake, real = random_patches(torch.cat([fake, real], 1)).chunk(2, 1)
     critic.requires_grad_(False)
-    loss = F.softplus(-critic(fake, real)).mean()
+    logits, fake_features = critic(fake)
+    with torch.no_grad():
+        _, real_features = critic(real)
     critic.requires_grad_(True)
-    return loss
+    match = sum(F.l1_loss(f, r) for f, r in zip(fake_features, real_features)) / len(real_features)
+    return F.softplus(-logits).mean(), match
 
 
 class GSODLoss(nn.Module):
-    """The model's loss; critic: the discriminator the adv term fools (None when adv = 0)."""
+    """The model's loss; critic: the discriminator of the adv and match terms (None when adv = 0)."""
 
     def __init__(self, cfg: LossConfig, critic: Discriminator | None = None):
         super().__init__()
@@ -124,8 +131,9 @@ class GSODLoss(nn.Module):
                 terms["entropy"] = pixel_entropy(outputs.rendered.object_alpha)
                 weights["entropy"] = cfg.entropy
             if self.critic is not None:  # renders as real as the images, and true to them
-                terms["adv"] = fool(self.critic, outputs.rendered.rgb.flatten(0, 1), images.flatten(0, 1))
-                weights["adv"] = cfg.adv
+                renders = outputs.rendered.rgb.flatten(0, 1)
+                terms["adv"], terms["match"] = fool(self.critic, renders, images.flatten(0, 1))
+                weights["adv"], weights["match"] = cfg.adv, cfg.match
         total = sum(weights[name] * value for name, value in terms.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
