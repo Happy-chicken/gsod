@@ -21,10 +21,10 @@ import numpy as np
 import torch
 
 from gsod.eval.figures import Panels, panels
-from gsod.eval.metrics import ari, fg_ari, psnr, ssim
+from gsod.eval.metrics import ari, fg_ari, psnr
 from gsod.eval.scene import NAN, Scene
 from gsod.model.gsod import GSODModel
-from gsod.utils.perceptual import lpips_distance
+from gsod.model.losses import ssim
 
 SEGMENTATION_KEYS = ("ari", "fg_ari", "nv_ari")
 RECONSTRUCTION_KEYS = ("psnr", "ssim", "lpips")
@@ -42,6 +42,16 @@ METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
 
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
+_LPIPS = {}
+
+
+def _lpips(device: torch.device):
+    """The LPIPS (AlexNet) network on device, loaded once; needs `pip install lpips`."""
+    if device not in _LPIPS:
+        import lpips
+
+        _LPIPS[device] = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
+    return _LPIPS[device]
 
 
 @dataclass
@@ -77,7 +87,7 @@ def scene_metrics(scene: Scene) -> dict[str, float]:
         rgb, target = scene.rgb[1:], scene.images[1:]
         out["psnr"] = psnr(float(((rgb - target) ** 2).mean()))
         out["ssim"] = _nanmean([float(ssim(rgb[v : v + 1], target[v : v + 1])) for v in range(len(rgb))])
-        out["lpips"] = float(lpips_distance(rgb, target, "alex"))
+        out["lpips"] = float(_lpips(rgb.device)(2 * rgb - 1, 2 * target - 1).mean())  # inputs in [-1, 1]
     drawn = [row for row in scene.slots if row["role"] != "empty"]
     out["n_gaussians"] = _nanmean([row["gaussians"] for row in drawn])
     out["n_effective"] = _nanmean([row["effective"] for row in drawn])

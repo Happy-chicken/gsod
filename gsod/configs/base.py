@@ -14,8 +14,8 @@ class LossConfig:
     """Every view."""
 
     recon: float = 1.0  # MSE, images in [-1, 1]
-    lpips: float = 0.05  # LPIPS (VGG) of the final render: sharper than the MSE alone
-    late_start: float = 0.3  # lpips, box, opacity, entropy and adv from this fraction of training on
+    ssim: float = 0.2  # 1 - SSIM
+    late_start: float = 0.3  # box, opacity, entropy and adv from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity, refine and grid (only what the views need stays opaque)
     entropy: float = 0.01  # binary entropy of each pixel's object weight (all object or all background)

@@ -1,14 +1,12 @@
-"""ARI, FG-ARI and PSNR (numpy), SSIM (torch)."""
+"""ARI, FG-ARI and PSNR (numpy)."""
 
 from __future__ import annotations
 
 import math
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 
-__all__ = ["ari", "fg_ari", "psnr", "ssim", "upsample_labels"]
+__all__ = ["ari", "fg_ari", "psnr", "upsample_labels"]
 
 
 def _comb2(x: np.ndarray) -> np.ndarray:
@@ -59,30 +57,3 @@ def psnr(mse: float) -> float:
     if math.isnan(mse):
         return mse
     return -10.0 * math.log10(max(mse, 1e-12))
-
-
-def _gaussian_window(size: int, sigma: float, channels: int, device, dtype) -> torch.Tensor:
-    """-> a normalised size x size Gaussian kernel per channel (channels, 1, size, size)."""
-    coords = torch.arange(size, device=device, dtype=dtype) - size // 2
-    g = torch.exp(-(coords**2) / (2.0 * sigma**2))
-    g = g / g.sum()
-    window = g[:, None] @ g[None, :]
-    return window.expand(channels, 1, size, size)
-
-
-def ssim(x: torch.Tensor, y: torch.Tensor, size: int = 11, sigma: float = 1.5) -> torch.Tensor:
-    """Mean SSIM over channels and batches; x, y in [0, 1], shape (B, C, H, W)."""
-    window = _gaussian_window(size, sigma, x.shape[1], x.device, x.dtype)
-
-    def blur(z: torch.Tensor) -> torch.Tensor:
-        return F.conv2d(z, window, padding=size // 2, groups=x.shape[1])
-
-    mu_x, mu_y = blur(x), blur(y)
-    mu_xx, mu_yy, mu_xy = mu_x**2, mu_y**2, mu_x * mu_y
-    sig_xx = blur(x * x) - mu_xx
-    sig_yy = blur(y * y) - mu_yy
-    sig_xy = blur(x * y) - mu_xy
-    c1, c2 = 0.01**2, 0.03**2
-    num = (2 * mu_xy + c1) * (2 * sig_xy + c2)
-    den = (mu_xx + mu_yy + c1) * (sig_xx + sig_yy + c2)
-    return (num / den).mean()
