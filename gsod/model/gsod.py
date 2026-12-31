@@ -72,7 +72,7 @@ class GSODModel(nn.Module):
         self.near = near
 
         self.encoder = DinoEncoder(z_dim, input_size)  # for slot attention
-        self.pixel_encoder = ResUNetEncoder(z_dim)  # view 0's pixel features (H/4), read by the refine and the grid
+        self.pixel_encoder = ResUNetEncoder(z_dim)  # view 0's pixel features (H/4), read by the refine
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
