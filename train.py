@@ -124,10 +124,13 @@ class GSODTraining(L.LightningModule):
         if critic_opt and progress >= self.cfg.loss.late_start:
             # The plain optimizer: global_step counts the model's steps only.
             self._critic_step(critic_opt[0].optimizer, images.flatten(0, 1), outputs.rendered.rgb.flatten(0, 1), step)
-        loss, terms = self.criterion(outputs, images, progress)
+        loss, realism, terms = self.criterion(outputs, images, progress)
         for name, value in terms.items():
             self.log(f"train/{name}", value, prog_bar=name == "recon", batch_size=1)
         opt.zero_grad()
+        if realism is not None:  # the decoders alone: the slots keep their objects
+            decoders = [*self.model.obj_decoder.parameters(), *self.model.bg_decoder.parameters()]
+            self.manual_backward(realism, inputs=decoders, retain_graph=True)
         self.manual_backward(loss)
         # Clip the model's gradients; log the norm before clipping (one GPU op, no sync).
         max_norm = self.cfg.grad_clip if self.cfg.grad_clip > 0 else float("inf")

@@ -1,13 +1,17 @@
-"""Reconstruction loss (no masks), every view:
+"""Reconstruction loss (no masks), every view, for the whole model:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + (recon * MSE + ssim * (1 - SSIM)) of each earlier stage's render (aux_sketch,
           aux_refine), each with the same weight as the final one
         + box * mean object box half size + opacity * mean opacity of the refine and the grid
         + entropy * mean binary entropy of each pixel's object weight
-        + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss)
-        + match * L1 between the discriminator's features of each render and of its image,
-          all five from late_start of training on
+
+and the realism of every view's render, for the decoders alone (how objects are drawn, not which slot draws them):
+
+realism = adv * non-saturating GAN (the discriminator trained apart, critic_loss)
+          + match * L1 between the discriminator's features of each render and of its image
+
+Box, opacity, entropy and the realism from late_start of training on.
 """
 
 from __future__ import annotations
@@ -106,9 +110,9 @@ class GSODLoss(nn.Module):
 
     def forward(
         self, outputs: ModelOutput, images: torch.Tensor, progress: float = 1.0
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """images (B, V, 3, H, W), progress: fraction of training done -> (total, per-term values for
-        logging; tensors, so no GPU sync)."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None, dict[str, torch.Tensor]]:
+        """images (B, V, 3, H, W), progress: fraction of training done -> (total, realism or None, per-term
+        values for logging; tensors, so no GPU sync)."""
         cfg = self.cfg
         mse, dssim = photometric(outputs.rendered.rgb, images)
         terms = {"recon": mse, "ssim": dssim}
@@ -119,6 +123,7 @@ class GSODLoss(nn.Module):
             mse, dssim = photometric(render, covered)
             terms[name] = cfg.recon * mse + cfg.ssim * dssim
             weights[name] = 1.0
+        realism = None
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs.box.extent.mean()
@@ -133,8 +138,8 @@ class GSODLoss(nn.Module):
             if self.critic is not None:  # renders as real as the images, and true to them
                 renders = outputs.rendered.rgb.flatten(0, 1)
                 terms["adv"], terms["match"] = fool(self.critic, renders, images.flatten(0, 1))
-                weights["adv"], weights["match"] = cfg.adv, cfg.match
-        total = sum(weights[name] * value for name, value in terms.items())
+                realism = cfg.adv * terms["adv"] + cfg.match * terms["match"]
+        total = sum(weight * terms[name] for name, weight in weights.items())
         logged = {name: value.detach() for name, value in terms.items()}
         logged["total"] = total.detach()
-        return total, logged
+        return total, realism, logged
