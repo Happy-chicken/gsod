@@ -121,6 +121,6 @@ def attention(scene: Scene, v: int) -> Tiles:
 
 @figure("swaps")
 def swaps(scene: Scene, v: int) -> Tiles:
-    """The render, then with one block's code exchanged between two objects, a tile per block."""
-    tiles = [(_rgb(rgb[v]), f"block {m}") for m, rgb in scene.swaps.items()]
+    """The render, then with one code exchanged between two objects, a tile per code."""
+    tiles = [(_rgb(rgb[v]), name) for name, rgb in scene.swaps.items()]
     return [(_rgb(scene.rgb[v]), "render"), *tiles] if tiles else []

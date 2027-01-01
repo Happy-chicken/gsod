@@ -1,5 +1,5 @@
-"""Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, from the slot alone (no read of
-view 0); opacity is gated by the slot's presence."""
+"""Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, from the slot and its colour
+alone (no read of view 0); opacity is gated by the slot's presence."""
 
 from __future__ import annotations
 
@@ -23,13 +23,13 @@ _HEAD_SIZES = (3, 3, 4, 1, 3, 9)  # the head's raw output: position, log scale, 
 
 
 # The box.
-def init_attention_anchor(
-    attn: torch.Tensor,
-    colours: torch.Tensor,
-    frame: SceneFrame,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
-    anchor_init on the floor, colour there (B, K, 3); scene frame."""
+def core_weights(attn: torch.Tensor) -> torch.Tensor:
+    """attn (B, K, N) -> its square, normalised over the tokens (B, K, N): leans to the stronger core."""
+    return (2 * attn.clamp_min(1e-8).log()).softmax(dim=-1)
+
+
+def init_attention_anchor(attn: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
+    """attn (B, K, N), view 0's SceneFrames -> anchor_init on the floor (B, K, 3), scene frame."""
     # Each token's view-0 ray (B, N, 3), the tokens a side x side grid over the image.
     rays = frame.view0.grid_rays(math.isqrt(attn.shape[-1]))
     origin = frame.view0.origin
@@ -37,9 +37,7 @@ def init_attention_anchor(
     t = (-origin[..., 2:] / rays[..., 2].clamp(max=-1e-6)).clamp(min=0.0)
     xy = (origin[..., None, :2] + t[..., None] * rays[..., :2]).clamp(-FLOOR_HALF, FLOOR_HALF)
     points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
-    # Mean weighted by attention squared (leans to the stronger core).
-    p = (2 * attn.clamp_min(1e-8).log()).softmax(dim=-1)
-    return p @ points, p @ colours
+    return core_weights(attn) @ points
 
 
 class RegionHead(nn.Module):
@@ -51,20 +49,19 @@ class RegionHead(nn.Module):
         self.mlp = mlp(z_dim, z_dim, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
-    def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> tuple[ObjectBox, torch.Tensor]:
-        """Object slots (B, K, C), view 0's maps (their attention, colours) and frame -> the boxes (B, K) and the
-        colour at each anchor_init (B, K, 3); scene frame."""
-        anchor_init, colour = init_attention_anchor(maps.attn[:, 1:], maps.colours, frame)
+    def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> ObjectBox:
+        """Object slots (B, K, C), view 0's maps (their attention) and frame -> the boxes (B, K), scene frame."""
+        anchor_init = init_attention_anchor(maps.attn[:, 1:], frame)
         ray = F.normalize(anchor_init - frame.view0.origin[:, None], dim=-1)  # camera -> anchor_init
         raw = self.mlp(slots)
         along = F.normalize(ray[..., :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[..., 1], along[..., 0]], -1)
         shift = BOX_INIT * raw[..., :2]
         anchor = anchor_init[..., :2] + shift[..., :1] * along + shift[..., 1:] * across
-        return ObjectBox(anchor, BOX_INIT * torch.exp(raw[..., 2:])), colour
+        return ObjectBox(anchor, BOX_INIT * torch.exp(raw[..., 2:]))
 
 
-# The Gaussians: the slot alone.
+# The Gaussians: the slot and its colour alone.
 class SketchLayer(nn.Module):
     """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale
     of the queries' norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
@@ -131,9 +128,9 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, hidden_dim), GaussianHead(hidden_dim)
 
     def forward(
-        self, slots: torch.Tensor, presence: torch.Tensor, maps: ImageMaps, frame: SceneFrame
+        self, slots: torch.Tensor, colour: torch.Tensor, presence: torch.Tensor, maps: ImageMaps, frame: SceneFrame
     ) -> tuple[Gaussians, ObjectBox]:
-        """Object slots (B, K, C) and their presence (B, K), view 0's maps and frame -> Gaussians
-        (B, K, G, ...), the boxes (B, K); scene frame."""
-        box, colour = self.region(slots, maps, frame)
+        """Object slots (B, K, C), their colours (B, K, 3) and presence (B, K), view 0's maps (their attention) and
+        frame -> Gaussians (B, K, G, ...), the boxes (B, K); scene frame."""
+        box = self.region(slots, maps, frame)
         return self.sketch_head(self.sketch_layer(self.queries, slots), box, colour, presence, frame), box

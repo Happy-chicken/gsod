@@ -10,9 +10,8 @@ import numpy as np
 import torch
 
 from gsod.eval.metrics import upsample_labels
-from gsod.model.codebook import NUM_BLOCKS
 from gsod.model.decoders import ObjectDecoder
-from gsod.model.gsod import GSODModel, ModelOutput
+from gsod.model.gsod import NUM_BLOCKS, GSODModel, ModelOutput
 from gsod.model.renderer import Decomposition, decompose, render
 from gsod.structures import Cameras
 
@@ -104,7 +103,7 @@ class Scene:
     def slots(self) -> list[dict]:
         """One row per object slot k = 1..K-1: scene, slot, role, gt_object (-1: none), iou (view 0),
         gaussians (how many it has), effective (those above EFFECTIVE_OPACITY), opacity (their mean, of all it has),
-        codes (one per block, "17-5-..")."""
+        codes (one per block, the colour's last, "17-5-..")."""
         gt, mask0 = self.gt, self.mask[0]
         opacity = self.output.objects.opacity[0]  # (K-1, G), 0: no Gaussian
         counts = (opacity > 0).sum(-1)
@@ -140,19 +139,23 @@ class Scene:
 
     @cached_property
     @torch.no_grad()
-    def swaps(self) -> dict[int, torch.Tensor]:
-        """The two object slots of best iou, one block's codes exchanged between them: block -> the render
-        (V, 3, H, W). Blocks with the same code in both left out; empty with fewer than two objects."""
+    def swaps(self) -> dict[str, torch.Tensor]:
+        """The two object slots of best iou, one code exchanged between them: "colour" or "block m" -> the render
+        (V, 3, H, W). Codes the same in both left out; empty with fewer than two objects."""
         objects = sorted((r for r in self.slots if r["role"] == "object"), key=lambda r: r["iou"], reverse=True)
         if len(objects) < 2:
             return {}
         out = self.output
         pair = [row["slot"] - 1 for row in objects[:2]]
-        codes = out.codes[0, pair]  # (2, NUM_BLOCKS)
+        codes = out.codes[0, pair]  # (2, NUM_BLOCKS + 1)
         renders = {}
         for m in (codes[0] != codes[1]).nonzero().flatten().tolist():
-            slots = out.slots.unflatten(-1, (NUM_BLOCKS, -1)).clone()
-            slots[0, pair, m] = slots[0, pair[::-1], m]
-            gaussians, _ = self.decoder(slots.flatten(-2), out.presence, out.maps, out.frame)
-            renders[m] = render(gaussians.to_world(out.frame), out.background, self.cams, False).rgb[0]
+            blocks, colours = out.slots.unflatten(-1, (NUM_BLOCKS, -1)).clone(), out.colours.clone()
+            if m == NUM_BLOCKS:
+                colours[0, pair] = colours[0, pair[::-1]]
+            else:
+                blocks[0, pair, m] = blocks[0, pair[::-1], m]
+            gaussians, _ = self.decoder(blocks.flatten(-2), colours, out.presence, out.maps, out.frame)
+            name = "colour" if m == NUM_BLOCKS else f"block {m}"
+            renders[name] = render(gaussians.to_world(out.frame), out.background, self.cams, False).rgb[0]
         return renders
