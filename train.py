@@ -5,7 +5,7 @@
 
 Everything else (epochs, lr, model sizes, loss weights, scene subsets) is set in gsod/configs.
 
-recon/psnr (val) picks "best"; monitor (test scenes with GT) gives seg/*, diag/*.
+recon/psnr (val), its best in the run's summary; monitor (test scenes with GT) gives seg/*, diag/*.
 """
 
 from __future__ import annotations
@@ -154,10 +154,10 @@ class GSODTraining(L.LightningModule):
         if epoch % self.cfg.eval_every == 0:
             self._validate(epoch)
         if epoch % self.cfg.save_every == 0:
-            self._save(f"epoch_{epoch}", epoch)
+            self._save(epoch)
 
     def _validate(self, epoch: int) -> None:
-        """val: recon (psnr picks best); monitor: seg, diag, slot table, panels."""
+        """val: recon (the best psnr in the summary); monitor: seg, diag, slot table, panels."""
         if not len(self.val_set):
             return
         monitor = evaluate(self.model, self.monitor_set, self.device, IMAGE_SCENES)
@@ -174,19 +174,18 @@ class GSODTraining(L.LightningModule):
         psnr = val.metrics["psnr"]
         if psnr > self.best_psnr:
             self.best_psnr = psnr
-            self._save("best", epoch)
             summary = self.logger.experiment.summary
             summary["best_psnr"] = self.best_psnr
             summary["best_epoch"] = epoch
 
     def on_train_end(self) -> None:
-        self._save("latest", self.epoch)
+        self._save(self.epoch)
         print(f"done, wrote {self.out}/latest_*.pth")
 
-    def _save(self, suffix: str, epoch: int) -> None:
-        """epoch: epochs done (where --resume starts)."""
-        save_networks(self.out, suffix, {**self.model.networks(), **self._critics()}, self.trainer.optimizers)
-        (self.out / f"{suffix}_state.json").write_text(json.dumps({"epoch": epoch, "best_psnr": self.best_psnr}))
+    def _save(self, epoch: int) -> None:
+        """The run's one checkpoint, "latest", overwritten; epoch: epochs done (where --resume starts)."""
+        save_networks(self.out, "latest", {**self.model.networks(), **self._critics()}, self.trainer.optimizers)
+        (self.out / "latest_state.json").write_text(json.dumps({"epoch": epoch, "best_psnr": self.best_psnr}))
 
 
 def _lr_factor(cfg: BaseConfig, epoch: float) -> float:

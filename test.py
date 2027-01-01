@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Evaluate and render a checkpoint (model from the run's config.json).
 
-    python test.py --dataset clevr567 --split test --suffix best
+    python test.py --dataset clevr567 --split test
 
 Writes metrics.json, scenes.csv, slots.csv, sc####/*.png to
 <checkpoint>/renders/<split>_<suffix>.

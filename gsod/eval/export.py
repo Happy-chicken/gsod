@@ -94,7 +94,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--dataset", choices=list(DATASETS), required=True)
     parser.add_argument("--checkpoint", required=True, help="run directory")
-    parser.add_argument("--suffix", default="best")
+    parser.add_argument("--suffix", default="latest")
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
     parser.add_argument("--data", default=None, help="dataset root")
     parser.add_argument("--scenes", type=int, default=5)
