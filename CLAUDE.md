@@ -9,7 +9,7 @@ with the algorithms on them (frames, box coordinates, to world); a module's own 
 in `model/gsod.py`, Rendered in `model/renderer.py`), a module's input with its reader (ImageMaps in
 `model/decoders/`); `gsod/model/` holds the model's algorithms (the renderer, with no parameters, as plain
 functions); `gsod/utils/` only generic tools (rotation math, gsplat wrapper, IO, schedules). The model
-builds once what the others read: view 0's ImageMaps (its image and the maps over it) and SceneFrame for the
+builds once what the others read: view 0's ImageMaps (the maps over it) and SceneFrame for the
 decoders, the Cameras for the splatter.
 
 ## Rules

@@ -1,5 +1,5 @@
-"""Renderer: render, the final Gaussians with the background into every view, all blended together, and in training
-the earlier stages for the aux losses; decompose, the same blending split per slot, for eval. No parameters."""
+"""Renderer: render, the objects with the background into every view, all blended together; decompose, the same
+blending split per slot, for eval. No parameters."""
 
 from __future__ import annotations
 
@@ -11,18 +11,13 @@ import torch.nn.functional as F
 from gsod.structures import Cameras, Gaussians
 from gsod.utils.splatter import splat, view_colours
 
-# Views the earlier stages' renders (the sketch, the refine) cover in training: view 0 and the next
-# (a random novel view: training shuffles the others).
-AUX_VIEWS = 2
-
 
 @dataclass
 class Rendered:
-    """Every view's rgb (B, V, 3, H, W); in training, each earlier stage's rgb_aux (B, stages, AUX_VIEWS, 3, H, W)
-    and each pixel's object weight object_alpha (B, V, H, W), with gradient."""
+    """Every view's rgb (B, V, 3, H, W); in training, each pixel's object weight object_alpha (B, V, H, W), with
+    gradient."""
 
     rgb: torch.Tensor
-    rgb_aux: torch.Tensor | None = None
     object_alpha: torch.Tensor | None = None
 
 
@@ -43,10 +38,9 @@ def merge(objects: Gaussians, background: Gaussians) -> Gaussians:
     return Gaussians.cat([objects.map(lambda v: v.flatten(1, 2)), background], 1)
 
 
-def render(stages: list[Gaussians], background: Gaussians, cams: Cameras, training: bool) -> Rendered:
-    """Each stage's world object Gaussians (B, K-1, G, ...), the final ones last, world background (B, M, ...),
-    cameras (B, V views) -> Rendered; the loss's extras in training only."""
-    *earlier, objects = stages
+def render(objects: Gaussians, background: Gaussians, cams: Cameras, training: bool) -> Rendered:
+    """World object (B, K-1, G, ...) and background (B, M, ...) Gaussians, cameras (B, V views) -> Rendered;
+    object_alpha in training only."""
     every = merge(objects, background)
     if not training:
         return Rendered(splat(every, cams)[0])
@@ -55,12 +49,7 @@ def render(stages: list[Gaussians], background: Gaussians, cams: Cameras, traini
     n_obj = objects.mu.shape[1] * objects.mu.shape[2]
     is_object = (torch.arange(every.mu.shape[1], device=colours.device) < n_obj).to(colours.dtype)  # objects first
     blended, _ = splat(every, cams, torch.cat([colours, is_object[:, None].expand_as(colours[..., :1])], -1))
-    aux_cams = cams.first(AUX_VIEWS)
-    return Rendered(
-        rgb=blended[:, :, :3],
-        rgb_aux=torch.stack([splat(merge(g, background), aux_cams)[0] for g in earlier], 1),
-        object_alpha=blended[:, :, 3],
-    )
+    return Rendered(rgb=blended[:, :, :3], object_alpha=blended[:, :, 3])
 
 
 @torch.no_grad()

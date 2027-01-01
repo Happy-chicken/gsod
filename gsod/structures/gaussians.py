@@ -30,10 +30,6 @@ class Gaussians:
         """fn on every attribute there is (None kept) -> Gaussians."""
         return replace(self, **{f.name: fn(v) for f in fields(self) if (v := getattr(self, f.name)) is not None})
 
-    def detach(self) -> Gaussians:
-        """-> the same Gaussians without gradient."""
-        return self.map(torch.Tensor.detach)
-
     @classmethod
     def cat(cls, parts: Sequence[Gaussians], dim: int) -> Gaussians:
         """Gaussians with the same attributes, joined along leading dim dim."""

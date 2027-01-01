@@ -33,10 +33,6 @@ class Cameras:
         """(B, V) views -> view i (B,)."""
         return replace(self, cam2world=self.cam2world[..., i, :, :], intrinsics=self.intrinsics[..., i, :, :])
 
-    def first(self, n: int) -> Cameras:
-        """(B, V) views -> the first n (B, n)."""
-        return replace(self, cam2world=self.cam2world[..., :n, :, :], intrinsics=self.intrinsics[..., :n, :, :])
-
     def rays(self, uv: torch.Tensor) -> torch.Tensor:
         """Pixels (..., N, 2) -> ray directions (..., N, 3) through them, not normalised."""
         uv1 = torch.cat([uv, torch.ones_like(uv[..., :1])], -1)
