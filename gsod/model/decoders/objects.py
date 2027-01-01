@@ -35,8 +35,13 @@ GRID_SIDE, GRID_PE_BANDS = 12, 4  # cells per box side; frequency bands of their
 
 
 # The box.
-def init_attention_anchor(attn: torch.Tensor, frame: SceneFrame) -> torch.Tensor:
-    """attn (B, K, N), view 0's SceneFrames -> anchor_init on the floor (B, K, 3), scene frame."""
+def init_attention_anchor(
+    attn: torch.Tensor,
+    colours: torch.Tensor,
+    frame: SceneFrame,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """attn (B, K, N), token colours (B, N, 3), view 0's SceneFrames ->
+    anchor_init on the floor, colour there (B, K, 3); scene frame."""
     # Each token's view-0 ray (B, N, 3), the tokens a side x side grid over the image.
     rays = frame.view0.grid_rays(math.isqrt(attn.shape[-1]))
     origin = frame.view0.origin
@@ -46,7 +51,7 @@ def init_attention_anchor(attn: torch.Tensor, frame: SceneFrame) -> torch.Tensor
     points = torch.cat([xy, torch.zeros_like(xy[..., :1])], -1)
     # Mean weighted by attention squared (leans to the stronger core).
     p = (2 * attn.clamp_min(1e-8).log()).softmax(dim=-1)
-    return p @ points
+    return p @ points, p @ colours
 
 
 class RegionHead(nn.Module):
@@ -58,16 +63,17 @@ class RegionHead(nn.Module):
         self.mlp = mlp(z_dim, z_dim, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
-    def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> ObjectBox:
-        """Object slots (B, K, C), view 0's maps (their attention) and frame -> the boxes (B, K), scene frame."""
-        anchor_init = init_attention_anchor(maps.attn[:, 1:], frame)
+    def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> tuple[ObjectBox, torch.Tensor]:
+        """Object slots (B, K, C), view 0's maps (their attention, colours) and frame -> the boxes (B, K) and the
+        colour at each anchor_init (B, K, 3); scene frame."""
+        anchor_init, colour = init_attention_anchor(maps.attn[:, 1:], maps.colours, frame)
         ray = F.normalize(anchor_init - frame.view0.origin[:, None], dim=-1)  # camera -> anchor_init
         raw = self.mlp(slots)
         along = F.normalize(ray[..., :2], dim=-1)  # the ray, seen from above
         across = torch.stack([-along[..., 1], along[..., 0]], -1)
         shift = BOX_INIT * raw[..., :2]
         anchor = anchor_init[..., :2] + shift[..., :1] * along + shift[..., 1:] * across
-        return ObjectBox(anchor, BOX_INIT * torch.exp(raw[..., 2:]))
+        return ObjectBox(anchor, BOX_INIT * torch.exp(raw[..., 2:])), colour
 
 
 # Stage 1, the sketch: the slot alone.
@@ -92,7 +98,7 @@ class SketchLayer(nn.Module):
 
 
 class GaussianHead(nn.Module):
-    """Gaussian feature -> one Gaussian; colour: from the feature, or a residual on a given one. Each stage's head adds
+    """Gaussian feature -> one Gaussian; colour: the slot's + a residual (no pixel copied). Each stage's head adds
     position: its raw output, the boxes, start (where the Gaussians start) -> centres, box coordinates."""
 
     opacity = 0.5  # at first
@@ -118,13 +124,13 @@ class GaussianHead(nn.Module):
         self,
         feat: torch.Tensor,
         box: ObjectBox,
+        colour: torch.Tensor,
         presence: torch.Tensor,
         frame: SceneFrame,
         start: torch.Tensor | None = None,
-        colour: torch.Tensor | None = None,
     ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B, K, G, d); the slots' boxes (B, K) and presence (B, K); start (None: none); the colours
-        (B, K, G, 3) the residual is on (None: predicted directly) -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
+        """feat (B, K, G, d); the slots' boxes (B, K), colours (B, K, 3) and presence (B, K); start (None: none)
+        -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
         raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
         mu, p = self.position(raw_mu, box, start)
         pixel = frame.view0.pixel_size(mu)[..., None]  # scale floor: a view-0 pixel
@@ -134,7 +140,7 @@ class GaussianHead(nn.Module):
             scale=pixel + self.unit(box, mu.shape[2]) * torch.exp(log_scale),
             quat=F.normalize(quat, dim=-1),
             opacity=torch.sigmoid(opacity[..., 0]) * presence[..., None],
-            rgb=torch.sigmoid(rgb) if colour is None else shift_colour(colour, rgb),
+            rgb=shift_colour(colour[..., None, :], rgb),  # the slot's colour + a residual
             sh1=sh1.unflatten(-1, (3, 3)),
         )
         return gaussians, p
@@ -271,16 +277,16 @@ class ObjectDecoder(nn.Module):
     ) -> tuple[list[Gaussians], ObjectBox, torch.Tensor]:
         """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
         [the sketch, the refine, the grid (the final ones)]; the boxes (B, K); the presence (B, K); scene frame."""
-        box = self.region(slots, maps, frame)
+        box, colour = self.region(slots, maps, frame)
         presence = (maps.attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)
 
         q = self.sketch_layer(self.queries, slots)
-        sketch, p = self.sketch_head(q, box, presence, frame)
+        sketch, p = self.sketch_head(q, box, colour, presence, frame)
 
         q = self.refine_layer(q, p, sketch, box, maps, frame)
-        refine, p = self.refine_head(q, box, presence, frame, p, sketch.rgb)
+        refine, p = self.refine_head(q, box, colour, presence, frame, p)
 
         q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
         q_grid = self.grid_layer(q_grid, self.grid, box, q, torch.tanh(p), refine)
-        grid, _ = self.grid_head(q_grid, box, presence, frame, self.grid)
+        grid, _ = self.grid_head(q_grid, box, colour, presence, frame, self.grid)
         return [sketch, refine, grid], box, presence
