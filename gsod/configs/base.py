@@ -19,8 +19,8 @@ class LossConfig:
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity, refine and grid (only what the views need stays opaque)
     entropy: float = 0.01  # binary entropy of each pixel's object weight (all object or all background)
-    adv: float = 0.03  # non-saturating GAN, renders vs images, for the decoders alone; 0 = no discriminator
-    match: float = 0.3  # L1 between the discriminator's features of a render and its image, decoders alone
+    adv: float = 0.01  # non-saturating GAN, renders vs images; 0 = no discriminator
+    match: float = 0.1  # L1 between the discriminator's features of a render and of its image
     r1: float = 10.0  # R1 penalty on the discriminator at the images (every R1_EVERY steps, in train.py)
 
 
