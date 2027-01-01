@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -12,25 +12,17 @@ from torch import nn
 
 
 # -- checkpoints --------------------------------------------------------------
-def save_networks(
-    save_dir: str | Path,
-    suffix: str,
-    networks: Mapping[str, nn.Module],
-    optimizers: Sequence[torch.optim.Optimizer] = (),
-) -> None:
+def save_networks(save_dir: str | Path, suffix: str, networks: Mapping[str, nn.Module]) -> None:
     save_dir = Path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     for name, net in networks.items():
         torch.save(net.state_dict(), save_dir / f"{suffix}_net_{name}.pth")
-    for i, opt in enumerate(optimizers):
-        torch.save(opt.state_dict(), save_dir / f"{suffix}_optimizer_{i}.pth")
 
 
 def load_networks(
     save_dir: str | Path,
     suffix: str,
     networks: Mapping[str, nn.Module],
-    optimizers: Sequence[torch.optim.Optimizer] = (),
     device: str | torch.device = "cuda",
 ) -> dict[str, object]:
     """Load weights (strict=False; missing / unexpected keys and tensors of another
@@ -57,10 +49,6 @@ def load_networks(
             )
         if len(keys.missing_keys) == len(own) > 0:
             raise RuntimeError(f"{path}: no key of {name} matches (a checkpoint of an older model?)")
-    for i, opt in enumerate(optimizers):
-        path = save_dir / f"{suffix}_optimizer_{i}.pth"
-        if path.is_file():
-            opt.load_state_dict(torch.load(path, map_location=device))
     return result
 
 

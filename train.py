@@ -1,11 +1,11 @@
 #!/usr/bin/env python
 """Train the GS slot model (Lightning, W&B). batch_scenes scenes per step.
 
-    python train.py --dataset clevr567 [--data ROOT] [--out DIR] [--resume latest]
+    python train.py --dataset clevr567 [--data ROOT] [--out DIR]
 
 Everything else (epochs, lr, model sizes, loss weights, scene subsets) is set in gsod/configs.
 
-recon/psnr (val), its best in the run's summary; monitor (test scenes with GT) gives seg/*, diag/*.
+recon/* (val); monitor (test scenes with GT) gives seg/*, diag/*.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import torch._inductor.config
 from lightning.pytorch.loggers import WandbLogger
 from torch.utils.data import DataLoader
 
-from gsod.configs import DATASETS, BaseConfig, config_for, latest_run_dir
+from gsod.configs import DATASETS, BaseConfig, config_for
 from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import evaluate
 from gsod.eval.report import WANDB_PROJECT, grouped_metrics, wandb_media
@@ -31,7 +31,7 @@ from gsod.model import build_model
 from gsod.model.discriminator import Discriminator
 from gsod.model.gsod import GSODModel
 from gsod.model.losses import GSODLoss, critic_loss, r1_penalty
-from gsod.utils.io import load_networks, save_networks
+from gsod.utils.io import save_networks
 from gsod.utils.schedule import cosine
 
 IMAGE_SCENES = 4
@@ -51,10 +51,6 @@ class GSODTraining(L.LightningModule):
         val_set,
         monitor_set,
         steps_per_epoch: int,
-        *,
-        resume: str | None = None,
-        start_epoch: int = 0,
-        best_psnr: float = float("-inf"),
     ):
         super().__init__()
         self.automatic_optimization = False  # two optimizers with a discriminator; clipping by hand
@@ -66,39 +62,21 @@ class GSODTraining(L.LightningModule):
         self.monitor_set = monitor_set
         self.steps_per_epoch = steps_per_epoch
         self.out = Path(cfg.out_dir)
-        self.resume = resume
-        self.start_epoch = start_epoch
-        self.best_psnr = best_psnr
         self.rng = random.Random(cfg.seed)
-
-    @property
-    def epoch(self) -> int:
-        """Epochs done, counting those before a resume."""
-        return self.start_epoch + self.current_epoch
 
     def configure_optimizers(self):
         opt = torch.optim.Adam(self.model.parameters(), lr=self.cfg.lr)
-        start = self.start_epoch * self.steps_per_epoch
         schedule = torch.optim.lr_scheduler.LambdaLR(
             opt,
-            lambda i: _lr_factor(self.cfg, (start + i + 1) / self.steps_per_epoch),
+            lambda i: _lr_factor(self.cfg, (i + 1) / self.steps_per_epoch),
         )
         opts = [opt]
         if self.critic is not None:
             opts.append(torch.optim.Adam(self.critic.parameters(), lr=CRITIC_LR, betas=CRITIC_BETAS))
         return opts, [{"scheduler": schedule, "interval": "step"}]
 
-    def _critics(self) -> dict[str, torch.nn.Module]:
-        """The networks outside the model (checkpoint files): the discriminator, if any."""
-        return {} if self.critic is None else {"Discriminator": self.critic}
-
-    def on_fit_start(self) -> None:
-        if self.resume is not None:
-            load_networks(self.out, self.resume, self._critics(), self.trainer.optimizers, device=self.device)
-
     def on_train_start(self) -> None:
-        if self.resume is None:
-            self._validate(0)  # the untrained model, as a baseline
+        self._validate(0)  # the untrained model, as a baseline
 
     def _shuffle_views(self, *views: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Per-view tensors (B, V, ...) -> the same, each scene's view 0 a random view, the others shuffled."""
@@ -116,7 +94,7 @@ class GSODTraining(L.LightningModule):
     def training_step(self, item: dict, batch_idx: int) -> None:
         images, cams, ks = self._shuffle_views(item["images"], item["cam2world"], item["intrinsics"])
         # Batches seen. Noise annealed by scenes seen.
-        step = self.epoch * self.steps_per_epoch + batch_idx
+        step = self.current_epoch * self.steps_per_epoch + batch_idx
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
         outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
@@ -150,12 +128,12 @@ class GSODTraining(L.LightningModule):
             opt.step()
 
     def on_train_epoch_end(self) -> None:
-        epoch = self.epoch + 1  # this epoch is done
+        epoch = self.current_epoch + 1  # this epoch is done
         if epoch % self.cfg.eval_every == 0:
             self._validate(epoch)
 
     def _validate(self, epoch: int) -> None:
-        """val: recon (the best psnr in the summary); monitor: seg, diag, slot table, panels."""
+        """val: recon; monitor: seg, diag, slot table, panels."""
         if not len(self.val_set):
             return
         monitor = evaluate(self.model, self.monitor_set, self.device, IMAGE_SCENES)
@@ -169,18 +147,10 @@ class GSODTraining(L.LightningModule):
             },
             step=self.global_step,
         )
-        psnr = val.metrics["psnr"]
-        if psnr > self.best_psnr:
-            self.best_psnr = psnr
-            summary = self.logger.experiment.summary
-            summary["best_psnr"] = self.best_psnr
-            summary["best_epoch"] = epoch
 
     def on_train_end(self) -> None:
-        """The run's one checkpoint, "latest"; its epoch: epochs done (where --resume starts)."""
-        save_networks(self.out, "latest", {**self.model.networks(), **self._critics()}, self.trainer.optimizers)
-        state = {"epoch": self.epoch, "best_psnr": self.best_psnr}
-        (self.out / "latest_state.json").write_text(json.dumps(state))
+        """The run's one checkpoint, "latest": the model's networks."""
+        save_networks(self.out, "latest", self.model.networks())
         print(f"done, wrote {self.out}/latest_*.pth")
 
 
@@ -196,7 +166,7 @@ def _has_masks(dataset) -> bool:
     return bool(len(dataset)) and dataset[0].get("masks") is not None
 
 
-def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> None:
+def train(model: GSODModel, cfg: BaseConfig) -> None:
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     train_set = first_scenes(make_dataset(cfg, cfg.data_root, "train"), cfg.train_scenes)
@@ -219,23 +189,7 @@ def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> No
         generator=torch.Generator().manual_seed(cfg.seed),
     )
 
-    start_epoch, best_psnr = 0, float("-inf")
-    if resume is not None:
-        # Optimizer state is loaded in on_fit_start.
-        load_networks(out, resume, model.networks(), device="cpu")
-        state = json.loads((out / f"{resume}_state.json").read_text())
-        start_epoch, best_psnr = state["epoch"], state["best_psnr"]
-        print(f"resuming from {out} suffix={resume} after epoch {start_epoch}")
-    module = GSODTraining(
-        model,
-        cfg,
-        val_set,
-        monitor_set,
-        len(loader),
-        resume=resume,
-        start_epoch=start_epoch,
-        best_psnr=best_psnr,
-    )
+    module = GSODTraining(model, cfg, val_set, monitor_set, len(loader))
     if module.critic is not None:
         module.critic.compile()  # as the model's networks (main)
 
@@ -248,7 +202,7 @@ def train(model: GSODModel, cfg: BaseConfig, *, resume: str | None = None) -> No
     trainer = L.Trainer(
         accelerator="gpu",
         devices=1,
-        max_epochs=cfg.epochs - start_epoch,
+        max_epochs=cfg.epochs,
         logger=logger,
         log_every_n_steps=cfg.log_every,
         enable_checkpointing=False,
@@ -265,19 +219,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset", choices=list(DATASETS), required=True)
     parser.add_argument("--data", default=None, help="dataset root")
     parser.add_argument("--out", default=None, help="checkpoint directory")
-    parser.add_argument("--resume", default=None, help="checkpoint suffix, e.g. latest")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     cfg = config_for(args.dataset)
-    if args.resume is not None and args.out is None:
-        latest = latest_run_dir(args.dataset)
-        if latest is None:
-            raise FileNotFoundError("--resume needs --out or an existing timestamped run")
-        cfg = replace(cfg, out_dir=latest)
-
     if args.data is not None:
         cfg = replace(cfg, data_root=args.data)
     if args.out is not None:
@@ -295,7 +242,7 @@ def main() -> None:
     torch._dynamo.config.cache_size_limit = 64
     for net in (model.slot_attention, model.obj_decoder, model.bg_decoder):
         net.compile()
-    train(model, cfg, resume=args.resume)
+    train(model, cfg)
 
 
 if __name__ == "__main__":
