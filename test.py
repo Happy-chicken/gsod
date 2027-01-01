@@ -19,7 +19,7 @@ import wandb
 
 from gsod.configs import DATASETS, config_for, latest_run_dir, run_config, split_root
 from gsod.data_loader import first_scenes, make_dataset
-from gsod.eval.evaluate import DIAGNOSTIC_KEYS, evaluate
+from gsod.eval.evaluate import DIAGNOSTIC_KEYS, SPLIT_KEYS, evaluate
 from gsod.eval.figures import panels
 from gsod.eval.report import (
     WANDB_PROJECT,
@@ -67,7 +67,7 @@ def main() -> None:
     print(f"  2D   ARI {m['ari']:.4f}   FG-ARI {m['fg_ari']:.4f}")
     print(f"  3D   NV-ARI {m['nv_ari']:.4f}")
     print(f"  novel views   PSNR {m['psnr']:.2f}   SSIM {m['ssim']:.4f}   LPIPS {m['lpips']:.4f}")
-    print("  diag  " + "   ".join(f"{k} {m[k]:.3f}" for k in DIAGNOSTIC_KEYS))
+    print("  diag  " + "   ".join(f"{k} {m[k]:.3f}" for k in DIAGNOSTIC_KEYS + SPLIT_KEYS))
 
     run = wandb.init(
         project=WANDB_PROJECT,

@@ -117,3 +117,10 @@ def slots(scene: Scene, v: int) -> Tiles:
 def attention(scene: Scene, v: int) -> Tiles:
     """Slot attention's argmax over view 0 (view 0 only)."""
     return [(colorize(scene.attn_mask), "attention mask")] if v == 0 else []
+
+
+@figure("swaps")
+def swaps(scene: Scene, v: int) -> Tiles:
+    """The render, then with one block's code exchanged between two objects, a tile per block."""
+    tiles = [(_rgb(rgb[v]), f"block {m}") for m, rgb in scene.swaps.items()]
+    return [(_rgb(scene.rgb[v]), "render"), *tiles] if tiles else []

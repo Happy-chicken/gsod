@@ -11,6 +11,7 @@ Metrics (nan without GT masks), averaged per scene:
             n_effective        those of them that are effective (opacity above EFFECTIVE_OPACITY)
             effective_share    n_effective / n_gaussians, per slot
             mean_opacity       their mean opacity, effective or not
+            codes_used         codes the drawing slots of the whole split use, mean over the blocks
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ DIAGNOSTIC_KEYS = (
     "mean_opacity",
 )
 METRIC_KEYS = SEGMENTATION_KEYS + RECONSTRUCTION_KEYS + DIAGNOSTIC_KEYS
+
+SPLIT_KEYS = ("codes_used",)  # of the whole split, not averaged per scene
 
 # Share of a GT object's pixels one object slot must own for it to be found.
 OBJECT_FOUND = 0.5
@@ -75,6 +78,8 @@ def evaluate(model: GSODModel, dataset, device: torch.device, n_panels: int = 0)
         if i < n_panels:
             out.panels[scene.id] = panels(scene)
     out.metrics = {key: _nanmean([s[key] for s in out.per_scene]) for key in METRIC_KEYS}
+    drawn = [row["codes"].split("-") for row in out.slots if row["role"] != "empty"]
+    out.metrics["codes_used"] = _nanmean([len(set(block)) for block in zip(*drawn)])
     model.train(was_training)
     return out
 

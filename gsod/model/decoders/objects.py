@@ -1,5 +1,5 @@
 """Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, from the slot alone (no read of
-view 0); opacity is gated by the slot's attention area (presence)."""
+view 0); opacity is gated by the slot's presence."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from gsod.structures import Gaussians, ObjectBox, SceneFrame
 from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
 
-AREA_FULL = 0.006  # attention area (fraction of tokens) at which a slot is fully present
 BOX_INIT = 0.25  # box half side at first (units of R)
 QUERY_STD = 2.0  # spread of the learned queries (how far apart Gaussians start)
 N_HEADS, N_SKETCH_LAYERS = 4, 2
@@ -123,11 +122,9 @@ class ObjectDecoder(nn.Module):
         self.sketch_layer, self.sketch_head = SketchLayer(z_dim, hidden_dim), GaussianHead(hidden_dim)
 
     def forward(
-        self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
-    ) -> tuple[Gaussians, ObjectBox, torch.Tensor]:
-        """Object slots (B, K, C), view 0's maps (their attention) and frame -> Gaussians (B, K, G, ...), the
-        boxes (B, K), the presence (B, K); scene frame."""
+        self, slots: torch.Tensor, presence: torch.Tensor, maps: ImageMaps, frame: SceneFrame
+    ) -> tuple[Gaussians, ObjectBox]:
+        """Object slots (B, K, C) and their presence (B, K), view 0's maps (their attention) and frame -> Gaussians
+        (B, K, G, ...), the boxes (B, K); scene frame."""
         box = self.region(slots, maps, frame)
-        presence = (maps.attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)
-        gaussians = self.sketch_head(self.sketch_layer(self.queries, slots), box, presence, frame)
-        return gaussians, box, presence
+        return self.sketch_head(self.sketch_layer(self.queries, slots), box, presence, frame), box
