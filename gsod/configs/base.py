@@ -45,7 +45,6 @@ class BaseConfig:
     seed: int = 0
     log_every: int = 100  # steps
     eval_every: int = 5
-    save_every: int = 10
     num_workers: int = 4
     loss: LossConfig = field(default_factory=LossConfig)
 

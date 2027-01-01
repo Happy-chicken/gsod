@@ -153,8 +153,6 @@ class GSODTraining(L.LightningModule):
         epoch = self.epoch + 1  # this epoch is done
         if epoch % self.cfg.eval_every == 0:
             self._validate(epoch)
-        if epoch % self.cfg.save_every == 0:
-            self._save(epoch)
 
     def _validate(self, epoch: int) -> None:
         """val: recon (the best psnr in the summary); monitor: seg, diag, slot table, panels."""
@@ -179,13 +177,11 @@ class GSODTraining(L.LightningModule):
             summary["best_epoch"] = epoch
 
     def on_train_end(self) -> None:
-        self._save(self.epoch)
-        print(f"done, wrote {self.out}/latest_*.pth")
-
-    def _save(self, epoch: int) -> None:
-        """The run's one checkpoint, "latest", overwritten; epoch: epochs done (where --resume starts)."""
+        """The run's one checkpoint, "latest"; its epoch: epochs done (where --resume starts)."""
         save_networks(self.out, "latest", {**self.model.networks(), **self._critics()}, self.trainer.optimizers)
-        (self.out / "latest_state.json").write_text(json.dumps({"epoch": epoch, "best_psnr": self.best_psnr}))
+        state = {"epoch": self.epoch, "best_psnr": self.best_psnr}
+        (self.out / "latest_state.json").write_text(json.dumps(state))
+        print(f"done, wrote {self.out}/latest_*.pth")
 
 
 def _lr_factor(cfg: BaseConfig, epoch: float) -> float:
