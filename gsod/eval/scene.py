@@ -10,8 +10,10 @@ import numpy as np
 import torch
 
 from gsod.eval.metrics import upsample_labels
+from gsod.model.codebook import NUM_BLOCKS
+from gsod.model.decoders import ObjectDecoder
 from gsod.model.gsod import GSODModel, ModelOutput
-from gsod.model.renderer import Decomposition, decompose
+from gsod.model.renderer import Decomposition, decompose, render
 from gsod.structures import Cameras
 
 # Share of a drawing slot's view-0 pixels that must be on GT objects for it to be an object (else haze).
@@ -27,19 +29,22 @@ SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou", "gaussians", "effec
 
 @dataclass
 class Scene:
-    """The dataset item (CPU), the model's output and cameras (batch of one), the attention's side."""
+    """The dataset item (CPU), the model's output and cameras (batch of one), the attention's side, the model's
+    object decoder."""
 
     item: dict
     output: ModelOutput
     cams: Cameras
     side: int
+    decoder: ObjectDecoder
 
     @classmethod
     @torch.no_grad()
     def run(cls, model: GSODModel, item: dict, device: torch.device) -> Scene:
         """One dataset item through the model."""
         images, cam2world, ks = (item[key].to(device)[None] for key in ("images", "cam2world", "intrinsics"))
-        return cls(item, model(images, cam2world, ks), model.cameras(cam2world, ks), model.input_size)
+        output = model(images, cam2world, ks)
+        return cls(item, output, model.cameras(cam2world, ks), model.input_size, model.obj_decoder)
 
     @property
     def id(self) -> int:
@@ -132,3 +137,26 @@ class Scene:
                 row["role"] = "duplicate"
             claimed.add(row["gt_object"])
         return rows
+
+    @cached_property
+    @torch.no_grad()
+    def swaps(self) -> dict[str, torch.Tensor]:
+        """The two object slots of best iou, codes exchanged between them, each staying at its place: "object" (every
+        block) or "block m" -> the render (V, 3, H, W). Blocks of the same code in both left out; empty with fewer
+        than two objects."""
+        objects = sorted((r for r in self.slots if r["role"] == "object"), key=lambda r: r["iou"], reverse=True)
+        if len(objects) < 2:
+            return {}
+        out = self.output
+        pair = [row["slot"] - 1 for row in objects[:2]]
+        codes = out.codes[0, pair]  # (2, NUM_BLOCKS)
+        differ = (codes[0] != codes[1]).nonzero().flatten().tolist()
+        edits = {"object": list(range(NUM_BLOCKS)), **{f"block {m}": [m] for m in differ}}
+        renders = {}
+        for name, swapped in edits.items():
+            blocks = out.slots.unflatten(-1, (NUM_BLOCKS, -1)).clone()  # (1, K-1, NUM_BLOCKS, d)
+            for m in swapped:
+                blocks[0, pair, m] = blocks[0, pair[::-1], m]
+            gaussians, _ = self.decoder(blocks.flatten(-2), out.presence, out.attn[:, 1:], out.frame)
+            renders[name] = render(gaussians.to_world(out.frame), out.background, self.cams, False).rgb[0]
+        return renders
