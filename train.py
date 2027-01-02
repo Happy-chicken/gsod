@@ -28,21 +28,16 @@ from gsod.data_loader import first_scenes, make_dataset
 from gsod.eval.evaluate import evaluate
 from gsod.eval.report import WANDB_PROJECT, grouped_metrics, wandb_media
 from gsod.model import build_model
-from gsod.model.discriminator import Discriminator
 from gsod.model.gsod import GSODModel
-from gsod.model.losses import GSODLoss, critic_loss, r1_penalty
+from gsod.model.losses import GSODLoss
 from gsod.utils.io import save_networks
 from gsod.utils.schedule import cosine
 
 IMAGE_SCENES = 4
-CRITIC_LR = 1e-3  # the discriminator's Adam, no schedule
-CRITIC_BETAS = (0.0, 0.9)
-R1_EVERY = 32  # R1 every R1_EVERY steps, its own step, weight r1 unscaled
 
 
 class GSODTraining(L.LightningModule):
-    """View 0 is a random view of the scene; the others are novel views. With adv > 0, each step first trains
-    the discriminator on that step's renders, then the model."""
+    """View 0 is a random view of the scene; the others are novel views."""
 
     def __init__(
         self,
@@ -53,11 +48,10 @@ class GSODTraining(L.LightningModule):
         steps_per_epoch: int,
     ):
         super().__init__()
-        self.automatic_optimization = False  # two optimizers with a discriminator; clipping by hand
+        self.automatic_optimization = False  # clipping by hand, to log the norm
         self.model = model
         self.cfg = cfg
-        self.critic = Discriminator() if cfg.loss.adv > 0 else None
-        self.criterion = GSODLoss(cfg.loss, self.critic)
+        self.criterion = GSODLoss(cfg.loss)
         self.val_set = val_set
         self.monitor_set = monitor_set
         self.steps_per_epoch = steps_per_epoch
@@ -70,10 +64,7 @@ class GSODTraining(L.LightningModule):
             opt,
             lambda i: _lr_factor(self.cfg, (i + 1) / self.steps_per_epoch),
         )
-        opts = [opt]
-        if self.critic is not None:
-            opts.append(torch.optim.Adam(self.critic.parameters(), lr=CRITIC_LR, betas=CRITIC_BETAS))
-        return opts, [{"scheduler": schedule, "interval": "step"}]
+        return [opt], [{"scheduler": schedule, "interval": "step"}]
 
     def on_train_start(self) -> None:
         self._validate(0)  # the untrained model, as a baseline
@@ -98,13 +89,10 @@ class GSODTraining(L.LightningModule):
         self.model.slot_attention.anneal(step * self.cfg.batch_scenes)
         outputs = self.model(images, cams, ks)
         progress = step / (self.cfg.epochs * self.steps_per_epoch)
-        opt, *critic_opt = self.optimizers() if self.critic is not None else [self.optimizers()]
-        if critic_opt and progress >= self.cfg.loss.late_start:
-            # The plain optimizer: global_step counts the model's steps only.
-            self._critic_step(critic_opt[0].optimizer, images.flatten(0, 1), outputs.rendered.rgb.flatten(0, 1), step)
         loss, terms = self.criterion(outputs, images, progress)
         for name, value in terms.items():
             self.log(f"train/{name}", value, prog_bar=name == "recon", batch_size=1)
+        opt = self.optimizers()
         opt.zero_grad()
         self.manual_backward(loss)
         # Clip the model's gradients; log the norm before clipping (one GPU op, no sync).
@@ -112,20 +100,6 @@ class GSODTraining(L.LightningModule):
         self.log("train/grad_norm", torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm), batch_size=1)
         opt.step()
         self.lr_schedulers().step()
-
-    def _critic_step(self, opt: torch.optim.Optimizer, real: torch.Tensor, fake: torch.Tensor, step: int) -> None:
-        """One discriminator step on images and renders (N, 3, H, W); every R1_EVERY steps an R1 step too."""
-        loss = critic_loss(self.critic, real, fake)
-        self.log("train/critic", loss.detach(), batch_size=1)
-        opt.zero_grad()
-        self.manual_backward(loss)
-        opt.step()
-        if step % R1_EVERY == 0:
-            r1 = r1_penalty(self.critic, real)
-            self.log("train/r1", r1.detach(), batch_size=1)
-            opt.zero_grad()
-            self.manual_backward(self.cfg.loss.r1 * r1)
-            opt.step()
 
     def on_train_epoch_end(self) -> None:
         epoch = self.current_epoch + 1  # this epoch is done
@@ -190,8 +164,6 @@ def train(model: GSODModel, cfg: BaseConfig) -> None:
     )
 
     module = GSODTraining(model, cfg, val_set, monitor_set, len(loader))
-    if module.critic is not None:
-        module.critic.compile()  # as the model's networks (main)
 
     logger = WandbLogger(project=WANDB_PROJECT, name=out.name, save_dir=str(out), config=asdict(cfg))
     for counter in ("trainer/global_step", "epoch"):
