@@ -20,6 +20,7 @@ class Codebook(nn.Module):
     def __init__(self, dim: int):
         """dim: slot size."""
         super().__init__()
+        self.on = True  # False (early in training): slots pass unquantised, the codes only follow them
         assert dim % NUM_BLOCKS == 0, "the slot size must be a multiple of NUM_BLOCKS"
         codes = torch.randn(NUM_BLOCKS, NUM_CODES, dim // NUM_BLOCKS)
         self.register_buffer("codes", codes)
@@ -29,7 +30,7 @@ class Codebook(nn.Module):
 
     def forward(self, slots: torch.Tensor, presence: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Object slots (B, K, C) and their presence (B, K) -> the slots made of codes (B, K, C), gradient straight
-        through; the commitment: squared distance to their codes, present slots'."""
+        through (not on: layer-normed only); the commitment: squared distance to their codes, present slots'."""
         # Layer-normed: slots cannot shrink to come nearer the codes.
         blocks = F.layer_norm(slots, slots.shape[-1:]).unflatten(-1, (NUM_BLOCKS, -1))  # (B, K, M, d)
         distance = (blocks.detach()[..., None, :] - self.codes).square().sum(-1)  # (B, K, M, NUM_CODES)
@@ -39,7 +40,9 @@ class Codebook(nn.Module):
         commitment = (presence * error).sum() / presence.sum().clamp_min(EPS)
         if self.training:
             self._update(blocks.detach().flatten(0, 1), index.flatten(0, 1), presence.flatten())
-        return (blocks + (chosen - blocks).detach()).flatten(-2), commitment
+        if self.on:
+            blocks = blocks + (chosen - blocks).detach()
+        return blocks.flatten(-2), commitment
 
     @torch.no_grad()
     def _update(self, blocks: torch.Tensor, index: torch.Tensor, weight: torch.Tensor) -> None:

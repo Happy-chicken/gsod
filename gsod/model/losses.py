@@ -4,7 +4,7 @@ total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
         + commit * squared distance of the object slots to their codes
         + box * mean object box half size + opacity * mean object opacity
         + entropy * mean binary entropy of each pixel's object weight,
-          these three from late_start of training on
+          these four from late_start of training on
 """
 
 from __future__ import annotations
@@ -78,9 +78,10 @@ class GSODLoss(nn.Module):
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
         mse, dssim = photometric(outputs.rendered.rgb, images)
-        terms = {"recon": mse, "ssim": dssim, "commit": outputs.commitment}
-        weights = {"recon": cfg.recon, "ssim": cfg.ssim, "commit": cfg.commit}
+        terms = {"recon": mse, "ssim": dssim}
+        weights = {"recon": cfg.recon, "ssim": cfg.ssim}
         if progress >= cfg.late_start:  # late terms, once objects exist
+            terms["commit"], weights["commit"] = outputs.commitment, cfg.commit
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs.box.extent.mean()
                 weights["box"] = cfg.box
