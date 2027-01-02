@@ -90,7 +90,7 @@ class GSODModel(nn.Module):
         return Cameras(cam2world, intrinsics, self.image_size, self.near)
 
     def encode(self, images: torch.Tensor) -> torch.Tensor:
-        """images (B, 3, H, W) -> DINO encoder tokens (B, s*s, C), s = input_size."""
+        """images (B, 3, H, W) -> encoder tokens (B, s*s, C), s = input_size."""
         return self.encoder(images).flatten(2).transpose(1, 2)
 
     def forward(self, images: torch.Tensor, cam2world: torch.Tensor, intrinsics: torch.Tensor) -> ModelOutput:
