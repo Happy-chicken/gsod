@@ -47,8 +47,7 @@ def attend(attn: nn.MultiheadAttention, q: torch.Tensor, k: torch.Tensor, v: tor
 
 
 class TransformerLayer(nn.Module):
-    """Self-attention among a set of tokens (pos, if given, added to queries and
-    keys), then an FFN; pre-norm."""
+    """Self-attention among a set of tokens, then an FFN; pre-norm."""
 
     def __init__(self, d_model: int, n_heads: int):
         super().__init__()
@@ -57,9 +56,8 @@ class TransformerLayer(nn.Module):
         self.norm_mlp = nn.LayerNorm(d_model)
         self.mlp = mlp(d_model, FFN_RATIO * d_model, d_model, act=nn.GELU)
 
-    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
-        """x (..., N, d), pos (..., N, d) -> (..., N, d)."""
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x (..., N, d) -> (..., N, d)."""
         h = self.norm_self(x)
-        qk = h if pos is None else h + pos
-        x = x + attend(self.self_attn, qk, qk, h)
+        x = x + attend(self.self_attn, h, h, h)
         return x + self.mlp(self.norm_mlp(x))

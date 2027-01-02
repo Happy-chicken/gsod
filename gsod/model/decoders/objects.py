@@ -1,5 +1,5 @@
-"""Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, in three stages
-(sketch, refine, grid), each with its own render; opacity is gated by the slot's attention area (presence)."""
+"""Object decoder: slot -> a box on the floor (RegionHead) -> Gaussians in it, from the slot alone (no read of
+view 0); opacity is gated by the slot's attention area (presence)."""
 
 from __future__ import annotations
 
@@ -9,17 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gsod.model.decoders.lifter import PixelLifter
-from gsod.model.decoders.maps import ImageMaps
-from gsod.model.layers import (
-    FFN_RATIO,
-    TransformerLayer,
-    attend,
-    logit,
-    mlp,
-    positional_encoding,
-    zero_,
-)
+from gsod.model.layers import TransformerLayer, logit, mlp, zero_
 from gsod.structures import Gaussians, ObjectBox, SceneFrame
 from gsod.structures.frame import FLOOR_HALF
 from gsod.structures.gaussians import IDENTITY_QUAT
@@ -28,9 +18,8 @@ AREA_FULL = 0.006  # attention area (fraction of tokens) at which a slot is full
 BOX_INIT = 0.25  # box half side at first (units of R)
 QUERY_STD = 2.0  # spread of the learned queries (how far apart Gaussians start)
 N_HEADS, N_SKETCH_LAYERS = 4, 2
-_HEAD_SIZES = (3, 3, 4, 1, 3, 9)  # a head's raw output: position, log scale, quat, opacity, rgb, sh1
-
-GRID_SIDE, GRID_PE_BANDS = 12, 4  # cells per box side; frequency bands of their position encoding
+OPACITY_INIT = 0.5
+_HEAD_SIZES = (3, 3, 4, 1, 3, 9)  # the head's raw output: position, log scale, quat, opacity, rgb, sh1
 
 
 # The box.
@@ -57,9 +46,9 @@ class RegionHead(nn.Module):
         self.mlp = mlp(z_dim, z_dim, 5)  # shift along, shift across, log (ex, ey, ez)
         zero_(self.mlp[-1])
 
-    def forward(self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> ObjectBox:
-        """Object slots (B, K, C), view 0's maps (their attention) and frame -> the boxes (B, K), scene frame."""
-        anchor_init = init_attention_anchor(maps.attn[:, 1:], frame)
+    def forward(self, slots: torch.Tensor, attn: torch.Tensor, frame: SceneFrame) -> ObjectBox:
+        """Object slots (B, K, C), their attention (B, K, N), view 0's frame -> the boxes (B, K), scene frame."""
+        anchor_init = init_attention_anchor(attn, frame)
         ray = F.normalize(anchor_init - frame.view0.origin[:, None], dim=-1)  # camera -> anchor_init
         raw = self.mlp(slots)
         along = F.normalize(ray[..., :2], dim=-1)  # the ray, seen from above
@@ -69,7 +58,7 @@ class RegionHead(nn.Module):
         return ObjectBox(anchor, BOX_INIT * torch.exp(raw[..., 2:]))
 
 
-# Stage 1, the sketch: the slot alone.
+# The Gaussians: the slot alone.
 class SketchLayer(nn.Module):
     """The learned queries, modulated by the slot (adaLN, the slot's only way in: shift and scale
     of the queries' norm, zero at first) -> N_SKETCH_LAYERS TransformerLayers."""
@@ -91,162 +80,36 @@ class SketchLayer(nn.Module):
 
 
 class GaussianHead(nn.Module):
-    """Gaussian feature -> one Gaussian; its colour directly. Each stage's head adds
-    position: its raw output, the boxes, start (where the Gaussians start) -> centres, box coordinates."""
-
-    opacity = 0.5  # at first
-    moves_at_first = False  # False: the Gaussians are exactly at start at first
+    """Gaussian feature -> one Gaussian in its slot's box."""
 
     def __init__(self, d_model: int):
         super().__init__()
         self.mlp = mlp(d_model, d_model, sum(_HEAD_SIZES))
         with torch.no_grad():
-            out = self.mlp[-1]  # small, identity rotation, view-independent, opacity self.opacity at first
-            position, *others, sh1 = out.weight.split(_HEAD_SIZES)
-            if not self.moves_at_first:
-                position.zero_()
+            out = self.mlp[-1]  # small, identity rotation, view-independent, opacity OPACITY_INIT at first
+            _, *others, sh1 = out.weight.split(_HEAD_SIZES)
             for weight in others:
                 weight.mul_(0.1)
             sh1.zero_()
             out.bias.zero_()
             _, _, quat, opacity, _, _ = out.bias.split(_HEAD_SIZES)
             quat.copy_(quat.new_tensor(IDENTITY_QUAT))
-            opacity.fill_(logit(self.opacity))
+            opacity.fill_(logit(OPACITY_INIT))
 
-    def forward(
-        self,
-        feat: torch.Tensor,
-        box: ObjectBox,
-        presence: torch.Tensor,
-        frame: SceneFrame,
-        start: torch.Tensor | None = None,
-    ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B, K, G, d); the slots' boxes (B, K) and presence (B, K); start (None: none)
-        -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
-        raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
-        mu, p = self.position(raw_mu, box, start)
+    def forward(self, feat: torch.Tensor, box: ObjectBox, presence: torch.Tensor, frame: SceneFrame) -> Gaussians:
+        """feat (B, K, G, d); the slots' boxes (B, K) and presence (B, K) -> Gaussians (B, K, G, ...)."""
+        position, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
+        mu = box.point_at(torch.tanh(position))
         pixel = frame.view0.pixel_size(mu)[..., None]  # scale floor: a view-0 pixel
-
-        gaussians = Gaussians(
+        unit = box.extent.mean(-1)[..., None, None] / math.sqrt(mu.shape[2])  # G Gaussians tile the box
+        return Gaussians(
             mu=mu,
-            scale=pixel + self.unit(box, mu.shape[2]) * torch.exp(log_scale),
+            scale=pixel + unit * torch.exp(log_scale),
             quat=F.normalize(quat, dim=-1),
             opacity=torch.sigmoid(opacity[..., 0]) * presence[..., None],
             rgb=torch.sigmoid(rgb),
             sh1=sh1.unflatten(-1, (3, 3)),
         )
-        return gaussians, p
-
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
-        """-> the scale unit (B, K, 1, 1): G Gaussians tile the box."""
-        return box.extent.mean(-1)[..., None, None] / math.sqrt(g)
-
-
-class SketchHead(GaussianHead):
-    """The sketch's head: positions from the feature alone."""
-
-    moves_at_first = True
-
-    def position(self, raw: torch.Tensor, box: ObjectBox, start: None) -> tuple[torch.Tensor, torch.Tensor]:
-        """raw: box coordinates before tanh (B, K, G, 3) -> centres (B, K, G, 3), raw."""
-        return box.point_at(torch.tanh(raw)), raw
-
-
-# Stage 2, the refine: each Gaussian reads view 0.
-def position_input(t: torch.Tensor, scale: torch.Tensor, box: ObjectBox) -> torch.Tensor:
-    """Box coordinates t (B, K, G, 3) or (G, 3), scales (B, K, G, 3) -> [t, log(scale / box half size)]
-    (B, K, G, 6), no gradient: what the position embeddings see."""
-    size = (scale / box.extent[..., None, :]).log()
-    return torch.cat([t.expand_as(size), size], -1).detach()
-
-
-class RefineLayer(nn.Module):
-    """q + what each Gaussian reads of view 0 (PixelLifter) -> a TransformerLayer
-    whose self-attention knows where each Gaussian is (box coordinates, size against the box)."""
-
-    def __init__(self, z_dim: int, d: int):
-        super().__init__()
-        self.lifter = PixelLifter(z_dim, d, N_HEADS)
-        self.pos_embed = mlp(6, d, d)  # tanh(p) (3), log(scale / box half size) (3)
-        self.layer = TransformerLayer(d, N_HEADS)
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        p: torch.Tensor,
-        gaussians: Gaussians,
-        box: ObjectBox,
-        maps: ImageMaps,
-        frame: SceneFrame,
-    ) -> torch.Tensor:
-        """q (B, K, G, d); where the Gaussians start: p (B, K, G, 3), box coordinates before tanh, and
-        the Gaussians (B, K, G, ...) -> q (B, K, G, d)."""
-        q = q + self.lifter(q, gaussians, maps, frame)
-        return self.layer(q, self.pos_embed(position_input(torch.tanh(p), gaussians.scale, box)))
-
-
-class RefineHead(GaussianHead):
-    """The refine's head: moves the previous stage's Gaussians by a residual on their box coordinates before
-    tanh (none at first)."""
-
-    def position(self, raw: torch.Tensor, box: ObjectBox, start: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """start: the previous stage's p (B, K, G, 3) -> centres (B, K, G, 3), start + raw."""
-        p = start + raw
-        return box.point_at(torch.tanh(p)), p
-
-
-# Stage 3, the grid: the refine carried on to a regular grid tiling the box: a feature per cell, from the refine
-# (GridLayer), then a Gaussian per cell (GridHead).
-def box_grid(side: int) -> torch.Tensor:
-    """-> the centres of side^3 cells tiling [-1, 1]^3 (side^3, 3), box coordinates."""
-    c = (torch.arange(side) + 0.5) / side * 2 - 1
-    return torch.stack(torch.meshgrid(c, c, c, indexing="ij"), -1).flatten(0, 2)
-
-
-class GridLayer(nn.Module):
-    """q -> cross-attention to the slot's refine Gaussians (positions embedded in queries and keys) -> FFN;
-    pre-norm. Linear in the number of cells."""
-
-    def __init__(self, d: int):
-        super().__init__()
-        self.pos_embed = mlp(6, d, d)  # cells' and refine Gaussians' positions alike
-        self.norm_q, self.norm_kv = nn.LayerNorm(d), nn.LayerNorm(d)
-        self.cross_attn = nn.MultiheadAttention(d, N_HEADS, batch_first=True)
-        self.norm_mlp = nn.LayerNorm(d)
-        self.mlp = mlp(d, FFN_RATIO * d, d, act=nn.GELU)
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        t: torch.Tensor,
-        box: ObjectBox,
-        refine_q: torch.Tensor,
-        refine_t: torch.Tensor,
-        refine: Gaussians,
-    ) -> torch.Tensor:
-        """The cells' q (B, K, M, d) and centres t (M, 3), box coordinates; the boxes (B, K); the refine stage's
-        q (B, K, G, d), t (B, K, G, 3) and Gaussians (B, K, G, ...) -> the cells' q (B, K, M, d)."""
-        h, kv = self.norm_q(q), self.norm_kv(refine_q)
-        half = (box.half_spans() / GRID_SIDE)[..., None, :].expand(*q.shape[:-1], 3)  # half a cell
-        pos = self.pos_embed(position_input(t, half, box))
-        pos_refine = self.pos_embed(position_input(refine_t, refine.scale, box))
-        q = q + attend(self.cross_attn, h + pos, kv + pos_refine, kv)
-        return q + self.mlp(self.norm_mlp(q))
-
-
-class GridHead(GaussianHead):
-    """A cell's feature -> its Gaussian: its centre kept in the cell, a cell wide at first."""
-
-    opacity = 0.01  # low: a box side's faint cells stack along a ray
-
-    def position(self, raw: torch.Tensor, box: ObjectBox, start: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """start: the cells' centres (M, 3), box coordinates -> centres (B, K, M, 3), box coordinates."""
-        t = start + torch.tanh(raw) / GRID_SIDE
-        return box.point_at(t), t
-
-    def unit(self, box: ObjectBox, g: int) -> torch.Tensor:
-        """-> half a cell along each axis (B, K, 1, 3)."""
-        return box.half_spans()[..., None, :] / GRID_SIDE
 
 
 class ObjectDecoder(nn.Module):
@@ -254,31 +117,16 @@ class ObjectDecoder(nn.Module):
 
     def __init__(self, z_dim: int, gaussians_per_slot: int, hidden_dim: int):
         super().__init__()
-        d = hidden_dim
-        self.queries = nn.Parameter(torch.randn(gaussians_per_slot, d) * QUERY_STD)
+        self.queries = nn.Parameter(torch.randn(gaussians_per_slot, hidden_dim) * QUERY_STD)
         self.region = RegionHead(z_dim)
-        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
-        self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
-        self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
-        self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q
-        self.grid_layer = GridLayer(d)
-        self.grid_head = GridHead(d)
+        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, hidden_dim), GaussianHead(hidden_dim)
 
     def forward(
-        self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
-    ) -> tuple[list[Gaussians], ObjectBox, torch.Tensor]:
-        """Object slots (B, K, C), view 0's maps and frame -> each stage's Gaussians (B, K, G, ...):
-        [the sketch, the refine, the grid (the final ones)]; the boxes (B, K); the presence (B, K); scene frame."""
-        box = self.region(slots, maps, frame)
-        presence = (maps.attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)
-
-        q = self.sketch_layer(self.queries, slots)
-        sketch, p = self.sketch_head(q, box, presence, frame)
-
-        q = self.refine_layer(q, p, sketch, box, maps, frame)
-        refine, p = self.refine_head(q, box, presence, frame, p)
-
-        q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
-        q_grid = self.grid_layer(q_grid, self.grid, box, q, torch.tanh(p), refine)
-        grid, _ = self.grid_head(q_grid, box, presence, frame, self.grid)
-        return [sketch, refine, grid], box, presence
+        self, slots: torch.Tensor, attn: torch.Tensor, frame: SceneFrame
+    ) -> tuple[Gaussians, ObjectBox, torch.Tensor]:
+        """Object slots (B, K, C), their attention (B, K, N), view 0's frame -> Gaussians (B, K, G, ...), the
+        boxes (B, K), the presence (B, K); scene frame."""
+        box = self.region(slots, attn, frame)
+        presence = (attn.detach().mean(-1) / AREA_FULL).clamp(max=1.0)
+        gaussians = self.sketch_head(self.sketch_layer(self.queries, slots), box, presence, frame)
+        return gaussians, box, presence
