@@ -33,7 +33,7 @@ AREA_FULL = 0.006  # attention area (fraction of tokens) at which a slot is full
 class ModelOutput:
     """World object Gaussians (B, K-1, G, ...), world background (B, M, ...), and their render; slot attention
     attn (B, K, s*s); view 0's frame, the object slots' boxes in it (B, K-1) and how present each slot is (B, K-1);
-    the codebook's commitment loss."""
+    the object slots made of codes (B, K-1, C) and the codebook's commitment loss."""
 
     objects: Gaussians
     background: Gaussians
@@ -42,6 +42,7 @@ class ModelOutput:
     frame: SceneFrame
     box: ObjectBox
     presence: torch.Tensor
+    slots: torch.Tensor
     commitment: torch.Tensor
 
 
@@ -101,4 +102,4 @@ class GSODModel(nn.Module):
         objects, box = self.obj_decoder(slots, presence, attn[:, 1:], frame)  # scene frame
         objects = objects.to_world(frame)
         rendered = render(objects, background, cams, self.training)
-        return ModelOutput(objects, background, rendered, attn, frame, box, presence, commitment)
+        return ModelOutput(objects, background, rendered, attn, frame, box, presence, slots, commitment)
