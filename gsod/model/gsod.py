@@ -2,6 +2,7 @@
 batch of scenes at once.
 
     encode / slot attention   view 0 -> background slot + K-1 object slots, their attention over view 0
+    codebook                  object slot -> blocks, each replaced by a code
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, from the slot alone, fainter as its attention shrinks
     bg_decoder                background slot -> flat Gaussians on the floor
@@ -18,17 +19,21 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from gsod.model.codebook import Codebook
 from gsod.model.decoders import BackgroundDecoder, ObjectDecoder
 from gsod.model.encoders import DinoEncoder
 from gsod.model.renderer import Rendered, render
 from gsod.model.slot_attention import SlotAttention
 from gsod.structures import Cameras, Gaussians, ObjectBox, SceneFrame
 
+AREA_FULL = 0.006  # attention area (fraction of tokens) at which a slot is fully present
+
 
 @dataclass
 class ModelOutput:
     """World object Gaussians (B, K-1, G, ...), world background (B, M, ...), and their render; slot attention
-    attn (B, K, s*s); view 0's frame, the object slots' boxes in it (B, K-1) and how present each slot is (B, K-1)."""
+    attn (B, K, s*s); view 0's frame, the object slots' boxes in it (B, K-1) and how present each slot is (B, K-1);
+    the object slots made of codes (B, K-1, C), those codes (B, K-1, NUM_BLOCKS) and the commitment loss."""
 
     objects: Gaussians
     background: Gaussians
@@ -37,6 +42,9 @@ class ModelOutput:
     frame: SceneFrame
     box: ObjectBox
     presence: torch.Tensor
+    slots: torch.Tensor
+    codes: torch.Tensor
+    commitment: torch.Tensor
 
 
 class GSODModel(nn.Module):
@@ -60,6 +68,7 @@ class GSODModel(nn.Module):
 
         self.encoder = DinoEncoder(z_dim, input_size)
         self.slot_attention = SlotAttention(num_slots, z_dim, attn_iter)
+        self.codebook = Codebook(z_dim)
         self.obj_decoder = ObjectDecoder(z_dim, gaussians_per_slot, decoder_hidden_dim)
         self.bg_decoder = BackgroundDecoder(z_dim, decoder_hidden_dim)
 
@@ -68,6 +77,7 @@ class GSODModel(nn.Module):
         return {
             "Encoder": self.encoder,
             "SlotAttention": self.slot_attention,
+            "Codebook": self.codebook,
             "ObjDecoder": self.obj_decoder,
             "BgDecoder": self.bg_decoder,
         }
@@ -88,7 +98,9 @@ class GSODModel(nn.Module):
         frame = SceneFrame.from_view0(cams)
         bg_slot, slots, attn = self.slot_attention(self.encode(image))
         background = self.bg_decoder(bg_slot, frame).place(frame)
-        objects, box, presence = self.obj_decoder(slots, attn[:, 1:], frame)  # scene frame
+        presence = (attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)
+        slots, codes, commitment = self.codebook(slots, presence)
+        objects, box = self.obj_decoder(slots, presence, attn[:, 1:], frame)  # scene frame
         objects = objects.to_world(frame)
         rendered = render(objects, background, cams, self.training)
-        return ModelOutput(objects, background, rendered, attn, frame, box, presence)
+        return ModelOutput(objects, background, rendered, attn, frame, box, presence, slots, codes, commitment)

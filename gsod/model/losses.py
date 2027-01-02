@@ -1,11 +1,12 @@
 """Reconstruction loss (no masks), every view:
 
 total = recon * MSE (images in [-1, 1]) + ssim * (1 - SSIM)
+        + commit * squared distance of the object slots to their codes
         + box * mean object box half size + opacity * mean object opacity
         + entropy * mean binary entropy of each pixel's object weight
         + adv * non-saturating GAN on every view's render (the discriminator trained apart, critic_loss)
         + match * L1 between the discriminator's features of each render and of its image,
-          all five from late_start of training on
+          box to match from late_start of training on
 """
 
 from __future__ import annotations
@@ -109,8 +110,8 @@ class GSODLoss(nn.Module):
         logging; tensors, so no GPU sync)."""
         cfg = self.cfg
         mse, dssim = photometric(outputs.rendered.rgb, images)
-        terms = {"recon": mse, "ssim": dssim}
-        weights = {"recon": cfg.recon, "ssim": cfg.ssim}
+        terms = {"recon": mse, "ssim": dssim, "commit": outputs.commitment}
+        weights = {"recon": cfg.recon, "ssim": cfg.ssim, "commit": cfg.commit}
         if progress >= cfg.late_start:  # late terms, once objects exist
             if cfg.box > 0:  # object box half sizes, scene units
                 terms["box"] = outputs.box.extent.mean()

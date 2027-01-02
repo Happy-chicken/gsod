@@ -9,13 +9,14 @@ from gsod.eval.evaluate import (
     DIAGNOSTIC_KEYS,
     RECONSTRUCTION_KEYS,
     SEGMENTATION_KEYS,
+    SPLIT_KEYS,
     Evaluation,
 )
 from gsod.eval.figures import Panels
 from gsod.utils.io import save_png
 
 WANDB_PROJECT = "gsod"
-METRIC_GROUPS = {"recon": RECONSTRUCTION_KEYS, "seg": SEGMENTATION_KEYS, "diag": DIAGNOSTIC_KEYS}
+METRIC_GROUPS = {"recon": RECONSTRUCTION_KEYS, "seg": SEGMENTATION_KEYS, "diag": DIAGNOSTIC_KEYS + SPLIT_KEYS}
 
 
 def grouped_metrics(metrics: dict[str, float], groups: tuple[str, ...] = tuple(METRIC_GROUPS)) -> dict[str, float]:

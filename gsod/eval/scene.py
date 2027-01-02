@@ -21,7 +21,8 @@ MIN_SLOT_PIXELS = 20
 # A Gaussian more opaque than this is effective.
 EFFECTIVE_OPACITY = 0.1
 NAN = float("nan")
-SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou", "gaussians", "effective", "opacity")  # Scene.slots' rows
+# Scene.slots' rows.
+SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou", "gaussians", "effective", "opacity", "codes")
 
 
 @dataclass
@@ -97,7 +98,8 @@ class Scene:
     @cached_property
     def slots(self) -> list[dict]:
         """One row per object slot k = 1..K-1: scene, slot, role, gt_object (-1: none), iou (view 0),
-        gaussians (how many it has), effective (those above EFFECTIVE_OPACITY), opacity (their mean, of all it has)."""
+        gaussians (how many it has), effective (those above EFFECTIVE_OPACITY), opacity (their mean, of all it has),
+        codes (one per block, "17-5-..")."""
         gt, mask0 = self.gt, self.mask[0]
         opacity = self.output.objects.opacity[0]  # (K-1, G), 0: no Gaussian
         counts = (opacity > 0).sum(-1)
@@ -109,6 +111,7 @@ class Scene:
             pixels = mask0 == k
             row = {"scene": self.id, "slot": k, "role": "empty", "gt_object": -1, "iou": NAN}
             row |= {"gaussians": counts[k - 1], "effective": effective[k - 1], "opacity": means[k - 1]}
+            row["codes"] = "-".join(map(str, self.output.codes[0, k - 1].tolist()))
             if pixels.sum() >= MIN_SLOT_PIXELS:
                 row["role"] = "draws"
                 if gt is not None:

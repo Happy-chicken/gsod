@@ -15,6 +15,7 @@ class LossConfig:
 
     recon: float = 1.0  # MSE, images in [-1, 1]
     ssim: float = 0.2  # 1 - SSIM
+    commit: float = 0.25  # squared distance of the object slots to their codes
     late_start: float = 0.3  # box, opacity, entropy, adv and match from this fraction of training on
     box: float = 0.005  # mean box half size (keeps boxes tight)
     opacity: float = 0.01  # mean object opacity (only what the views need stays opaque)
