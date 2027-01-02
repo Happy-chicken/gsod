@@ -1,10 +1,9 @@
 """Background decoder: background slot -> flat Gaussians on the floor.
 
 A 10 x 10 grid of anchors over [-FLOOR_HALF, FLOOR_HALF]^2, each with GAUSSIANS_PER_ANCHOR
-flat Gaussians (z = 0); walls are drawn on the far floor. Colour = the
-background's mean view-0 colour + MLP(PE(anchor), latent, view-0 azimuth)
-residual, which also gives per-Gaussian offsets, sizes and opacity. Nothing is
-read per pixel, so the background cannot copy an object. Not rotated with view 0: placed (Gaussians.place).
+flat Gaussians (z = 0); walls are drawn on the far floor. MLP(PE(anchor), latent, view-0 azimuth) gives
+their colours, offsets, sizes and opacity. Nothing is read from the image, so the background cannot copy
+an object. Not rotated with view 0: placed (Gaussians.place).
 """
 
 from __future__ import annotations
@@ -14,8 +13,7 @@ import math
 import torch
 from torch import nn
 
-from gsod.model.decoders.maps import ImageMaps
-from gsod.model.layers import logit, positional_encoding, shift_colour
+from gsod.model.layers import logit, positional_encoding
 from gsod.structures import Gaussians, SceneFrame
 from gsod.structures.frame import FLOOR_HALF, FLOOR_THICKNESS
 from gsod.structures.gaussians import IDENTITY_QUAT
@@ -25,7 +23,7 @@ GAUSSIANS_PER_ANCHOR = 64
 _SPACING = 2.0 * FLOOR_HALF / ANCHOR_SIDE
 _PE_BANDS = 8
 FLOOR_OPACITY_INIT = 0.95
-# Raw output per Gaussian: offset, log size, opacity, rgb residual, sh1; where opacity and sh1 start.
+# Raw output per Gaussian: offset, log size, opacity, rgb, sh1; where opacity and sh1 start.
 _OUT_SIZES = (2, 2, 1, 3, 9)
 _N_OUT = sum(_OUT_SIZES)
 _OPACITY, _SH1 = 4, 8
@@ -65,12 +63,9 @@ class BackgroundDecoder(nn.Module):
         self.register_buffer("anchors", _anchors(), persistent=False)
         self.register_buffer("pattern", _cell_pattern(), persistent=False)
 
-    def forward(self, latent: torch.Tensor, maps: ImageMaps, frame: SceneFrame) -> Gaussians:
-        """Background slots (B, C), view 0's maps (slot-0 attention, colours), its frame -> Gaussians (B, A*G, ...),
-        not rotated with view 0, to be placed."""
+    def forward(self, latent: torch.Tensor, frame: SceneFrame) -> Gaussians:
+        """Background slots (B, C), view 0's frame -> Gaussians (B, A*G, ...), not rotated with view 0, to be placed."""
         b = latent.shape[0]
-        attn = maps.attn[:, 0]  # (B, N)
-        mean = (attn[..., None] * maps.colours).sum(-2) / attn.sum(-1, keepdim=True).clamp_min(1e-6)  # (B, 3)
         yaw = frame.yaw
         azimuth = torch.stack([torch.cos(yaw), torch.sin(yaw)], -1).to(latent.dtype)
         n_anchor = self.anchors.shape[0]
@@ -88,6 +83,6 @@ class BackgroundDecoder(nn.Module):
             scale=torch.cat([size, torch.full_like(size[..., :1], FLOOR_THICKNESS)], -1),
             quat=xy.new_tensor(IDENTITY_QUAT).expand(*xy.shape[:2], 4),
             opacity=torch.sigmoid(opacity[..., 0]),
-            rgb=shift_colour(mean[:, None], rgb),
+            rgb=torch.sigmoid(rgb),
             sh1=sh1.unflatten(-1, (3, 3)),
         )

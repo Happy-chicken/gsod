@@ -1,4 +1,4 @@
-"""Decoders: ``ObjectDecoder`` / ``BackgroundDecoder`` (Gaussians), both reading view 0's ``ImageMaps``."""
+"""Decoders: ``ObjectDecoder`` (reading view 0's ``ImageMaps``) / ``BackgroundDecoder``, slots -> Gaussians."""
 
 from __future__ import annotations
 

@@ -1,8 +1,8 @@
 """Slot model: view 0 -> slots -> Gaussians -> splatted into every view; a
 batch of scenes at once.
 
-    encode / slot attention   view 0 -> background slot + K-1 object slots; with its pixel features
-                              and colours: the ImageMaps both decoders read, in view 0's frame
+    encode / slot attention   view 0 -> background slot + K-1 object slots; with its pixel features:
+                              the ImageMaps the object decoder reads, in view 0's frame
     obj_decoder               object slot -> box on the floor at its anchor -> Gaussians in
                               it, fainter as its attention shrinks, in stages: the sketch
                               (slot alone), the refine (reading view 0), the grid
@@ -20,7 +20,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from gsod.model.decoders import BackgroundDecoder, ImageMaps, ObjectDecoder
@@ -101,9 +100,8 @@ class GSODModel(nn.Module):
         cams = self.cameras(cam2world, intrinsics)
         frame = SceneFrame.from_view0(cams)
         bg_slot, slots, attn = self.slot_attention(self.encode(image))
-        small = F.interpolate(image, size=self.input_size, mode="area")  # (B, 3, s, s)
-        maps = ImageMaps(image, self.pixel_encoder(image), small.flatten(2).transpose(1, 2), attn)
-        background = self.bg_decoder(bg_slot, maps, frame).place(frame)
+        maps = ImageMaps(image, self.pixel_encoder(image), attn)
+        background = self.bg_decoder(bg_slot, frame).place(frame)
         stages, box, presence = self.obj_decoder(slots, maps, frame)  # scene frame: the sketch, the refine, the grid
         stages = [g.to_world(frame) for g in stages]
         rendered = render(stages, background, cams, self.training)
