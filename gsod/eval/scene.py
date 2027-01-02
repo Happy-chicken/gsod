@@ -10,10 +10,8 @@ import numpy as np
 import torch
 
 from gsod.eval.metrics import upsample_labels
-from gsod.model.codebook import NUM_BLOCKS
-from gsod.model.decoders import ObjectDecoder
 from gsod.model.gsod import GSODModel, ModelOutput
-from gsod.model.renderer import Decomposition, decompose, render
+from gsod.model.renderer import Decomposition, decompose
 from gsod.structures import Cameras
 
 # Share of a drawing slot's view-0 pixels that must be on GT objects for it to be an object (else haze).
@@ -23,28 +21,24 @@ MIN_SLOT_PIXELS = 20
 # A Gaussian more opaque than this is effective.
 EFFECTIVE_OPACITY = 0.1
 NAN = float("nan")
-# Scene.slots' rows.
-SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou", "gaussians", "effective", "opacity", "codes")
+SLOT_COLUMNS = ("scene", "slot", "role", "gt_object", "iou", "gaussians", "effective", "opacity")  # Scene.slots' rows
 
 
 @dataclass
 class Scene:
-    """The dataset item (CPU), the model's output and cameras (batch of one), the attention's side, the model's
-    object decoder."""
+    """The dataset item (CPU), the model's output and cameras (batch of one), the attention's side."""
 
     item: dict
     output: ModelOutput
     cams: Cameras
     side: int
-    decoder: ObjectDecoder
 
     @classmethod
     @torch.no_grad()
     def run(cls, model: GSODModel, item: dict, device: torch.device) -> Scene:
         """One dataset item through the model."""
         images, cam2world, ks = (item[key].to(device)[None] for key in ("images", "cam2world", "intrinsics"))
-        output = model(images, cam2world, ks)
-        return cls(item, output, model.cameras(cam2world, ks), model.input_size, model.obj_decoder)
+        return cls(item, model(images, cam2world, ks), model.cameras(cam2world, ks), model.input_size)
 
     @property
     def id(self) -> int:
@@ -103,8 +97,7 @@ class Scene:
     @cached_property
     def slots(self) -> list[dict]:
         """One row per object slot k = 1..K-1: scene, slot, role, gt_object (-1: none), iou (view 0),
-        gaussians (how many it has), effective (those above EFFECTIVE_OPACITY), opacity (their mean, of all it has),
-        codes (one per block, "17-5-..")."""
+        gaussians (how many it has), effective (those above EFFECTIVE_OPACITY), opacity (their mean, of all it has)."""
         gt, mask0 = self.gt, self.mask[0]
         opacity = self.output.objects.opacity[0]  # (K-1, G), 0: no Gaussian
         counts = (opacity > 0).sum(-1)
@@ -116,7 +109,6 @@ class Scene:
             pixels = mask0 == k
             row = {"scene": self.id, "slot": k, "role": "empty", "gt_object": -1, "iou": NAN}
             row |= {"gaussians": counts[k - 1], "effective": effective[k - 1], "opacity": means[k - 1]}
-            row["codes"] = "-".join(map(str, self.output.codes[0, k - 1].tolist()))
             if pixels.sum() >= MIN_SLOT_PIXELS:
                 row["role"] = "draws"
                 if gt is not None:
@@ -137,26 +129,3 @@ class Scene:
                 row["role"] = "duplicate"
             claimed.add(row["gt_object"])
         return rows
-
-    @cached_property
-    @torch.no_grad()
-    def swaps(self) -> dict[str, torch.Tensor]:
-        """The two object slots of best iou, codes exchanged between them, each staying at its place: "object" (every
-        block) or "block m" -> the render (V, 3, H, W). Blocks of the same code in both left out; empty with fewer
-        than two objects."""
-        objects = sorted((r for r in self.slots if r["role"] == "object"), key=lambda r: r["iou"], reverse=True)
-        if len(objects) < 2:
-            return {}
-        out = self.output
-        pair = [row["slot"] - 1 for row in objects[:2]]
-        codes = out.codes[0, pair]  # (2, NUM_BLOCKS)
-        differ = (codes[0] != codes[1]).nonzero().flatten().tolist()
-        edits = {"object": list(range(NUM_BLOCKS)), **{f"block {m}": [m] for m in differ}}
-        renders = {}
-        for name, swapped in edits.items():
-            blocks = out.slots.unflatten(-1, (NUM_BLOCKS, -1)).clone()  # (1, K-1, NUM_BLOCKS, d)
-            for m in swapped:
-                blocks[0, pair, m] = blocks[0, pair[::-1], m]
-            gaussians, _ = self.decoder(blocks.flatten(-2), out.presence, out.attn[:, 1:], out.frame)
-            renders[name] = render(gaussians.to_world(out.frame), out.background, self.cams, False).rgb[0]
-        return renders

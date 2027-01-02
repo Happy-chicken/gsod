@@ -27,11 +27,9 @@ class Codebook(nn.Module):
         self.register_buffer("counts", torch.zeros(NUM_BLOCKS, NUM_CODES))
         self.register_buffer("sums", torch.zeros_like(codes))
 
-    def forward(
-        self, slots: torch.Tensor, presence: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, slots: torch.Tensor, presence: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Object slots (B, K, C) and their presence (B, K) -> the slots made of codes (B, K, C), gradient straight
-        through; the codes chosen (B, K, NUM_BLOCKS); the commitment: squared distance to them, present slots'."""
+        through; the commitment: squared distance to their codes, present slots'."""
         # Layer-normed: slots cannot shrink to come nearer the codes.
         blocks = F.layer_norm(slots, slots.shape[-1:]).unflatten(-1, (NUM_BLOCKS, -1))  # (B, K, M, d)
         distance = (blocks.detach()[..., None, :] - self.codes).square().sum(-1)  # (B, K, M, NUM_CODES)
@@ -41,7 +39,7 @@ class Codebook(nn.Module):
         commitment = (presence * error).sum() / presence.sum().clamp_min(EPS)
         if self.training:
             self._update(blocks.detach().flatten(0, 1), index.flatten(0, 1), presence.flatten())
-        return (blocks + (chosen - blocks).detach()).flatten(-2), index, commitment
+        return (blocks + (chosen - blocks).detach()).flatten(-2), commitment
 
     @torch.no_grad()
     def _update(self, blocks: torch.Tensor, index: torch.Tensor, weight: torch.Tensor) -> None:
