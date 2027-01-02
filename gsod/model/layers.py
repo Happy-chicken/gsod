@@ -40,11 +40,6 @@ def logit(p: float) -> float:
     return math.log(p / (1.0 - p))
 
 
-def shift_colour(base: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-    """A base colour in [0, 1] shifted by a residual in logit space."""
-    return torch.sigmoid(torch.logit(base.clamp(0.02, 0.98)) + residual)
-
-
 def attend(attn: nn.MultiheadAttention, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Attention within each set: q (..., N, d), k, v (..., M, d), any leading dims -> (..., N, d)."""
     out = attn(q.flatten(0, -3), k.flatten(0, -3), v.flatten(0, -3), need_weights=False)[0]
