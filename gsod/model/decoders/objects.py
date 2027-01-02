@@ -91,18 +91,16 @@ class SketchLayer(nn.Module):
 
 
 class GaussianHead(nn.Module):
-    """Gaussian feature -> one Gaussian; its colour from the feature and the slot, both directly. Each stage's head adds
+    """Gaussian feature -> one Gaussian; its colour directly. Each stage's head adds
     position: its raw output, the boxes, start (where the Gaussians start) -> centres, box coordinates."""
 
     opacity = 0.5  # at first
     moves_at_first = False  # False: the Gaussians are exactly at start at first
 
-    def __init__(self, z_dim: int, d_model: int):
+    def __init__(self, d_model: int):
         super().__init__()
         self.mlp = mlp(d_model, d_model, sum(_HEAD_SIZES))
-        self.slot_rgb = nn.Linear(z_dim, 3, bias=False)  # the slot's part of the colour: a short way to the slot
         with torch.no_grad():
-            self.slot_rgb.weight.mul_(0.1)
             out = self.mlp[-1]  # small, identity rotation, view-independent, opacity self.opacity at first
             position, *others, sh1 = out.weight.split(_HEAD_SIZES)
             if not self.moves_at_first:
@@ -118,13 +116,12 @@ class GaussianHead(nn.Module):
     def forward(
         self,
         feat: torch.Tensor,
-        slots: torch.Tensor,
         box: ObjectBox,
         presence: torch.Tensor,
         frame: SceneFrame,
         start: torch.Tensor | None = None,
     ) -> tuple[Gaussians, torch.Tensor]:
-        """feat (B, K, G, d); the slots (B, K, C), their boxes (B, K) and presence (B, K); start (None: none)
+        """feat (B, K, G, d); the slots' boxes (B, K) and presence (B, K); start (None: none)
         -> Gaussians (B, K, G, ...), p (B, K, G, 3)."""
         raw_mu, log_scale, quat, opacity, rgb, sh1 = self.mlp(feat).split(_HEAD_SIZES, -1)
         mu, p = self.position(raw_mu, box, start)
@@ -135,7 +132,7 @@ class GaussianHead(nn.Module):
             scale=pixel + self.unit(box, mu.shape[2]) * torch.exp(log_scale),
             quat=F.normalize(quat, dim=-1),
             opacity=torch.sigmoid(opacity[..., 0]) * presence[..., None],
-            rgb=torch.sigmoid(rgb + self.slot_rgb(slots)[..., None, :]),
+            rgb=torch.sigmoid(rgb),
             sh1=sh1.unflatten(-1, (3, 3)),
         )
         return gaussians, p
@@ -260,12 +257,12 @@ class ObjectDecoder(nn.Module):
         d = hidden_dim
         self.queries = nn.Parameter(torch.randn(gaussians_per_slot, d) * QUERY_STD)
         self.region = RegionHead(z_dim)
-        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(z_dim, d)
-        self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(z_dim, d)
+        self.sketch_layer, self.sketch_head = SketchLayer(z_dim, d), SketchHead(d)
+        self.refine_layer, self.refine_head = RefineLayer(z_dim, d), RefineHead(d)
         self.register_buffer("grid", box_grid(GRID_SIDE), persistent=False)
         self.grid_embed = mlp(3 + 6 * GRID_PE_BANDS, d, d)  # a cell's position -> its q
         self.grid_layer = GridLayer(d)
-        self.grid_head = GridHead(z_dim, d)
+        self.grid_head = GridHead(d)
 
     def forward(
         self, slots: torch.Tensor, maps: ImageMaps, frame: SceneFrame
@@ -276,12 +273,12 @@ class ObjectDecoder(nn.Module):
         presence = (maps.attn[:, 1:].detach().mean(-1) / AREA_FULL).clamp(max=1.0)
 
         q = self.sketch_layer(self.queries, slots)
-        sketch, p = self.sketch_head(q, slots, box, presence, frame)
+        sketch, p = self.sketch_head(q, box, presence, frame)
 
         q = self.refine_layer(q, p, sketch, box, maps, frame)
-        refine, p = self.refine_head(q, slots, box, presence, frame, p)
+        refine, p = self.refine_head(q, box, presence, frame, p)
 
         q_grid = self.grid_embed(positional_encoding(self.grid, GRID_PE_BANDS)).expand(*presence.shape, -1, -1)
         q_grid = self.grid_layer(q_grid, self.grid, box, q, torch.tanh(p), refine)
-        grid, _ = self.grid_head(q_grid, slots, box, presence, frame, self.grid)
+        grid, _ = self.grid_head(q_grid, box, presence, frame, self.grid)
         return [sketch, refine, grid], box, presence
